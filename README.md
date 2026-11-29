@@ -1975,6 +1975,13 @@ program error per variant):
 | `BidDepositNotRegistered` | 283 | Bid-deposit (AV-194) operation naming a bidder that never registered a deposit |
 | `BidDepositAlreadySettled` | 284 | Bid-deposit (AV-194) register / reveal / forfeit / settle / `amend_bid_deposit_amount` (AV-324) / `amend_bid_deposit_seller` (AV-325) / `amend_bid_deposit_kind` (AV-326) after the book was settled |
 | `BidDepositBookFull` | 285 | `BidDepositAuction::register` (AV-194) past `MAX_BID_DEPOSITS` (64) deposits |
+| `InvalidSocialRecovery` | 286 | `Escrow::with_social_recovery` / `SocialRecovery::new` (AV-195) with an empty guardian set, more than MAX_RECOVERY_GUARDIANS (8) guardians, a zero threshold, a threshold above the guardian count, a zero guardian key, a duplicate guardian, or `Escrow::request_recovery` naming the zero address as the replacement authority |
+| `RecoveryNotConfigured` | 287 | a social-recovery transition (`request_recovery` / `approve_recovery` / `execute_recovery` / `veto_recovery`, AV-195) on an escrow with no recovery policy configured |
+| `RecoveryNotGuardian` | 288 | `Escrow::request_recovery` / `Escrow::approve_recovery` (AV-195) called by a key that is not a registered recovery guardian |
+| `RecoveryRequestPending` | 289 | `Escrow::request_recovery` (AV-195) while a recovery request is already live — a guardian cannot front-run another guardian's request with a different authority |
+| `RecoveryNoPendingRequest` | 290 | `Escrow::approve_recovery` / `Escrow::execute_recovery` / `Escrow::veto_recovery` (AV-195) with no live recovery request |
+| `RecoveryThresholdNotReached` | 291 | `Escrow::execute_recovery` (AV-195) before the recovery request reached the guardian approval threshold |
+| `RecoveryTimelockNotElapsed` | 292 | `Escrow::execute_recovery` (AV-195) before the recovery timelock elapsed (measured from the request opening) |
 | `InvalidJurorRegistry` | 293 | `JurorRegistry::register` / `unregister` / `update_stake` (AV-196) with a zero juror key, a zero stake, a duplicate key, a full book, or an unknown key |
 | `InvalidJurySize` | 294 | `Escrow::with_jury` (AV-196) with a zero or over-64 panel size, or `JurorRegistry::draw_panel` for an escrow with no jury configured / a registry smaller than the configured size |
 | `JuryNotPanelMember` | 295 | `JuryPanel::cast_vote` (AV-196) by a key that is not a drawn panel member |

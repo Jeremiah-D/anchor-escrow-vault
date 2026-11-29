@@ -73900,6 +73900,113 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    #[test]
+    fn readme_error_table_lists_social_recovery_errors() {
+        // AV-509: the README error-code table is the first place a
+        // client looks up a failure, and the seven social-recovery
+        // errors (286-292) had full on-chain semantics — lib code,
+        // IDL code and program mapping all landed in AV-506 — but
+        // no table row. Each of the seven must have exactly one
+        // row `| \`Name\` | code | trigger |`. Prose mentions
+        // elsewhere (e.g. the AV-275/278/279 amend rows) do not
+        // count: only the table-row prefix matches.
+        let readme = include_str!("../../README.md");
+        for (name, code) in SOCIAL_RECOVERY_ERRORS {
+            let row = format!("| `{name}` | {code} |");
+            let hits = readme.lines().filter(|l| l.starts_with(&row)).count();
+            assert_eq!(
+                hits, 1,
+                "README error table must carry exactly one row for {name} (code {code}), found {hits}"
+            );
+        }
+    }
+
+    #[test]
+    fn readme_social_recovery_rows_are_in_code_order() {
+        // AV-509: the seven rows sit in code order in the gap the
+        // table left between the 285 row (`BidDepositBookFull`)
+        // and the 294 row (`InvalidJurySize`, landed by AV-508
+        // before this item) — a row filed under the wrong code
+        // would send a client to the wrong trigger.
+        let readme = include_str!("../../README.md");
+        let lines: Vec<&str> = readme.lines().collect();
+        let pos = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.starts_with(needle))
+                .unwrap_or_else(|| panic!("README error table has no row {needle}"))
+        };
+        let lo = pos("| `BidDepositBookFull` | 285 |");
+        let hi = pos("| `InvalidJurySize` | 294 |");
+        let mut prev = lo;
+        for (name, code) in SOCIAL_RECOVERY_ERRORS {
+            let row = format!("| `{name}` | {code} |");
+            let at = pos(&row);
+            assert!(
+                at > lo && at < hi,
+                "{name} (code {code}) must sit between the 285 and 294 rows"
+            );
+            assert!(
+                at > prev,
+                "{name} (code {code}) is out of code order in the README error table"
+            );
+            prev = at;
+        }
+    }
+
+    #[test]
+    fn readme_social_recovery_rows_cite_trigger_methods() {
+        // AV-509: each row's trigger text names the entry points
+        // the CATALOG single line pins for that code — the wording
+        // is transcribed from the variant docs (lib.rs:4215-4250)
+        // and the CATALOG (lib.rs:83932-83972), so a row that
+        // merely names the error without its trigger is a silent
+        // lie to the client.
+        let readme = include_str!("../../README.md");
+        const TRIGGER_METHODS: [(&str, u32, &[&str]); 7] = [
+            (
+                "InvalidSocialRecovery",
+                286,
+                &["with_social_recovery", "request_recovery"],
+            ),
+            (
+                "RecoveryNotConfigured",
+                287,
+                &[
+                    "request_recovery",
+                    "approve_recovery",
+                    "execute_recovery",
+                    "veto_recovery",
+                ],
+            ),
+            (
+                "RecoveryNotGuardian",
+                288,
+                &["request_recovery", "approve_recovery"],
+            ),
+            ("RecoveryRequestPending", 289, &["request_recovery"]),
+            (
+                "RecoveryNoPendingRequest",
+                290,
+                &["approve_recovery", "execute_recovery", "veto_recovery"],
+            ),
+            ("RecoveryThresholdNotReached", 291, &["execute_recovery"]),
+            ("RecoveryTimelockNotElapsed", 292, &["execute_recovery"]),
+        ];
+        for (name, code, methods) in TRIGGER_METHODS {
+            let row = format!("| `{name}` | {code} |");
+            let line = readme.lines().find(|l| l.starts_with(&row)).unwrap_or_else(|| {
+                panic!("README error table has no row for {name} (code {code})")
+            });
+            for method in methods {
+                assert!(
+                    line.contains(method),
+                    "{name} (code {code}) row must cite `{method}` in its trigger text"
+                );
+            }
+        }
+    }
+
     /// AV-507: the seven referrer / jury / keeper-bounty errors,
     /// in lib-code order. Shared by the four tests below.
     const REFERRAL_JURY_KEEPER_ERRORS: [(&str, u32); 7] = [
