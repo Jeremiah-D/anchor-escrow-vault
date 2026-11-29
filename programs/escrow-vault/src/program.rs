@@ -20242,6 +20242,16 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::InvalidKeeperBounty => {
             error!(ErrorCode::InvalidKeeperBounty)
         }
+        // AV-508: the juror-registry error (code 293) — the
+        // registry's register / unregister / update_stake paths
+        // return it from the state machine
+        // (`JurorRegistry::register` / `unregister` /
+        // `update_stake`), and every handler maps through here, so
+        // without this arm a failed registration / removal / stake
+        // revision surfaced no real code on-chain.
+        escrow_state::EscrowError::InvalidJurorRegistry => {
+            error!(ErrorCode::InvalidJurorRegistry)
+        }
     }
 }
 
@@ -20623,4 +20633,11 @@ pub enum ErrorCode {
     JuryArbiterConflict,
     #[msg("Invalid keeper bounty (AV-197): an escrow whose keeper bounty was never configured (keeper_bounty_per_crank == 0) — post-funding installation of a bounty the taker never funded under is refused fail-closed (InvalidKeeperBounty, code 357)")]
     InvalidKeeperBounty,
+    // AV-508: the juror-registry error (code 293) — the registry's
+    // register / unregister / update_stake paths return it from the
+    // state machine, and every handler maps through `escrow_error`,
+    // so without this variant a failed registration / removal /
+    // stake revision surfaced no real code.
+    #[msg("Invalid juror registry (AV-196): JurorRegistry::register / unregister / update_stake with a zero juror key, a zero stake, a duplicate key, a full book, or an unknown key (InvalidJurorRegistry, code 293)")]
+    InvalidJurorRegistry,
 }

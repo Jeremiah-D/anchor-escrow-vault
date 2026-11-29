@@ -1975,6 +1975,7 @@ program error per variant):
 | `BidDepositNotRegistered` | 283 | Bid-deposit (AV-194) operation naming a bidder that never registered a deposit |
 | `BidDepositAlreadySettled` | 284 | Bid-deposit (AV-194) register / reveal / forfeit / settle / `amend_bid_deposit_amount` (AV-324) / `amend_bid_deposit_seller` (AV-325) / `amend_bid_deposit_kind` (AV-326) after the book was settled |
 | `BidDepositBookFull` | 285 | `BidDepositAuction::register` (AV-194) past `MAX_BID_DEPOSITS` (64) deposits |
+| `InvalidJurorRegistry` | 293 | `JurorRegistry::register` / `unregister` / `update_stake` (AV-196) with a zero juror key, a zero stake, a duplicate key, a full book, or an unknown key |
 | `InvalidJurySize` | 294 | `Escrow::with_jury` (AV-196) with a zero or over-64 panel size, or `JurorRegistry::draw_panel` for an escrow with no jury configured / a registry smaller than the configured size |
 | `JuryNotPanelMember` | 295 | `JuryPanel::cast_vote` (AV-196) by a key that is not a drawn panel member |
 | `JuryDuplicateVote` | 296 | `JuryPanel::cast_vote` (AV-196) twice by the same juror — one vote per member |
@@ -9482,7 +9483,7 @@ verifiable sortition into dispute panels (Solana / DAO governance).
 
 The program (or DAO) maintains a `JurorRegistry` of staked jurors
 (`register_juror`: non-zero stake, live key; duplicate or zero-stake
-is `InvalidJuror`, code 293). A registered juror's bond can be revised
+is `InvalidJurorRegistry`, code 293). A registered juror's bond can be revised
 in place (`JurorRegistry::update_stake`, AV-374) — top up for more skin
 in the game or draw down for less exposure, without unregistering, so
 registration order, the count, and every other juror are untouched and

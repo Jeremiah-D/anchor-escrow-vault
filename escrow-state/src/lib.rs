@@ -74001,6 +74001,93 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    /// AV-508: the juror-registry error (code 293). Shared by the
+    /// four tests below.
+    const JUROR_REGISTRY_ERROR: (&str, u32) = ("InvalidJurorRegistry", 293);
+
+    #[test]
+    fn program_juror_registry_error_has_escrow_error_arm() {
+        // AV-508: the juror-registry error is returned by three
+        // production state-machine methods (`JurorRegistry::register`
+        // / `unregister` / `update_stake`) and every program handler
+        // maps through `escrow_error` — it needs an arm there, or a
+        // failed registration / removal / stake revision surfaces no
+        // real code on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        let (name, code) = JUROR_REGISTRY_ERROR;
+        assert!(
+            arms.contains(name),
+            "escrow_error has no arm for EscrowError::{name} (code {code})"
+        );
+    }
+
+    #[test]
+    fn program_juror_registry_error_is_error_code_variant() {
+        // AV-508: the juror-registry error must also be an
+        // `ErrorCode` variant — an `escrow_error` arm cannot name a
+        // variant the program's error enum never declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        let (name, code) = JUROR_REGISTRY_ERROR;
+        assert!(
+            variants.contains(name),
+            "ErrorCode has no {name} variant (code {code})"
+        );
+    }
+
+    #[test]
+    fn program_juror_registry_error_msg_cites_lib_code() {
+        // AV-508: the variant carries a `#[msg]` citing its lib
+        // code 293, in the established "(<Variant>, code NNN)" form
+        // — the message is the only place the program-side code is
+        // written down, so a wrong number there is a silent lie to
+        // the client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let (name, code) = JUROR_REGISTRY_ERROR;
+        let cite = format!("({name}, code {code})");
+        assert!(
+            src.contains(&cite),
+            "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+        );
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_juror_registry_error() {
+        // AV-508: the IDL code and the state machine's `code()`
+        // value agree for the juror-registry error — the three
+        // tables (lib `code()`, IDL `errors`, program `#[msg]`) must
+        // pin the same number, or the client decodes a different
+        // error than the chain raised. (The lib side's
+        // `code() == 293` is already pinned by
+        // `jury_sortition.rs` and the code-message table; this test
+        // pins the IDL-to-`code()` cross-check only.)
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        let (name, code) = JUROR_REGISTRY_ERROR;
+        let arm = format!("EscrowError::{name} => {code},");
+        assert!(
+            code_body.contains(&arm),
+            "lib code() does not map EscrowError::{name} to {code}"
+        );
+        let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+        assert!(
+            idl.contains(&entry),
+            "IDL does not carry {name} at code {code}"
+        );
+    }
+
     #[test]
     fn every_error_code_variant_has_escrow_error_arm() {
         // AV-506: the full-table pin — every `ErrorCode` variant
