@@ -20211,6 +20211,37 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::RecoveryTimelockNotElapsed => {
             error!(ErrorCode::RecoveryTimelockNotElapsed)
         }
+        // AV-507: the referrer / jury / keeper-bounty errors
+        // (codes 271, 294-298, 357) — the referral amend, jury
+        // draw / vote, and keeper-bounty revision paths return all
+        // seven from the state machine (`with_referrer` /
+        // `amend_referrer` / `with_jury` / `draw_panel` /
+        // `JuryPanel::cast_vote` / `amend_keeper_bounty_per_crank`
+        // and the post-funding governance amends), and every
+        // handler maps through here, so without these arms a
+        // failed amend / draw / vote surfaced no real code
+        // on-chain.
+        escrow_state::EscrowError::InvalidReferral => {
+            error!(ErrorCode::InvalidReferral)
+        }
+        escrow_state::EscrowError::InvalidJurySize => {
+            error!(ErrorCode::InvalidJurySize)
+        }
+        escrow_state::EscrowError::JuryNotPanelMember => {
+            error!(ErrorCode::JuryNotPanelMember)
+        }
+        escrow_state::EscrowError::JuryDuplicateVote => {
+            error!(ErrorCode::JuryDuplicateVote)
+        }
+        escrow_state::EscrowError::InvalidJuryVote => {
+            error!(ErrorCode::InvalidJuryVote)
+        }
+        escrow_state::EscrowError::JuryArbiterConflict => {
+            error!(ErrorCode::JuryArbiterConflict)
+        }
+        escrow_state::EscrowError::InvalidKeeperBounty => {
+            error!(ErrorCode::InvalidKeeperBounty)
+        }
     }
 }
 
@@ -20573,4 +20604,23 @@ pub enum ErrorCode {
     RecoveryThresholdNotReached,
     #[msg("Recovery timelock not elapsed (AV-195): execute_recovery before the recovery timelock elapsed, measured from the request opening (RecoveryTimelockNotElapsed, code 292)")]
     RecoveryTimelockNotElapsed,
+    // AV-507: the referrer / jury / keeper-bounty errors (codes
+    // 271, 294-298, 357) — the referral, dispute-panel and keeper
+    // incentive paths return all seven from the state machine, and
+    // every handler maps through `escrow_error`, so without these
+    // variants a failed amend / draw / vote surfaced no real code.
+    #[msg("Invalid referral (AV-191): a zero referrer key, or a referral rate above MAX_REFERRAL_BPS (2000, 20%) (InvalidReferral, code 271)")]
+    InvalidReferral,
+    #[msg("Invalid jury size (AV-196): with_jury with a zero or over-64 panel size, or draw_panel for an escrow with no jury configured / a registry smaller than the configured size (InvalidJurySize, code 294)")]
+    InvalidJurySize,
+    #[msg("Not a panel member (AV-196): cast_vote by a key that is not a drawn panel member (JuryNotPanelMember, code 295)")]
+    JuryNotPanelMember,
+    #[msg("Duplicate jury vote (AV-196): cast_vote twice by the same juror — one vote per member (JuryDuplicateVote, code 296)")]
+    JuryDuplicateVote,
+    #[msg("Invalid jury vote (AV-196): cast_vote with a taker-share above 10_000 basis points (InvalidJuryVote, code 297)")]
+    InvalidJuryVote,
+    #[msg("Jury-arbiter conflict (AV-196): with_jury on an escrow with the single arbiter bound, with_arbiter on a jury-configured escrow, or draw_panel for an arbiter-bound escrow — jury and single-arbiter settlement are mutually exclusive (JuryArbiterConflict, code 298)")]
+    JuryArbiterConflict,
+    #[msg("Invalid keeper bounty (AV-197): an escrow whose keeper bounty was never configured (keeper_bounty_per_crank == 0) — post-funding installation of a bounty the taker never funded under is refused fail-closed (InvalidKeeperBounty, code 357)")]
+    InvalidKeeperBounty,
 }

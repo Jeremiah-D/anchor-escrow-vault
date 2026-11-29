@@ -73900,6 +73900,107 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    /// AV-507: the seven referrer / jury / keeper-bounty errors,
+    /// in lib-code order. Shared by the four tests below.
+    const REFERRAL_JURY_KEEPER_ERRORS: [(&str, u32); 7] = [
+        ("InvalidReferral", 271),
+        ("InvalidJurySize", 294),
+        ("JuryNotPanelMember", 295),
+        ("JuryDuplicateVote", 296),
+        ("InvalidJuryVote", 297),
+        ("JuryArbiterConflict", 298),
+        ("InvalidKeeperBounty", 357),
+    ];
+
+    #[test]
+    fn program_referral_jury_keeper_errors_have_escrow_error_arms() {
+        // AV-507: the seven referrer / jury / keeper-bounty errors
+        // are returned by production state-machine functions
+        // (`with_referrer` / `amend_referrer` / `with_jury` /
+        // `draw_panel` / `JuryPanel::cast_vote` /
+        // `amend_keeper_bounty_per_crank`) and every program
+        // handler maps through `escrow_error` — each of the seven
+        // needs an arm there, or a failed referrer amend, jury
+        // draw / vote, or keeper-bounty revision surfaces no real
+        // code on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        for (name, code) in REFERRAL_JURY_KEEPER_ERRORS {
+            assert!(
+                arms.contains(name),
+                "escrow_error has no arm for EscrowError::{name} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_referral_jury_keeper_errors_are_error_code_variants() {
+        // AV-507: the seven referrer / jury / keeper-bounty errors
+        // must also be `ErrorCode` variants — an `escrow_error`
+        // arm cannot name a variant the program's error enum never
+        // declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        for (name, code) in REFERRAL_JURY_KEEPER_ERRORS {
+            assert!(
+                variants.contains(name),
+                "ErrorCode has no {name} variant (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_referral_jury_keeper_error_msgs_cite_lib_codes() {
+        // AV-507: each of the seven variants carries a `#[msg]`
+        // citing its lib code 271 / 294-298 / 357, in the
+        // established "(<Variant>, code NNN)" form — the message
+        // is the only place the program-side code is written
+        // down, so a wrong number there is a silent lie to the
+        // client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        for (name, code) in REFERRAL_JURY_KEEPER_ERRORS {
+            let cite = format!("({name}, code {code})");
+            assert!(
+                src.contains(&cite),
+                "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_referral_jury_keeper_errors() {
+        // AV-507: the IDL code and the state machine's `code()`
+        // value agree for each of the seven — the three tables
+        // (lib `code()`, IDL `errors`, program `#[msg]`) must pin
+        // the same number, or the client decodes a different error
+        // than the chain raised.
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        for (name, code) in REFERRAL_JURY_KEEPER_ERRORS {
+            let arm = format!("EscrowError::{name} => {code},");
+            assert!(
+                code_body.contains(&arm),
+                "lib code() does not map EscrowError::{name} to {code}"
+            );
+            let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+            assert!(
+                idl.contains(&entry),
+                "IDL does not carry {name} at code {code}"
+            );
+        }
+    }
+
     #[test]
     fn every_error_code_variant_has_escrow_error_arm() {
         // AV-506: the full-table pin — every `ErrorCode` variant
