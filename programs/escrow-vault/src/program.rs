@@ -20183,6 +20183,34 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::InvalidSettlementMintAllowlist => {
             error!(ErrorCode::InvalidSettlementMintAllowlist)
         }
+        // AV-506: the social-recovery errors (codes 286-292) — the
+        // recovery path returns all seven from the state machine
+        // (`request_recovery` / `approve_recovery` /
+        // `execute_recovery` / `veto_recovery` and the post-funding
+        // governance amends), and every handler maps through here,
+        // so without these arms a failed recovery surfaced no real
+        // code on-chain.
+        escrow_state::EscrowError::InvalidSocialRecovery => {
+            error!(ErrorCode::InvalidSocialRecovery)
+        }
+        escrow_state::EscrowError::RecoveryNotConfigured => {
+            error!(ErrorCode::RecoveryNotConfigured)
+        }
+        escrow_state::EscrowError::RecoveryNotGuardian => {
+            error!(ErrorCode::RecoveryNotGuardian)
+        }
+        escrow_state::EscrowError::RecoveryRequestPending => {
+            error!(ErrorCode::RecoveryRequestPending)
+        }
+        escrow_state::EscrowError::RecoveryNoPendingRequest => {
+            error!(ErrorCode::RecoveryNoPendingRequest)
+        }
+        escrow_state::EscrowError::RecoveryThresholdNotReached => {
+            error!(ErrorCode::RecoveryThresholdNotReached)
+        }
+        escrow_state::EscrowError::RecoveryTimelockNotElapsed => {
+            error!(ErrorCode::RecoveryTimelockNotElapsed)
+        }
     }
 }
 
@@ -20530,4 +20558,19 @@ pub enum ErrorCode {
     InvalidShardMembership,
     #[msg("Invalid settlement mint allowlist (AV-218): empty list, more than 8 entries, a zero address, or a duplicate address (InvalidSettlementMintAllowlist, code 349)")]
     InvalidSettlementMintAllowlist,
+    // AV-195: the social-recovery errors (codes 286-292).
+    #[msg("Invalid social recovery (AV-195): threshold outside 1..=guardian_count, a zero guardian key, a duplicate guardian, or a recovery request naming the zero address as the replacement authority (InvalidSocialRecovery, code 286)")]
+    InvalidSocialRecovery,
+    #[msg("Social recovery not configured (AV-195): a recovery transition on an escrow with no recovery policy configured (RecoveryNotConfigured, code 287)")]
+    RecoveryNotConfigured,
+    #[msg("Not a recovery guardian (AV-195): request_recovery / approve_recovery called by a key that is not a registered recovery guardian (RecoveryNotGuardian, code 288)")]
+    RecoveryNotGuardian,
+    #[msg("Recovery request pending (AV-195): request_recovery while a recovery request is already live (RecoveryRequestPending, code 289)")]
+    RecoveryRequestPending,
+    #[msg("No pending recovery request (AV-195): approve_recovery / execute_recovery / veto_recovery with no live recovery request (RecoveryNoPendingRequest, code 290)")]
+    RecoveryNoPendingRequest,
+    #[msg("Recovery threshold not reached (AV-195): execute_recovery before the recovery request reached the guardian approval threshold (RecoveryThresholdNotReached, code 291)")]
+    RecoveryThresholdNotReached,
+    #[msg("Recovery timelock not elapsed (AV-195): execute_recovery before the recovery timelock elapsed, measured from the request opening (RecoveryTimelockNotElapsed, code 292)")]
+    RecoveryTimelockNotElapsed,
 }

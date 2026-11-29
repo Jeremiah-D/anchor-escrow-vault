@@ -73756,6 +73756,180 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    /// AV-506: the seven social-recovery errors (codes 286-292),
+    /// in lib-code order. Shared by the four tests below.
+    const SOCIAL_RECOVERY_ERRORS: [(&str, u32); 7] = [
+        ("InvalidSocialRecovery", 286),
+        ("RecoveryNotConfigured", 287),
+        ("RecoveryNotGuardian", 288),
+        ("RecoveryRequestPending", 289),
+        ("RecoveryNoPendingRequest", 290),
+        ("RecoveryThresholdNotReached", 291),
+        ("RecoveryTimelockNotElapsed", 292),
+    ];
+
+    /// AV-506: collect the `ErrorCode` variant names declared in
+    /// `program.rs` — the bare `Name,` lines of the enum body.
+    /// `#[msg(...)]` attribute lines and `//` comments do not
+    /// match, so only declared variants are collected.
+    fn program_error_code_variants(src: &str) -> HashSet<String> {
+        let start = src
+            .find("pub enum ErrorCode {")
+            .expect("program declares ErrorCode");
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").expect("ErrorCode closes at column 0");
+        rest[..end]
+            .lines()
+            .filter_map(|l| {
+                let t = l.trim_start();
+                if t.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && t.ends_with(',')
+                    && t[..t.len() - 1]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    Some(t[..t.len() - 1].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// AV-506: the `escrow_error` mapping arms, as a set of variant
+    /// names. Same extraction as the AV-505 test above.
+    fn program_escrow_error_arms(src: &str) -> HashSet<String> {
+        let fn_start = src
+            .find("fn escrow_error(")
+            .expect("program defines escrow_error");
+        let fn_rest = &src[fn_start..];
+        let fn_end = fn_rest
+            .find("\n}\n")
+            .expect("escrow_error closes at column 0");
+        escrow_error_tokens(&fn_rest[..fn_end])
+    }
+
+    #[test]
+    fn program_social_recovery_errors_have_escrow_error_arms() {
+        // AV-506: the seven social-recovery errors are returned by
+        // eight production state-machine functions
+        // (`request_recovery` / `approve_recovery` /
+        // `execute_recovery` / `veto_recovery` /
+        // `disable_social_recovery` /
+        // `rotate_social_recovery_guardian` /
+        // `amend_social_recovery_threshold` /
+        // `amend_social_recovery_timelock`) and every program
+        // handler maps through `escrow_error` — each of the seven
+        // needs an arm there, or a failed recovery surfaces no
+        // real code on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        for (name, code) in SOCIAL_RECOVERY_ERRORS {
+            assert!(
+                arms.contains(name),
+                "escrow_error has no arm for EscrowError::{name} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_social_recovery_errors_are_error_code_variants() {
+        // AV-506: the seven social-recovery errors must also be
+        // `ErrorCode` variants — an `escrow_error` arm cannot
+        // name a variant the program's error enum never declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        for (name, code) in SOCIAL_RECOVERY_ERRORS {
+            assert!(
+                variants.contains(name),
+                "ErrorCode has no {name} variant (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_social_recovery_error_msgs_cite_lib_codes() {
+        // AV-506: each of the seven variants carries a `#[msg]`
+        // citing its lib code 286-292, in the established
+        // "(<Variant>, code NNN)" form — the message is the only
+        // place the program-side code is written down, so a wrong
+        // number there is a silent lie to the client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        for (name, code) in SOCIAL_RECOVERY_ERRORS {
+            let cite = format!("({name}, code {code})");
+            assert!(
+                src.contains(&cite),
+                "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_social_recovery_errors() {
+        // AV-506: the IDL code and the state machine's `code()`
+        // value agree for each of the seven — the three tables
+        // (lib `code()`, IDL `errors`, program `#[msg]`) must pin
+        // the same number, or the client decodes a different error
+        // than the chain raised. The IDL errors are single-line
+        // `{"code": N, "name": "..."}` objects; the lib arms are
+        // `EscrowError::X => N,` lines in `code()`.
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        for (name, code) in SOCIAL_RECOVERY_ERRORS {
+            let arm = format!("EscrowError::{name} => {code},");
+            assert!(
+                code_body.contains(&arm),
+                "lib code() does not map EscrowError::{name} to {code}"
+            );
+            let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+            assert!(
+                idl.contains(&entry),
+                "IDL does not carry {name} at code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_error_code_variant_has_escrow_error_arm() {
+        // AV-506: the full-table pin — every `ErrorCode` variant
+        // has an `escrow_error` arm. This extends the AV-505 test
+        // (iii), which only covered variants the program happened
+        // to name in `EscrowError::X` tokens: the seven recovery
+        // variants were named by no program token at all (only by
+        // `execute_recovery`'s doc comment, which cites the codes
+        // without the `EscrowError::` prefix), so the AV-505
+        // coverage could not see them. Exactly one variant is
+        // exempt, pinned by name: `Ed25519ProgramInstructionMissing`
+        // is program-only — no state-machine variant, no lib code
+        // — so no arm can name it; its IDL sync needs a code
+        // scheme first and is a separate item.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        let arms = program_escrow_error_arms(src);
+        let mut unmapped: Vec<&str> = variants
+            .iter()
+            .filter(|v| !arms.contains(v.as_str()))
+            .map(String::as_str)
+            .collect();
+        unmapped.sort_unstable();
+        assert_eq!(
+            unmapped,
+            vec!["Ed25519ProgramInstructionMissing"],
+            "ErrorCode variants without an escrow_error arm (beyond the one program-only exception)"
+        );
+    }
+
     #[test]
     fn program_convert_maps_option_constructors_with_ok_or_else() {
         // AV-505: the `UpdateAttestors` and `UpdatePayoutAllowlist`

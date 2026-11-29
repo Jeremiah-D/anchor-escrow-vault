@@ -2530,7 +2530,13 @@ nonexistent `InvalidAllowlist` instead of `InvalidPayoutAllowlist`
 `.ok_or_else`, and `InvalidSettlementMintAllowlist` (code 349) had no
 `ErrorCode` variant or `escrow_error` arm, so a failed
 settlement-allowlist conversion surfaced no real code on any of the
-three paths.
+three paths. AV-506 completes the same drift class for the
+social-recovery errors: `InvalidSocialRecovery` (code 286),
+`RecoveryNotConfigured` (287), `RecoveryNotGuardian` (288),
+`RecoveryRequestPending` (289), `RecoveryNoPendingRequest` (290),
+`RecoveryThresholdNotReached` (291) and `RecoveryTimelockNotElapsed`
+(292) had no `ErrorCode` variant or `escrow_error` arm, so a failed
+recovery surfaced no real code on any path either.
 
 | kind | action | direct method | state gate |
 |------|--------|---------------|------------|
