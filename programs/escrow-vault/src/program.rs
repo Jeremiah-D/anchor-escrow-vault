@@ -20324,6 +20324,39 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::EnglishAuctionBuyoutLocked => {
             error!(ErrorCode::EnglishAuctionBuyoutLocked)
         }
+        // AV-513: the bid-deposit errors (codes 282–285) and the
+        // winner-payment errors (codes 319–322) — the bid-deposit
+        // auction state machine (`BidDepositAuction::new` /
+        // `register` / `settle` / `settle_sealed` / `forfeit`) and
+        // the winner-payment window (`WinnerPaymentWindow::new` /
+        // `mark_paid` / `expire`) return them, and every handler
+        // maps through here, so without these arms a failed
+        // registration / settle / payment / expiry surfaced no
+        // real code on-chain.
+        escrow_state::EscrowError::InvalidBidDeposit => {
+            error!(ErrorCode::InvalidBidDeposit)
+        }
+        escrow_state::EscrowError::BidDepositNotRegistered => {
+            error!(ErrorCode::BidDepositNotRegistered)
+        }
+        escrow_state::EscrowError::BidDepositAlreadySettled => {
+            error!(ErrorCode::BidDepositAlreadySettled)
+        }
+        escrow_state::EscrowError::BidDepositBookFull => {
+            error!(ErrorCode::BidDepositBookFull)
+        }
+        escrow_state::EscrowError::WinnerPaymentNotDue => {
+            error!(ErrorCode::WinnerPaymentNotDue)
+        }
+        escrow_state::EscrowError::WinnerPaymentNotCurrentWinner => {
+            error!(ErrorCode::WinnerPaymentNotCurrentWinner)
+        }
+        escrow_state::EscrowError::WinnerPaymentWindowExpired => {
+            error!(ErrorCode::WinnerPaymentWindowExpired)
+        }
+        escrow_state::EscrowError::WinnerPaymentInvalidWindow => {
+            error!(ErrorCode::WinnerPaymentInvalidWindow)
+        }
     }
 }
 
@@ -20766,4 +20799,29 @@ pub enum ErrorCode {
     EnglishAuctionNotCancellable,
     #[msg("English-auction buyout locked (AV-201): EnglishAuction::with_buyout after the first bid has landed or on a terminal auction — the buyout price may not be set or changed once bidding has started (EnglishAuctionBuyoutLocked, code 314)")]
     EnglishAuctionBuyoutLocked,
+    // AV-513: the bid-deposit errors (codes 282–285) and the
+    // winner-payment errors (codes 319–322) — the bid-deposit
+    // auction state machine (`BidDepositAuction::new` /
+    // `register` / `settle` / `settle_sealed` / `forfeit`) and
+    // the winner-payment window (`WinnerPaymentWindow::new` /
+    // `mark_paid` / `expire`) return them, and every handler
+    // maps through `escrow_error`, so without these variants a
+    // failed registration / settle / payment / expiry surfaced
+    // no real code.
+    #[msg("Invalid bid-deposit auction (AV-194): BidDepositAuction::new with a zero auction id / zero seller key / zero deposit amount, a zero bidder key, a duplicate registration, a settle/settle_sealed call on the wrong auction kind, a settle whose winner's deposit is no longer locked, a settle_sealed whose winner never revealed, or a forfeit of an already-terminal deposit (InvalidBidDeposit, code 282)")]
+    InvalidBidDeposit,
+    #[msg("Bid-deposit bidder not registered (AV-194): a BidDepositAuction operation naming a bidder that never registered a deposit (BidDepositNotRegistered, code 283)")]
+    BidDepositNotRegistered,
+    #[msg("Bid-deposit auction already settled (AV-194): BidDepositAuction mutated after settlement — registering, revealing, forfeiting, or settling twice (BidDepositAlreadySettled, code 284)")]
+    BidDepositAlreadySettled,
+    #[msg("Bid-deposit book full (AV-194): BidDepositAuction::register past MAX_BID_DEPOSITS (64) deposits — the book is a fixed-size array (BidDepositBookFull, code 285)")]
+    BidDepositBookFull,
+    #[msg("Winner payment not due (AV-209): WinnerPaymentWindow::expire before the current winner's payment deadline (WinnerPaymentNotDue, code 319)")]
+    WinnerPaymentNotDue,
+    #[msg("Winner payment not from current winner (AV-209): WinnerPaymentWindow::mark_paid by anyone other than the current winner (WinnerPaymentNotCurrentWinner, code 320)")]
+    WinnerPaymentNotCurrentWinner,
+    #[msg("Winner-payment window expired (AV-209): WinnerPaymentWindow::mark_paid at or after the current winner's payment deadline — the caller must expire first so the successor, not a late payer, owns the sale (WinnerPaymentWindowExpired, code 321)")]
+    WinnerPaymentWindowExpired,
+    #[msg("Invalid winner-payment window (AV-209): WinnerPaymentWindow::new with a zero payment window, a zero bidder key, or a duplicate bidder in the ranking (WinnerPaymentInvalidWindow, code 322)")]
+    WinnerPaymentInvalidWindow,
 }
