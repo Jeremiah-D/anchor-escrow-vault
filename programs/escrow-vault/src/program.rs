@@ -20300,6 +20300,30 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::SealedBidBookFull => {
             error!(ErrorCode::SealedBidBookFull)
         }
+        // AV-512: the English-auction errors (codes 263–267 and 314)
+        // — the auction state machine (`EnglishAuction::new` /
+        // `place_bid` / `settle` / `cancel` / `with_buyout`) returns
+        // them, and every handler maps through here, so without
+        // these arms a failed bid / settle / cancel / buyout
+        // surfaced no real code on-chain.
+        escrow_state::EscrowError::InvalidEnglishAuction => {
+            error!(ErrorCode::InvalidEnglishAuction)
+        }
+        escrow_state::EscrowError::EnglishAuctionBidTooLow => {
+            error!(ErrorCode::EnglishAuctionBidTooLow)
+        }
+        escrow_state::EscrowError::EnglishAuctionNotLive => {
+            error!(ErrorCode::EnglishAuctionNotLive)
+        }
+        escrow_state::EscrowError::EnglishAuctionSettleTooEarly => {
+            error!(ErrorCode::EnglishAuctionSettleTooEarly)
+        }
+        escrow_state::EscrowError::EnglishAuctionNotCancellable => {
+            error!(ErrorCode::EnglishAuctionNotCancellable)
+        }
+        escrow_state::EscrowError::EnglishAuctionBuyoutLocked => {
+            error!(ErrorCode::EnglishAuctionBuyoutLocked)
+        }
     }
 }
 
@@ -20724,4 +20748,22 @@ pub enum ErrorCode {
     SealedBidNotCancellable,
     #[msg("Sealed-bid book full (AV-192): commit_bid past MAX_SEALED_BIDS (64) commitments — the book is a fixed-size array (SealedBidBookFull, code 278)")]
     SealedBidBookFull,
+    // AV-512: the English-auction errors (codes 263–267 and 314) —
+    // the auction state machine (`EnglishAuction::new` /
+    // `place_bid` / `settle` / `cancel` / `with_buyout`) returns
+    // them, and every handler maps through `escrow_error`, so
+    // without these variants a failed bid / settle / cancel /
+    // buyout surfaced no real code.
+    #[msg("Invalid English auction (AV-189): EnglishAuction::new with a zero seller key, start_slot >= end_slot, a zero min_increment, or a degenerate anti-sniping config; place_bid with a zero bidder key (InvalidEnglishAuction, code 263)")]
+    InvalidEnglishAuction,
+    #[msg("English-auction bid too low (AV-189): EnglishAuction::place_bid below highest_bid + min_increment — the opening bid must clear min_increment itself (EnglishAuctionBidTooLow, code 264)")]
+    EnglishAuctionBidTooLow,
+    #[msg("English auction not live (AV-189): EnglishAuction::place_bid outside the live window (current_slot < start_slot or >= end_slot, strict end) or on a terminal auction (EnglishAuctionNotLive, code 265)")]
+    EnglishAuctionNotLive,
+    #[msg("English-auction settle too early (AV-189): EnglishAuction::settle at current_slot < end_slot — the bidding window has not closed yet (EnglishAuctionSettleTooEarly, code 266)")]
+    EnglishAuctionSettleTooEarly,
+    #[msg("English auction not cancellable (AV-189): EnglishAuction::cancel after a bid landed, on a terminal auction, or after the window lapsed (EnglishAuctionNotCancellable, code 267)")]
+    EnglishAuctionNotCancellable,
+    #[msg("English-auction buyout locked (AV-201): EnglishAuction::with_buyout after the first bid has landed or on a terminal auction — the buyout price may not be set or changed once bidding has started (EnglishAuctionBuyoutLocked, code 314)")]
+    EnglishAuctionBuyoutLocked,
 }
