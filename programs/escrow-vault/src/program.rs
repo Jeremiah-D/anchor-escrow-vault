@@ -20431,6 +20431,28 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::DistributionClaimsStarted => {
             error!(ErrorCode::DistributionClaimsStarted)
         }
+        // AV-516: the payment-channel errors (codes 299–303) — the
+        // off-chain payment channel (`PaymentChannel::open` /
+        // `apply_update` / `fund` / `finalize` / `dispute` /
+        // `close_unilateral`) returns them, and every handler maps
+        // through here, so without these arms a failed channel open,
+        // stale update, bad signature or unbalanced update surfaced
+        // no real code on-chain.
+        escrow_state::EscrowError::InvalidChannelConfig => {
+            error!(ErrorCode::InvalidChannelConfig)
+        }
+        escrow_state::EscrowError::InvalidChannelState => {
+            error!(ErrorCode::InvalidChannelState)
+        }
+        escrow_state::EscrowError::InvalidChannelSignature => {
+            error!(ErrorCode::InvalidChannelSignature)
+        }
+        escrow_state::EscrowError::StaleChannelNonce => {
+            error!(ErrorCode::StaleChannelNonce)
+        }
+        escrow_state::EscrowError::ChannelBalanceMismatch => {
+            error!(ErrorCode::ChannelBalanceMismatch)
+        }
     }
 }
 
@@ -20952,4 +20974,21 @@ pub enum ErrorCode {
     DistributionNotExpired,
     #[msg("Distribution claims started (AV-342): MerkleDistributor::amend_merkle_root once a leaf has been claimed — the nullifier bitmap and claimed_amount are bound to the old root, so rewriting the root would strand the claimed accounting; the root is frozen once claimed_count > 0 (DistributionClaimsStarted, code 361)")]
     DistributionClaimsStarted,
+    // AV-516: the payment-channel errors (codes 299–303) — the
+    // off-chain payment channel (`PaymentChannel::open` /
+    // `apply_update` / `fund` / `finalize` / `dispute` /
+    // `close_unilateral`) returns them, and every handler maps
+    // through `escrow_error`, so without these variants a failed
+    // channel open, stale update, bad signature or unbalanced
+    // update surfaced no real code on-chain.
+    #[msg("Invalid payment-channel config (AV-197): PaymentChannel::open with a zero party key, the same key for both parties, or total == 0; or close_unilateral / dispute whose now + challenge_period overflows u64 — a challenge window the channel cannot bound (InvalidChannelConfig, code 299)")]
+    InvalidChannelConfig,
+    #[msg("Invalid payment-channel state (AV-197): a transition illegal from the current ChannelState — apply_update on an unfunded or closing channel, fund twice, any transition from Closed, finalize before the challenge window elapses, or dispute after it (InvalidChannelState, code 300)")]
+    InvalidChannelState,
+    #[msg("Invalid payment-channel signature (AV-197): a SignedChannelUpdate whose Ed25519 signatures do not verify against the channel's parties and total — including a signature minted for a different channel or a tampered balance (InvalidChannelSignature, code 301)")]
+    InvalidChannelSignature,
+    #[msg("Stale payment-channel nonce (AV-197): a ChannelUpdate whose nonce is not strictly greater than the channel's current nonce — apply_update requires exactly nonce + 1, the replay protection (StaleChannelNonce, code 302)")]
+    StaleChannelNonce,
+    #[msg("Payment-channel balance mismatch (AV-197): a channel update whose balance_a + balance_b (summed in u128) does not equal the channel's total — no update may mint or burn lamports (ChannelBalanceMismatch, code 303)")]
+    ChannelBalanceMismatch,
 }
