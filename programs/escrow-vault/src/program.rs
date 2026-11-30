@@ -20273,6 +20273,33 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::HtlcRefundNotExpired => {
             error!(ErrorCode::HtlcRefundNotExpired)
         }
+        // AV-511: the sealed-bid auction errors (codes 272–278) —
+        // the auction state machine (`SealedBidAuction::new` /
+        // `commit_bid` / `reveal_bid` / `settle` / `cancel`)
+        // returns them, and every handler maps through here, so
+        // without these arms a failed commit / reveal / settle /
+        // cancel surfaced no real code on-chain.
+        escrow_state::EscrowError::InvalidSealedBid => {
+            error!(ErrorCode::InvalidSealedBid)
+        }
+        escrow_state::EscrowError::SealedBidNotLive => {
+            error!(ErrorCode::SealedBidNotLive)
+        }
+        escrow_state::EscrowError::SealedBidDuplicateCommit => {
+            error!(ErrorCode::SealedBidDuplicateCommit)
+        }
+        escrow_state::EscrowError::SealedBidRevealMismatch => {
+            error!(ErrorCode::SealedBidRevealMismatch)
+        }
+        escrow_state::EscrowError::SealedBidSettleTooEarly => {
+            error!(ErrorCode::SealedBidSettleTooEarly)
+        }
+        escrow_state::EscrowError::SealedBidNotCancellable => {
+            error!(ErrorCode::SealedBidNotCancellable)
+        }
+        escrow_state::EscrowError::SealedBidBookFull => {
+            error!(ErrorCode::SealedBidBookFull)
+        }
     }
 }
 
@@ -20677,4 +20704,24 @@ pub enum ErrorCode {
     HtlcClaimExpired,
     #[msg("HTLC refund not expired (AV-186): HtlcLock::refund at current_slot < expiry_slot — the taker's claim window is still open and the maker cannot race it (HtlcRefundNotExpired, code 255)")]
     HtlcRefundNotExpired,
+    // AV-511: the sealed-bid auction errors (codes 272–278) — the
+    // auction state machine (`SealedBidAuction::new` / `commit_bid` /
+    // `reveal_bid` / `settle` / `cancel`) returns them, and every
+    // handler maps through `escrow_error`, so without these variants
+    // a failed commit / reveal / settle / cancel surfaced no real
+    // code.
+    #[msg("Invalid sealed-bid auction (AV-192): SealedBidAuction::new with a zero seller key or an empty commit/reveal window; commit_bid with a zero bidder key or zero commitment (InvalidSealedBid, code 272)")]
+    InvalidSealedBid,
+    #[msg("Sealed-bid auction not live (AV-192): commit_bid / reveal_bid outside its phase, or any call on a terminal auction (SealedBidNotLive, code 273)")]
+    SealedBidNotLive,
+    #[msg("Duplicate sealed-bid commitment (AV-192): commit_bid from a bidder that already committed — one commitment per bidder (SealedBidDuplicateCommit, code 274)")]
+    SealedBidDuplicateCommit,
+    #[msg("Sealed-bid reveal mismatch (AV-192): reveal_bid whose SHA-256(bid || nonce || bidder) does not equal the stored commitment (SealedBidRevealMismatch, code 275)")]
+    SealedBidRevealMismatch,
+    #[msg("Sealed-bid settle too early (AV-192): SealedBidAuction::settle at current_slot < end_slot — the reveal window has not closed yet (SealedBidSettleTooEarly, code 276)")]
+    SealedBidSettleTooEarly,
+    #[msg("Sealed-bid auction not cancellable (AV-192): SealedBidAuction::cancel after the first commitment, on a terminal auction, or past the commit phase (SealedBidNotCancellable, code 277)")]
+    SealedBidNotCancellable,
+    #[msg("Sealed-bid book full (AV-192): commit_bid past MAX_SEALED_BIDS (64) commitments — the book is a fixed-size array (SealedBidBookFull, code 278)")]
+    SealedBidBookFull,
 }
