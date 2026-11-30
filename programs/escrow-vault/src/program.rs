@@ -20395,6 +20395,42 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::UnsafeMint => {
             error!(ErrorCode::UnsafeMint)
         }
+        // AV-515: the NFT-escrow errors (codes 256–257) and the
+        // Merkle distribution errors (codes 258–262, 361) — the NFT
+        // mint check (`check_nft_mint`), the collection gate
+        // (`NftEscrow::release`), the distribution lifecycle
+        // (`MerkleDistributor::new` / `claim` / `reclaim` /
+        // `verify_proof` / `amend_merkle_root`) return them, and
+        // every handler maps through here, so without these arms a
+        // failed NFT check, collection gate, proof, claim, reclaim
+        // or root amendment surfaced no real code on-chain.
+        // `AlreadyClaimed` (code 260) is the distribution leaf
+        // replay guard — not `ClaimantAlreadyClaimed` (code 210,
+        // AV-149), the roster-claim replay guard.
+        escrow_state::EscrowError::InvalidNftMint => {
+            error!(ErrorCode::InvalidNftMint)
+        }
+        escrow_state::EscrowError::CollectionNotAllowlisted => {
+            error!(ErrorCode::CollectionNotAllowlisted)
+        }
+        escrow_state::EscrowError::InvalidDistribution => {
+            error!(ErrorCode::InvalidDistribution)
+        }
+        escrow_state::EscrowError::InvalidMerkleProof => {
+            error!(ErrorCode::InvalidMerkleProof)
+        }
+        escrow_state::EscrowError::AlreadyClaimed => {
+            error!(ErrorCode::AlreadyClaimed)
+        }
+        escrow_state::EscrowError::DistributionExpired => {
+            error!(ErrorCode::DistributionExpired)
+        }
+        escrow_state::EscrowError::DistributionNotExpired => {
+            error!(ErrorCode::DistributionNotExpired)
+        }
+        escrow_state::EscrowError::DistributionClaimsStarted => {
+            error!(ErrorCode::DistributionClaimsStarted)
+        }
     }
 }
 
@@ -20891,4 +20927,29 @@ pub enum ErrorCode {
     EscrowFrozen,
     #[msg("Unsafe mint (AV-184): Escrow::check_mint_safety refused — the mint carries an escrow-hostile Token-2022 extension (frozen default account state, non-transferable, a 100% transfer fee, or an undisclosed permanent delegate); fail-closed: the escrow must not be created on such a mint (UnsafeMint, code 250)")]
     UnsafeMint,
+    // AV-515: the NFT-escrow errors (codes 256–257) and the Merkle
+    // distribution errors (codes 258–262, 361) — the NFT mint check
+    // (`check_nft_mint`), the collection gate
+    // (`NftEscrow::release`), the distribution lifecycle
+    // (`MerkleDistributor::new` / `claim` / `reclaim` /
+    // `verify_proof` / `amend_merkle_root`) return them, and every
+    // handler maps through `escrow_error`, so without these variants
+    // a failed NFT check, collection gate, proof, claim, reclaim or
+    // root amendment surfaced no real code.
+    #[msg("Invalid NFT mint (AV-187): check_nft_mint refused — the mint is not a single-edition NFT (supply != 1 or decimals != 0); fail-closed: a fungible or semi-fungible mint must never route through the NFT escrow path (InvalidNftMint, code 256)")]
+    InvalidNftMint,
+    #[msg("Collection not allowlisted (AV-187): NftEscrow::release on a collection-gated escrow whose observed collection is unknown or not in the CollectionAllowlist; fail-closed: an unverifiable collection cannot release (CollectionNotAllowlisted, code 257)")]
+    CollectionNotAllowlisted,
+    #[msg("Invalid Merkle distribution (AV-188): MerkleDistributor::new refused — zero maker key, zero or over-capacity leaf count, or an expiry slot at or before the creation slot (an empty claim window) (InvalidDistribution, code 258)")]
+    InvalidDistribution,
+    #[msg("Invalid Merkle proof (AV-188): MerkleDistributor::claim or verify_proof with an inclusion proof that does not recompute the published root (wrong recipient/amount, wrong proof, or an out-of-bounds leaf index) (InvalidMerkleProof, code 259)")]
+    InvalidMerkleProof,
+    #[msg("Leaf already claimed (AV-188): MerkleDistributor::claim on a leaf whose nullifier bit is already set — the leaf was claimed before (AlreadyClaimed, code 260)")]
+    AlreadyClaimed,
+    #[msg("Distribution expired (AV-188): MerkleDistributor::claim at current_slot >= expiry_slot — the claim window is closed; only the maker can reclaim now (DistributionExpired, code 261)")]
+    DistributionExpired,
+    #[msg("Distribution not expired (AV-188): MerkleDistributor::reclaim at current_slot < expiry_slot — open claims are still live and the maker cannot race them (DistributionNotExpired, code 262)")]
+    DistributionNotExpired,
+    #[msg("Distribution claims started (AV-342): MerkleDistributor::amend_merkle_root once a leaf has been claimed — the nullifier bitmap and claimed_amount are bound to the old root, so rewriting the root would strand the claimed accounting; the root is frozen once claimed_count > 0 (DistributionClaimsStarted, code 361)")]
+    DistributionClaimsStarted,
 }
