@@ -74195,6 +74195,100 @@ pub(crate) mod anchor_idl_tests {
         );
     }
 
+    /// AV-510: the HTLC errors (codes 251–255). Shared by the four
+    /// tests below.
+    const HTLC_ERRORS: [(&str, u32); 5] = [
+        ("InvalidHtlcLock", 251),
+        ("HtlcInvalidPreimage", 252),
+        ("HtlcHashlockMismatch", 253),
+        ("HtlcClaimExpired", 254),
+        ("HtlcRefundNotExpired", 255),
+    ];
+
+    #[test]
+    fn program_htlc_errors_have_escrow_error_arms() {
+        // AV-510: the five HTLC errors are returned by production
+        // state-machine paths (`HtlcLock::new` / `claim` / `refund`
+        // and the `amend_htlc_*` revisions) and every program
+        // handler maps through `escrow_error` — each needs an arm
+        // there, or a failed lock / claim / refund / revision
+        // surfaces no real code on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        for (name, code) in HTLC_ERRORS {
+            assert!(
+                arms.contains(name),
+                "escrow_error has no arm for EscrowError::{name} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_htlc_errors_are_error_code_variants() {
+        // AV-510: the five HTLC errors must also be `ErrorCode`
+        // variants — an `escrow_error` arm cannot name a variant
+        // the program's error enum never declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        for (name, code) in HTLC_ERRORS {
+            assert!(
+                variants.contains(name),
+                "ErrorCode has no {name} variant (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_htlc_errors_msg_cite_lib_codes() {
+        // AV-510: each variant carries a `#[msg]` citing its lib
+        // code 251–255, in the established "(<Variant>, code NNN)"
+        // form — the message is the only place the program-side code
+        // is written down, so a wrong number there is a silent lie
+        // to the client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        for (name, code) in HTLC_ERRORS {
+            let cite = format!("({name}, code {code})");
+            assert!(
+                src.contains(&cite),
+                "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_htlc_errors() {
+        // AV-510: the IDL code and the state machine's `code()`
+        // value agree for each of the five HTLC errors — the three
+        // tables (lib `code()`, IDL `errors`, program `#[msg]`) must
+        // pin the same number, or the client decodes a different
+        // error than the chain raised.
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        for (name, code) in HTLC_ERRORS {
+            let arm = format!("EscrowError::{name} => {code},");
+            assert!(
+                code_body.contains(&arm),
+                "lib code() does not map EscrowError::{name} to {code}"
+            );
+            let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+            assert!(
+                idl.contains(&entry),
+                "IDL does not carry {name} at code {code}"
+            );
+        }
+    }
+
     #[test]
     fn every_error_code_variant_has_escrow_error_arm() {
         // AV-506: the full-table pin — every `ErrorCode` variant

@@ -20252,6 +20252,27 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::InvalidJurorRegistry => {
             error!(ErrorCode::InvalidJurorRegistry)
         }
+        // AV-510: the HTLC errors (codes 251–255) — the hashlock /
+        // timelock state machine (`HtlcLock::new` / `claim` /
+        // `refund` and the `amend_htlc_*` revisions) returns them,
+        // and every handler maps through here, so without these arms
+        // a failed lock / claim / refund / revision surfaced no real
+        // code on-chain.
+        escrow_state::EscrowError::InvalidHtlcLock => {
+            error!(ErrorCode::InvalidHtlcLock)
+        }
+        escrow_state::EscrowError::HtlcInvalidPreimage => {
+            error!(ErrorCode::HtlcInvalidPreimage)
+        }
+        escrow_state::EscrowError::HtlcHashlockMismatch => {
+            error!(ErrorCode::HtlcHashlockMismatch)
+        }
+        escrow_state::EscrowError::HtlcClaimExpired => {
+            error!(ErrorCode::HtlcClaimExpired)
+        }
+        escrow_state::EscrowError::HtlcRefundNotExpired => {
+            error!(ErrorCode::HtlcRefundNotExpired)
+        }
     }
 }
 
@@ -20640,4 +20661,20 @@ pub enum ErrorCode {
     // stake revision surfaced no real code.
     #[msg("Invalid juror registry (AV-196): JurorRegistry::register / unregister / update_stake with a zero juror key, a zero stake, a duplicate key, a full book, or an unknown key (InvalidJurorRegistry, code 293)")]
     InvalidJurorRegistry,
+    // AV-510: the HTLC errors (codes 251–255) — the hashlock /
+    // timelock state machine (`HtlcLock::new` / `claim` / `refund`
+    // and the `amend_htlc_*` revisions) returns them, and every
+    // handler maps through `escrow_error`, so without these variants
+    // a failed lock / claim / refund / revision surfaced no real
+    // code.
+    #[msg("Invalid HTLC lock (AV-186): HtlcLock::new with a zero maker or taker key, a zero locked amount, or an expiry slot at or before the creation slot (InvalidHtlcLock, code 251)")]
+    InvalidHtlcLock,
+    #[msg("Invalid HTLC preimage (AV-186): HtlcLock::claim with an empty preimage or one longer than MAX_HTLC_PREIMAGE_LEN — the claim input is malformed, so it is never hashed (HtlcInvalidPreimage, code 252)")]
+    HtlcInvalidPreimage,
+    #[msg("HTLC hashlock mismatch (AV-186): HtlcLock::claim with a preimage whose SHA-256 digest does not equal the lock's hashlock (HtlcHashlockMismatch, code 253)")]
+    HtlcHashlockMismatch,
+    #[msg("HTLC claim expired (AV-186): HtlcLock::claim at current_slot >= expiry_slot — the taker's claim window is closed; only the maker can refund now (HtlcClaimExpired, code 254)")]
+    HtlcClaimExpired,
+    #[msg("HTLC refund not expired (AV-186): HtlcLock::refund at current_slot < expiry_slot — the taker's claim window is still open and the maker cannot race it (HtlcRefundNotExpired, code 255)")]
+    HtlcRefundNotExpired,
 }
