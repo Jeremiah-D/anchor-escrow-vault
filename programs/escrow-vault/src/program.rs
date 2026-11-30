@@ -20357,6 +20357,44 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::WinnerPaymentInvalidWindow => {
             error!(ErrorCode::WinnerPaymentInvalidWindow)
         }
+        // AV-514: the upgrade-authority errors (codes 242–245), the
+        // freeze-authority errors (codes 246–249) and the mint-safety
+        // error (code 250) — the upgrade authority state machine
+        // (`UpgradeAuthority::new` / `propose_handover` /
+        // `confirm_handover` / `cancel_handover`), the managed freeze
+        // authority (`ManagedFreezeAuthority::new` / `freeze` /
+        // `thaw` / `set_freeze_authority` / `require_unfrozen`) and
+        // `Escrow::check_mint_safety` return them, and every handler
+        // maps through here, so without these arms a failed handover,
+        // freeze toggle, frozen-escrow guard or mint check surfaced
+        // no real code on-chain.
+        escrow_state::EscrowError::InvalidUpgradeAuthority => {
+            error!(ErrorCode::InvalidUpgradeAuthority)
+        }
+        escrow_state::EscrowError::UpgradeHandoverPending => {
+            error!(ErrorCode::UpgradeHandoverPending)
+        }
+        escrow_state::EscrowError::NoUpgradeHandoverPending => {
+            error!(ErrorCode::NoUpgradeHandoverPending)
+        }
+        escrow_state::EscrowError::UpgradeHandoverDelayNotElapsed => {
+            error!(ErrorCode::UpgradeHandoverDelayNotElapsed)
+        }
+        escrow_state::EscrowError::InvalidFreezeAuthority => {
+            error!(ErrorCode::InvalidFreezeAuthority)
+        }
+        escrow_state::EscrowError::TokenAccountAlreadyFrozen => {
+            error!(ErrorCode::TokenAccountAlreadyFrozen)
+        }
+        escrow_state::EscrowError::TokenAccountNotFrozen => {
+            error!(ErrorCode::TokenAccountNotFrozen)
+        }
+        escrow_state::EscrowError::EscrowFrozen => {
+            error!(ErrorCode::EscrowFrozen)
+        }
+        escrow_state::EscrowError::UnsafeMint => {
+            error!(ErrorCode::UnsafeMint)
+        }
     }
 }
 
@@ -20824,4 +20862,33 @@ pub enum ErrorCode {
     WinnerPaymentWindowExpired,
     #[msg("Invalid winner-payment window (AV-209): WinnerPaymentWindow::new with a zero payment window, a zero bidder key, or a duplicate bidder in the ranking (WinnerPaymentInvalidWindow, code 322)")]
     WinnerPaymentInvalidWindow,
+    // AV-514: the upgrade-authority errors (codes 242–245), the
+    // freeze-authority errors (codes 246–249) and the mint-safety
+    // error (code 250) — the upgrade authority state machine
+    // (`UpgradeAuthority::new` / `propose_handover` /
+    // `confirm_handover` / `cancel_handover`), the managed freeze
+    // authority (`ManagedFreezeAuthority::new` / `freeze` /
+    // `thaw` / `set_freeze_authority` / `require_unfrozen`) and
+    // `Escrow::check_mint_safety` return them, and every handler
+    // maps through `escrow_error`, so without these variants a
+    // failed handover, freeze toggle, frozen-escrow guard or mint
+    // check surfaced no real code.
+    #[msg("Invalid upgrade authority (AV-179): UpgradeAuthority::new / propose_handover / ManagedFreezeAuthority::set_freeze_authority refused — the authority key is the zero key, or a handover / rotation proposes the key already in effect (InvalidUpgradeAuthority, code 242)")]
+    InvalidUpgradeAuthority,
+    #[msg("Upgrade handover already pending (AV-179): UpgradeAuthority::propose_handover refused — a handover proposal is already live; cancel it before proposing again (UpgradeHandoverPending, code 243)")]
+    UpgradeHandoverPending,
+    #[msg("No upgrade handover pending (AV-179): UpgradeAuthority::confirm_handover / cancel_handover refused — no handover proposal is live (NoUpgradeHandoverPending, code 244)")]
+    NoUpgradeHandoverPending,
+    #[msg("Upgrade handover delay not elapsed (AV-179): UpgradeAuthority::confirm_handover refused — the handover delay has not elapsed since the proposal; the successor must wait out the cooling period (UpgradeHandoverDelayNotElapsed, code 245)")]
+    UpgradeHandoverDelayNotElapsed,
+    #[msg("Invalid freeze authority (AV-180): ManagedFreezeAuthority::new / set_freeze_authority refused — the token account or the freeze authority is the zero key, or a rotation proposes the key already bound (InvalidFreezeAuthority, code 246)")]
+    InvalidFreezeAuthority,
+    #[msg("Token account already frozen (AV-180): ManagedFreezeAuthority::freeze refused — the token account is already frozen (strict toggle: freezing is never a silent no-op) (TokenAccountAlreadyFrozen, code 247)")]
+    TokenAccountAlreadyFrozen,
+    #[msg("Token account not frozen (AV-180): ManagedFreezeAuthority::thaw refused — the token account is not frozen (strict toggle) (TokenAccountNotFrozen, code 248)")]
+    TokenAccountNotFrozen,
+    #[msg("Escrow frozen (AV-180): ManagedFreezeAuthority::require_unfrozen refused — the managed token account is frozen: release, cancel and claim are locked until thaw (EscrowFrozen, code 249)")]
+    EscrowFrozen,
+    #[msg("Unsafe mint (AV-184): Escrow::check_mint_safety refused — the mint carries an escrow-hostile Token-2022 extension (frozen default account state, non-transferable, a 100% transfer fee, or an undisclosed permanent delegate); fail-closed: the escrow must not be created on such a mint (UnsafeMint, code 250)")]
+    UnsafeMint,
 }

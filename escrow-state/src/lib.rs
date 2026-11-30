@@ -74585,6 +74585,112 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    /// AV-514: the upgrade-authority errors (codes 242–245), the
+    /// freeze-authority errors (codes 246–249) and the mint-safety
+    /// error (code 250). Shared by the four tests below.
+    const UPGRADE_FREEZE_ERRORS: [(&str, u32); 9] = [
+        ("InvalidUpgradeAuthority", 242),
+        ("UpgradeHandoverPending", 243),
+        ("NoUpgradeHandoverPending", 244),
+        ("UpgradeHandoverDelayNotElapsed", 245),
+        ("InvalidFreezeAuthority", 246),
+        ("TokenAccountAlreadyFrozen", 247),
+        ("TokenAccountNotFrozen", 248),
+        ("EscrowFrozen", 249),
+        ("UnsafeMint", 250),
+    ];
+
+    #[test]
+    fn program_upgrade_freeze_errors_have_escrow_error_arms() {
+        // AV-514: the four upgrade-authority errors are returned by
+        // production state-machine paths (`UpgradeAuthority::new` /
+        // `propose_handover` / `confirm_handover` /
+        // `cancel_handover`), the four freeze-authority errors by
+        // (`ManagedFreezeAuthority::new` / `freeze` / `thaw` /
+        // `set_freeze_authority` / `require_unfrozen`) and
+        // `UnsafeMint` by `Escrow::check_mint_safety`, and every
+        // program handler maps through `escrow_error` — each needs
+        // an arm there, or a failed handover, freeze toggle,
+        // frozen-escrow guard or mint check surfaces no real code
+        // on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        for (name, code) in UPGRADE_FREEZE_ERRORS {
+            assert!(
+                arms.contains(name),
+                "escrow_error has no arm for EscrowError::{name} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_upgrade_freeze_errors_are_error_code_variants() {
+        // AV-514: the nine upgrade-authority, freeze-authority and
+        // mint-safety errors must also be `ErrorCode` variants — an
+        // `escrow_error` arm cannot name a variant the program's
+        // error enum never declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        for (name, code) in UPGRADE_FREEZE_ERRORS {
+            assert!(
+                variants.contains(name),
+                "ErrorCode has no {name} variant (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_upgrade_freeze_errors_msg_cite_lib_codes() {
+        // AV-514: each variant carries a `#[msg]` citing its lib
+        // code 242–250, in the established "(<Variant>, code NNN)"
+        // form — the message is the only place the program-side
+        // code is written down, so a wrong number there is a
+        // silent lie to the client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        for (name, code) in UPGRADE_FREEZE_ERRORS {
+            let cite = format!("({name}, code {code})");
+            assert!(
+                src.contains(&cite),
+                "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_upgrade_freeze_errors() {
+        // AV-514: the IDL code and the state machine's `code()`
+        // value agree for each of the nine upgrade-authority,
+        // freeze-authority and mint-safety errors — the three
+        // tables (lib `code()`, IDL `errors`, program `#[msg]`)
+        // must pin the same number, or the client decodes a
+        // different error than the chain raised.
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        for (name, code) in UPGRADE_FREEZE_ERRORS {
+            let arm = format!("EscrowError::{name} => {code},");
+            assert!(
+                code_body.contains(&arm),
+                "lib code() does not map EscrowError::{name} to {code}"
+            );
+            let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+            assert!(
+                idl.contains(&entry),
+                "IDL does not carry {name} at code {code}"
+            );
+        }
+    }
+
     #[test]
     fn every_error_code_variant_has_escrow_error_arm() {
         // AV-506: the full-table pin — every `ErrorCode` variant
