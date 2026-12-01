@@ -20479,6 +20479,46 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::OraclePriceUnreliable => {
             error!(ErrorCode::OraclePriceUnreliable)
         }
+        // AV-518: the milestone-verification and inspection errors
+        // (codes 323–332) — the milestone verifier
+        // (`with_milestone_verifier` / `release_milestone` /
+        // `release_milestone_verified`) and the inspection period
+        // (`InspectionPeriod::new` / `dispute` / `settle`) return
+        // them, and every handler maps through here, so without
+        // these arms a zero verifier, a bypassed gate, an unbound
+        // verified path, a mismatched or expired or replayed
+        // attestation, or a bad, foreign, expired or premature
+        // inspection window surfaced no real code on-chain.
+        escrow_state::EscrowError::InvalidMilestoneVerifier => {
+            error!(ErrorCode::InvalidMilestoneVerifier)
+        }
+        escrow_state::EscrowError::MilestoneVerifierRequired => {
+            error!(ErrorCode::MilestoneVerifierRequired)
+        }
+        escrow_state::EscrowError::MilestoneVerifierNotBound => {
+            error!(ErrorCode::MilestoneVerifierNotBound)
+        }
+        escrow_state::EscrowError::MilestoneAttestationInvalid => {
+            error!(ErrorCode::MilestoneAttestationInvalid)
+        }
+        escrow_state::EscrowError::MilestoneAttestationExpired => {
+            error!(ErrorCode::MilestoneAttestationExpired)
+        }
+        escrow_state::EscrowError::MilestoneAttestationReplay => {
+            error!(ErrorCode::MilestoneAttestationReplay)
+        }
+        escrow_state::EscrowError::InspectionInvalidWindow => {
+            error!(ErrorCode::InspectionInvalidWindow)
+        }
+        escrow_state::EscrowError::InspectionNotTaker => {
+            error!(ErrorCode::InspectionNotTaker)
+        }
+        escrow_state::EscrowError::InspectionWindowExpired => {
+            error!(ErrorCode::InspectionWindowExpired)
+        }
+        escrow_state::EscrowError::InspectionNotDue => {
+            error!(ErrorCode::InspectionNotDue)
+        }
     }
 }
 
@@ -21037,4 +21077,34 @@ pub enum ErrorCode {
     OraclePriceStale,
     #[msg("Oracle price unreliable (AV-193): the oracle quote exists but is not actionable — a non-trading aggregate status, a non-positive price, a confidence interval wider than max_conf_bps of the price, a normalization overflow / round-to-zero, or (Switchboard) an unmet oracle-result quorum (OraclePriceUnreliable, code 281)")]
     OraclePriceUnreliable,
+    // AV-518: the milestone-verification and inspection errors
+    // (codes 323–332) — the milestone verifier
+    // (`with_milestone_verifier` / `release_milestone` /
+    // `release_milestone_verified`) and the inspection period
+    // (`InspectionPeriod::new` / `dispute` / `settle`) return them,
+    // and every handler maps through `escrow_error`, so without
+    // these variants a zero verifier, a bypassed gate, an unbound
+    // verified path, a mismatched or expired or replayed
+    // attestation, or a bad, foreign, expired or premature
+    // inspection window surfaced no real code on-chain.
+    #[msg("Invalid milestone verifier (AV-210): Escrow::with_milestone_verifier refused — the zero key, the unbound sentinel, cannot be bound as a verifier (a gate that never opens) (InvalidMilestoneVerifier, code 323)")]
+    InvalidMilestoneVerifier,
+    #[msg("Milestone verifier required (AV-210): the plain Escrow::release_milestone path on an escrow with a verifier bound — the gated path cannot be bypassed by simply not mentioning the verifier; the caller must use Escrow::release_milestone_verified with a valid attestation (MilestoneVerifierRequired, code 324)")]
+    MilestoneVerifierRequired,
+    #[msg("Milestone verifier not bound (AV-210): Escrow::release_milestone_verified on an escrow with no verifier bound — the verified path needs a gate to check against (MilestoneVerifierNotBound, code 325)")]
+    MilestoneVerifierNotBound,
+    #[msg("Milestone attestation invalid (AV-210): a verifier attestation whose vault, milestone index, or tranche hash does not match the release being attempted, or whose Ed25519 signature does not verify over the bound terms — all binding failures share this error so a prober learns nothing about which binding failed (MilestoneAttestationInvalid, code 326)")]
+    MilestoneAttestationInvalid,
+    #[msg("Milestone attestation expired (AV-210): a verifier attestation presented after its own expires_at — a release at now > expires_at; a release exactly at expires_at is still valid, the AV-206 deadline convention (MilestoneAttestationExpired, code 327)")]
+    MilestoneAttestationExpired,
+    #[msg("Milestone attestation replay (AV-210): a verifier attestation replayed for a milestone that is already released — the attestation authorized exactly one release, and that release already settled (MilestoneAttestationReplay, code 328)")]
+    MilestoneAttestationReplay,
+    #[msg("Inspection invalid window (AV-211): InspectionPeriod::new with a zero taker key, a zero inspection window, or a deadline that overflows u64 — a window that could never be inspected, or whose deadline cannot be represented, must not be constructed (InspectionInvalidWindow, code 329)")]
+    InspectionInvalidWindow,
+    #[msg("Inspection not taker (AV-211): InspectionPeriod::dispute by anyone other than the window's taker — refused before any window check, so a prober learns nothing about the window (InspectionNotTaker, code 330)")]
+    InspectionNotTaker,
+    #[msg("Inspection window expired (AV-211): InspectionPeriod::dispute at or after the window's deadline — the window is over, so the caller must settle instead of disputing a closed window (InspectionWindowExpired, code 331)")]
+    InspectionWindowExpired,
+    #[msg("Inspection not due (AV-211): InspectionPeriod::settle before the window's deadline — the window is the taker's, and it runs its full course before any automatic release (InspectionNotDue, code 332)")]
+    InspectionNotDue,
 }
