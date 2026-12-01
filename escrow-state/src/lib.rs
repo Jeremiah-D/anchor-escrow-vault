@@ -75193,6 +75193,105 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    /// AV-520: the release-gate and cap errors (codes 313, 315–318;
+    /// 314 already mapped). Shared by the four tests below.
+    const RELEASE_GATE_CAP_ERRORS: [(&str, u32); 5] = [
+        ("SealedBidPricingLocked", 313),
+        ("DeliveryNotConfirmed", 315),
+        ("ReleaseExceedsCap", 316),
+        ("InvalidVoteLock", 317),
+        ("SpendCapExceeded", 318),
+    ];
+
+    #[test]
+    fn program_release_gate_cap_errors_have_escrow_error_arms() {
+        // AV-520: the five release-gate and cap errors are returned
+        // by production state-machine paths (the sealed-bid pricing
+        // lock in `sealed_bid.rs:248` / `:631`, the delivery gate in
+        // `require_delivery_confirmed`, the per-call cap in
+        // `require_release_within_cap`, the vote-escrow lock checks
+        // in `vote_escrow.rs`, the delegation spend-cap check), and
+        // every program handler maps through `escrow_error` — each
+        // needs an arm there, or a locked pricing rule, an
+        // unconfirmed delivery, an over-cap release, a malformed
+        // vote lock, or a spend-cap breach surfaces no real code
+        // on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        for (name, code) in RELEASE_GATE_CAP_ERRORS {
+            assert!(
+                arms.contains(name),
+                "escrow_error has no arm for EscrowError::{name} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_release_gate_cap_errors_are_error_code_variants() {
+        // AV-520: the five release-gate and cap errors must also be
+        // `ErrorCode` variants — an `escrow_error` arm cannot name
+        // a variant the program's error enum never declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        for (name, code) in RELEASE_GATE_CAP_ERRORS {
+            assert!(
+                variants.contains(name),
+                "ErrorCode has no {name} variant (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_release_gate_cap_errors_msg_cite_lib_codes() {
+        // AV-520: each variant carries a `#[msg]` citing its lib
+        // code 313, 315–318, in the established "(<Variant>, code
+        // NNN)" form — the message is the only place the
+        // program-side code is written down, so a wrong number
+        // there is a silent lie to the client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        for (name, code) in RELEASE_GATE_CAP_ERRORS {
+            let cite = format!("({name}, code {code})");
+            assert!(
+                src.contains(&cite),
+                "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_release_gate_cap_errors() {
+        // AV-520: the IDL code and the state machine's `code()`
+        // value agree for each of the five release-gate and cap
+        // errors — the three tables (lib `code()`, IDL `errors`,
+        // program `#[msg]`) must pin the same number, or the client
+        // decodes a different error than the chain raised.
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        for (name, code) in RELEASE_GATE_CAP_ERRORS {
+            let arm = format!("EscrowError::{name} => {code},");
+            assert!(
+                code_body.contains(&arm),
+                "lib code() does not map EscrowError::{name} to {code}"
+            );
+            let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+            assert!(
+                idl.contains(&entry),
+                "IDL does not carry {name} at code {code}"
+            );
+        }
+    }
+
     #[test]
     fn every_error_code_variant_has_escrow_error_arm() {
         // AV-506: the full-table pin — every `ErrorCode` variant

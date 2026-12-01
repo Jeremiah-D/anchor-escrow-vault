@@ -20545,6 +20545,32 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::CredentialRevoked => {
             error!(ErrorCode::CredentialRevoked)
         }
+        // AV-520: the release-gate and cap errors (codes 313,
+        // 315–318; 314 already mapped) — the sealed-bid pricing
+        // lock (`with_vickrey` / `amend_sealed_bid_pricing`), the
+        // delivery-confirmation gate (`require_delivery_confirmed`),
+        // the per-call release cap (`require_release_within_cap`),
+        // the vote-escrow lock checks (`vote_escrow.rs`), and the
+        // delegation spend-cap check return them, and every handler
+        // maps through here, so without these arms a locked pricing
+        // rule, an unconfirmed delivery, an over-cap release, a
+        // malformed vote lock, or a spend-cap breach surfaced no
+        // real code on-chain.
+        escrow_state::EscrowError::SealedBidPricingLocked => {
+            error!(ErrorCode::SealedBidPricingLocked)
+        }
+        escrow_state::EscrowError::DeliveryNotConfirmed => {
+            error!(ErrorCode::DeliveryNotConfirmed)
+        }
+        escrow_state::EscrowError::ReleaseExceedsCap => {
+            error!(ErrorCode::ReleaseExceedsCap)
+        }
+        escrow_state::EscrowError::InvalidVoteLock => {
+            error!(ErrorCode::InvalidVoteLock)
+        }
+        escrow_state::EscrowError::SpendCapExceeded => {
+            error!(ErrorCode::SpendCapExceeded)
+        }
     }
 }
 
@@ -21153,4 +21179,22 @@ pub enum ErrorCode {
     CredentialExpired,
     #[msg("Credential revoked (AV-212): a credential the issuer's revocation query reports as revoked — revoked whatever its signature says, and the verdict comes from the issuer's registry, never from a flag the holder could set (CredentialRevoked, code 338)")]
     CredentialRevoked,
+    // AV-520: the release-gate and cap errors (codes 313, 315–318;
+    // 314 already mapped) — the sealed-bid pricing lock, the
+    // delivery-confirmation gate, the per-call release cap, the
+    // vote-escrow lock, and the delegation spend cap return them,
+    // and every handler maps through `escrow_error`, so without
+    // these variants a locked pricing rule, an unconfirmed delivery,
+    // an over-cap release, a malformed vote lock, or a spend-cap
+    // breach surfaced no real code on-chain.
+    #[msg("Sealed-bid pricing locked (AV-200): SealedBidAuction::with_vickrey / amend_sealed_bid_pricing after the first commitment has landed or on a terminal auction — the pricing rule may not be rewritten once bidders have entered the game (SealedBidPricingLocked, code 313)")]
+    SealedBidPricingLocked,
+    #[msg("Delivery not confirmed (AV-203): a taker payout path (Escrow::release, Escrow::claim or Escrow::release_milestone) on an escrow that opted into delivery confirmation via Escrow::with_delivery_confirmation before the taker confirmed receipt with Escrow::confirm_delivery — the unilateral exits and the arbiter's Escrow::resolve are deliberately not gated (DeliveryNotConfirmed, code 315)")]
+    DeliveryNotConfirmed,
+    #[msg("Release exceeds cap (AV-205): a taker payout call (Escrow::release, Escrow::claim, Escrow::release_milestone, Escrow::release_split or Escrow::release_payout_split) — or a dual-control declaration (Escrow::initiate_release) — whose gross amount exceeds the escrow's per-call release cap set via Escrow::with_max_release_per_call / Escrow::update_release_cap (ReleaseExceedsCap, code 316)")]
+    ReleaseExceedsCap,
+    #[msg("Invalid vote lock (AV-207): a malformed vote-escrow lock request — a VoteEscrowLock opened with a zero amount or a zero duration, extended to an end at or before the current end (or at or before now), or exited / extended after it already exited (InvalidVoteLock, code 317)")]
+    InvalidVoteLock,
+    #[msg("Spend cap exceeded (AV-208): an operator release whose gross amount would push the grant's cumulative spent volume past its spend cap (see Escrow::delegate_authority_with_spend_cap) — the grant itself survives, the cap is a volume bound, not a revocation, and a refused release consumes nothing (SpendCapExceeded, code 318)")]
+    SpendCapExceeded,
 }
