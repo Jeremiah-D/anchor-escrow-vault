@@ -75399,6 +75399,117 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    /// AV-522: the settlement, funding and chain errors (codes
+    /// 350–356, 358–360). Shared by the four tests below.
+    const SETTLEMENT_FUNDING_CHAIN_ERRORS: [(&str, u32); 10] = [
+        ("SettlementMintNotAllowlisted", 350),
+        ("InvalidPartialFunding", 351),
+        ("InvalidRentPayer", 352),
+        ("ChainLinkActive", 353),
+        ("InvalidChainLink", 354),
+        ("MilestoneClaimExpired", 355),
+        ("FundingNotStarted", 356),
+        ("InvalidCollectionAllowlist", 358),
+        ("InvalidAutoUnpauseAt", 359),
+        ("GovernanceProposalExpired", 360),
+    ];
+
+    #[test]
+    fn program_settlement_funding_chain_errors_have_escrow_error_arms() {
+        // AV-522: the ten settlement, funding and chain errors are
+        // returned by production state-machine paths (the
+        // settlement-mint allowlist in `settlement_allowlist.rs`,
+        // the partial-funding and rent-payer configuration in
+        // `chain.rs` / `lib.rs`, the chain link in `chain.rs`, the
+        // milestone claim deadline in `lib.rs:33540`, the funding
+        // start window in `lib.rs:10252`, the collection allowlist
+        // in `nft_escrow.rs`, the auto-unpause schedule in
+        // `lib.rs:25363` and the governance proposal expiry in
+        // `lib.rs:27886`), and every program handler maps through
+        // `escrow_error` — each needs an arm there, or a
+        // non-allowlisted settlement mint, a partial-funding misuse,
+        // a zero rent payer, an active or invalid chain link, an
+        // expired milestone claim, a too-early funding, an oversized
+        // collection allowlist, a past auto-unpause time, or an
+        // expired governance proposal surfaces no real code on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        for (name, code) in SETTLEMENT_FUNDING_CHAIN_ERRORS {
+            assert!(
+                arms.contains(name),
+                "escrow_error has no arm for EscrowError::{name} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_settlement_funding_chain_errors_are_error_code_variants() {
+        // AV-522: the ten settlement, funding and chain errors must
+        // also be `ErrorCode` variants — an `escrow_error` arm
+        // cannot name a variant the program's error enum never
+        // declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        for (name, code) in SETTLEMENT_FUNDING_CHAIN_ERRORS {
+            assert!(
+                variants.contains(name),
+                "ErrorCode has no {name} variant (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_settlement_funding_chain_errors_msg_cite_lib_codes() {
+        // AV-522: each variant carries a `#[msg]` citing its lib
+        // code 350–356 / 358–360, in the established "(<Variant>,
+        // code NNN)" form — the message is the only place the
+        // program-side code is written down, so a wrong number
+        // there is a silent lie to the client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        for (name, code) in SETTLEMENT_FUNDING_CHAIN_ERRORS {
+            let cite = format!("({name}, code {code})");
+            assert!(
+                src.contains(&cite),
+                "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_settlement_funding_chain_errors() {
+        // AV-522: the IDL code and the state machine's `code()`
+        // value agree for each of the ten settlement, funding and
+        // chain errors — the three tables (lib `code()`, IDL
+        // `errors`, program `#[msg]`) must pin the same number, or
+        // the client decodes a different error than the chain
+        // raised.
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        for (name, code) in SETTLEMENT_FUNDING_CHAIN_ERRORS {
+            let arm = format!("EscrowError::{name} => {code},");
+            assert!(
+                code_body.contains(&arm),
+                "lib code() does not map EscrowError::{name} to {code}"
+            );
+            let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+            assert!(
+                idl.contains(&entry),
+                "IDL does not carry {name} at code {code}"
+            );
+        }
+    }
+
     #[test]
     fn every_error_code_variant_has_escrow_error_arm() {
         // AV-506: the full-table pin — every `ErrorCode` variant

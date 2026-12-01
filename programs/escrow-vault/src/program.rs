@@ -20610,6 +20610,49 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::SettlementRateExpired => {
             error!(ErrorCode::SettlementRateExpired)
         }
+        // AV-522: the settlement, funding and chain errors (codes
+        // 350–356, 358–360) — the settlement-mint allowlist, the
+        // partial-funding and rent-payer configuration, the chain
+        // link, the milestone claim deadline, the funding start
+        // window, the collection allowlist, the auto-unpause
+        // schedule and the governance proposal expiry return them,
+        // and every handler maps through here, so without these
+        // arms a non-allowlisted settlement mint, a partial-funding
+        // misuse, a zero rent payer, an active or invalid chain
+        // link, an expired milestone claim, a too-early funding, an
+        // oversized collection allowlist, a past auto-unpause time,
+        // or an expired governance proposal surfaced no real code
+        // on-chain.
+        escrow_state::EscrowError::SettlementMintNotAllowlisted => {
+            error!(ErrorCode::SettlementMintNotAllowlisted)
+        }
+        escrow_state::EscrowError::InvalidPartialFunding => {
+            error!(ErrorCode::InvalidPartialFunding)
+        }
+        escrow_state::EscrowError::InvalidRentPayer => {
+            error!(ErrorCode::InvalidRentPayer)
+        }
+        escrow_state::EscrowError::ChainLinkActive => {
+            error!(ErrorCode::ChainLinkActive)
+        }
+        escrow_state::EscrowError::InvalidChainLink => {
+            error!(ErrorCode::InvalidChainLink)
+        }
+        escrow_state::EscrowError::MilestoneClaimExpired => {
+            error!(ErrorCode::MilestoneClaimExpired)
+        }
+        escrow_state::EscrowError::FundingNotStarted => {
+            error!(ErrorCode::FundingNotStarted)
+        }
+        escrow_state::EscrowError::InvalidCollectionAllowlist => {
+            error!(ErrorCode::InvalidCollectionAllowlist)
+        }
+        escrow_state::EscrowError::InvalidAutoUnpauseAt => {
+            error!(ErrorCode::InvalidAutoUnpauseAt)
+        }
+        escrow_state::EscrowError::GovernanceProposalExpired => {
+            error!(ErrorCode::GovernanceProposalExpired)
+        }
     }
 }
 
@@ -21267,4 +21310,39 @@ pub enum ErrorCode {
     SettlementRateInvalid,
     #[msg("Settlement rate expired (AV-217): a settlement-rate attestation presented after its own expires_at — a release at now > expires_at; a release exactly at expires_at is still valid, the AV-206 deadline convention (SettlementRateExpired, code 348)")]
     SettlementRateExpired,
+    // AV-522: the settlement, funding and chain errors (codes
+    // 350–356, 358–360) — the settlement-mint allowlist
+    // (`settlement_allowlist.rs`), the partial-funding and
+    // rent-payer configuration (`chain.rs` / `lib.rs`), the chain
+    // link (`chain.rs`), the milestone claim deadline
+    // (`lib.rs:33540`), the funding start window (`lib.rs:10252`),
+    // the collection allowlist (`nft_escrow.rs`), the auto-unpause
+    // schedule (`lib.rs:25363`) and the governance proposal expiry
+    // (`lib.rs:27886`) return them, and every handler maps through
+    // `escrow_error`, so without these variants a non-allowlisted
+    // settlement mint, a partial-funding misuse, a zero rent payer,
+    // an active or invalid chain link, an expired milestone claim,
+    // a too-early funding, an oversized collection allowlist, a
+    // past auto-unpause time, or an expired governance proposal
+    // surfaced no real code on-chain.
+    #[msg("Settlement mint not allowlisted (AV-218): a settled release whose attestation's settlement mint is not on the configured settlement-mint allowlist — refused before rate verification or conversion pricing (SettlementMintNotAllowlisted, code 350)")]
+    SettlementMintNotAllowlisted,
+    #[msg("Invalid partial funding (AV-220): partial-funding misconfiguration or misuse — with_partial_funding on an escrow that already carries an AV-111 funding plan, with_funding_plan on a partial-funding escrow, fund_partial on an escrow without the partial-funding opt-in, or fund on a partial-funding escrow (InvalidPartialFunding, code 351)")]
+    InvalidPartialFunding,
+    #[msg("Invalid rent payer (AV-222): rent-payer misconfiguration — with_rent_payer with a zero payer key (InvalidRentPayer, code 352)")]
+    InvalidRentPayer,
+    #[msg("Chain link active (AV-223): a plain single-side release on an escrow whose live chain link diverts its settlement, or a second link_chain on an already chain-linked escrow (ChainLinkActive, code 353)")]
+    ChainLinkActive,
+    #[msg("Invalid chain link (AV-223): chain-link misconfiguration — link_chain or release_chain with a zero or self-referential escrow id, or a pair op on an escrow whose link names a different downstream (InvalidChainLink, code 354)")]
+    InvalidChainLink,
+    #[msg("Milestone claim expired (AV-225): a milestone tranche claimed strictly after its claim deadline — the claim is rejected and the tranche amount returns to the refundable remainder, not forfeited, reclaimable by the initializer via the normal cancel path (MilestoneClaimExpired, code 355)")]
+    MilestoneClaimExpired,
+    #[msg("Funding not started (AV-228): funding attempted before the funding start window opens — fund / fund_with_slot while now < funding_start; funding at or after the window is ungated, and an escrow with no window never reports this error (FundingNotStarted, code 356)")]
+    FundingNotStarted,
+    #[msg("Invalid collection allowlist (AV-284): update_collection_allowlist with more than MAX_COLLECTION_ALLOWLIST distinct collections — the revision is refused fail-closed and the original collection gate is left untouched (InvalidCollectionAllowlist, code 358)")]
+    InvalidCollectionAllowlist,
+    #[msg("Invalid auto unpause at (AV-287): amend_auto_unpause_at with a new Some(t) at or before now — a schedule that is already due on arrival would fire on the very next clock-bearing transition, before anyone could read it; the live schedule is left untouched (InvalidAutoUnpauseAt, code 359)")]
+    InvalidAutoUnpauseAt,
+    #[msg("Governance proposal expired (AV-337): execute_governance on a proposal past its expiry — a forgotten proposal must not execute months later, after its config intent and the escrow's context have drifted; the proposal is left live, the exit is cancel_governance (GovernanceProposalExpired, code 360)")]
+    GovernanceProposalExpired,
 }
