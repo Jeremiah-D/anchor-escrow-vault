@@ -20519,6 +20519,32 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::InspectionNotDue => {
             error!(ErrorCode::InspectionNotDue)
         }
+        // AV-519: the credential-gate errors (codes 333–338) — the
+        // credential gate (`with_credential_gate` /
+        // `release_with_credential`) and the credential verifier
+        // (`credential_gate.rs` expiry / revocation / signature
+        // checks) return them, and every handler maps through here,
+        // so without these arms a zero issuer, a bypassed gate, an
+        // unbound credentialed path, or an invalid, expired or
+        // revoked credential surfaced no real code on-chain.
+        escrow_state::EscrowError::InvalidCredentialIssuer => {
+            error!(ErrorCode::InvalidCredentialIssuer)
+        }
+        escrow_state::EscrowError::CredentialGateRequired => {
+            error!(ErrorCode::CredentialGateRequired)
+        }
+        escrow_state::EscrowError::CredentialGateNotBound => {
+            error!(ErrorCode::CredentialGateNotBound)
+        }
+        escrow_state::EscrowError::CredentialInvalid => {
+            error!(ErrorCode::CredentialInvalid)
+        }
+        escrow_state::EscrowError::CredentialExpired => {
+            error!(ErrorCode::CredentialExpired)
+        }
+        escrow_state::EscrowError::CredentialRevoked => {
+            error!(ErrorCode::CredentialRevoked)
+        }
     }
 }
 
@@ -21107,4 +21133,24 @@ pub enum ErrorCode {
     InspectionWindowExpired,
     #[msg("Inspection not due (AV-211): InspectionPeriod::settle before the window's deadline — the window is the taker's, and it runs its full course before any automatic release (InspectionNotDue, code 332)")]
     InspectionNotDue,
+    // AV-519: the credential-gate errors (codes 333–338) — the
+    // credential gate (`with_credential_gate` /
+    // `release_with_credential`) and the credential verifier
+    // (`credential_gate.rs` expiry / revocation / signature checks)
+    // return them, and every handler maps through `escrow_error`,
+    // so without these variants a zero issuer, a bypassed gate, an
+    // unbound credentialed path, or an invalid, expired or revoked
+    // credential surfaced no real code on-chain.
+    #[msg("Invalid credential issuer (AV-212): Escrow::with_credential_gate refused — the zero key, the unbound sentinel, cannot be bound as an issuer (a gate that never opens) (InvalidCredentialIssuer, code 333)")]
+    InvalidCredentialIssuer,
+    #[msg("Credential gate required (AV-212): the plain Escrow::release path on an escrow with a credential issuer bound — the gated path cannot be bypassed by simply not mentioning the credential; the caller must use Escrow::release_with_credential with a valid issuer credential (CredentialGateRequired, code 334)")]
+    CredentialGateRequired,
+    #[msg("Credential gate not bound (AV-212): Escrow::release_with_credential on an escrow with no credential issuer bound — the credentialed path needs a gate to check against (CredentialGateNotBound, code 335)")]
+    CredentialGateNotBound,
+    #[msg("Credential invalid (AV-212): a credential whose taker does not match the escrow's taker, or whose Ed25519 signature does not verify over the bound taker and expiry — both failures share this error so a prober learns nothing about which failed (CredentialInvalid, code 336)")]
+    CredentialInvalid,
+    #[msg("Credential expired (AV-212): a credential presented after its own expires_at — a release at now > expires_at; a release exactly at expires_at is still valid, the AV-206 deadline convention (CredentialExpired, code 337)")]
+    CredentialExpired,
+    #[msg("Credential revoked (AV-212): a credential the issuer's revocation query reports as revoked — revoked whatever its signature says, and the verdict comes from the issuer's registry, never from a flag the holder could set (CredentialRevoked, code 338)")]
+    CredentialRevoked,
 }
