@@ -20453,6 +20453,32 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::ChannelBalanceMismatch => {
             error!(ErrorCode::ChannelBalanceMismatch)
         }
+        // AV-517: the rental and oracle errors (codes 268–270,
+        // 279–281) — the rental escrow (`RentalEscrow::new` /
+        // `return_asset` / `cancel`) and the oracle adapter (Pyth /
+        // Switchboard quote validation) return them, and every
+        // handler maps through here, so without these arms a bad
+        // lease, a return on a terminal rental, a refused cancel, a
+        // malformed oracle account, a stale quote or an unreliable
+        // quote surfaced no real code on-chain.
+        escrow_state::EscrowError::InvalidRentalTerms => {
+            error!(ErrorCode::InvalidRentalTerms)
+        }
+        escrow_state::EscrowError::RentalNotActive => {
+            error!(ErrorCode::RentalNotActive)
+        }
+        escrow_state::EscrowError::RentalCancelNotAllowed => {
+            error!(ErrorCode::RentalCancelNotAllowed)
+        }
+        escrow_state::EscrowError::InvalidOracleAccount => {
+            error!(ErrorCode::InvalidOracleAccount)
+        }
+        escrow_state::EscrowError::OraclePriceStale => {
+            error!(ErrorCode::OraclePriceStale)
+        }
+        escrow_state::EscrowError::OraclePriceUnreliable => {
+            error!(ErrorCode::OraclePriceUnreliable)
+        }
     }
 }
 
@@ -20991,4 +21017,24 @@ pub enum ErrorCode {
     StaleChannelNonce,
     #[msg("Payment-channel balance mismatch (AV-197): a channel update whose balance_a + balance_b (summed in u128) does not equal the channel's total — no update may mint or burn lamports (ChannelBalanceMismatch, code 303)")]
     ChannelBalanceMismatch,
+    // AV-517: the rental and oracle errors (codes 268–270, 279–281)
+    // — the rental escrow (`RentalEscrow::new` / `return_asset` /
+    // `cancel`) and the oracle adapter (Pyth / Switchboard quote
+    // validation) return them, and every handler maps through
+    // `escrow_error`, so without these variants a bad lease, a
+    // return on a terminal rental, a refused cancel, a malformed
+    // oracle account, a stale quote or an unreliable quote surfaced
+    // no real code on-chain.
+    #[msg("Invalid rental terms (AV-190): RentalEscrow::new refused — a zero owner or renter key, owner and renter being the same key (a self-lease), a zero rent amount, an empty term (term_end_slot <= term_start_slot), a zero slots_per_day (the overdue computation would divide by zero), or a late-fee rate/cap above 10_000 bps (InvalidRentalTerms, code 268)")]
+    InvalidRentalTerms,
+    #[msg("Rental not active (AV-190): RentalEscrow::return_asset on a rental already in a terminal state (Returned, ReturnedLate, Cancelled) (RentalNotActive, code 269)")]
+    RentalNotActive,
+    #[msg("Rental cancel not allowed (AV-190): RentalEscrow::cancel refused — the term has already started (the renter has custody; the asset must be returned, not cancelled) or the rental is already in a terminal state (RentalCancelNotAllowed, code 270)")]
+    RentalCancelNotAllowed,
+    #[msg("Invalid oracle account (AV-193): the oracle account is shorter than PYTH_MIN_ACCOUNT_LEN, the header mismatches (magic / ver / atype / ptype), or the exponent is outside [-18, 0] (cannot normalize safely) (InvalidOracleAccount, code 279)")]
+    InvalidOracleAccount,
+    #[msg("Oracle price stale (AV-193): the oracle's publish timestamp is missing, non-positive, in the future, or older than the configured max_age_secs — a stale quote never gates a payout (OraclePriceStale, code 280)")]
+    OraclePriceStale,
+    #[msg("Oracle price unreliable (AV-193): the oracle quote exists but is not actionable — a non-trading aggregate status, a non-positive price, a confidence interval wider than max_conf_bps of the price, a normalization overflow / round-to-zero, or (Switchboard) an unmet oracle-result quorum (OraclePriceUnreliable, code 281)")]
+    OraclePriceUnreliable,
 }
