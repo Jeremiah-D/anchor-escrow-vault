@@ -20571,6 +20571,45 @@ fn escrow_error(e: escrow_state::EscrowError) -> Error {    // One program error
         escrow_state::EscrowError::SpendCapExceeded => {
             error!(ErrorCode::SpendCapExceeded)
         }
+        // AV-521: the option, delegation and settlement errors
+        // (codes 339–348) — the option escrow, the time-bounded
+        // operator grant, and the settlement-mint binding and rate
+        // attestation return them, and every handler maps through
+        // here, so without these arms an invalid option term, a
+        // non-buyer exercise, an expired or unexpired option, a
+        // double settlement, a strike mismatch, an expired
+        // delegation, an unbound settlement mint, or an invalid or
+        // expired rate attestation surfaced no real code on-chain.
+        escrow_state::EscrowError::InvalidOptionTerms => {
+            error!(ErrorCode::InvalidOptionTerms)
+        }
+        escrow_state::EscrowError::OptionNotBuyer => {
+            error!(ErrorCode::OptionNotBuyer)
+        }
+        escrow_state::EscrowError::OptionExpired => {
+            error!(ErrorCode::OptionExpired)
+        }
+        escrow_state::EscrowError::OptionNotExpired => {
+            error!(ErrorCode::OptionNotExpired)
+        }
+        escrow_state::EscrowError::OptionAlreadySettled => {
+            error!(ErrorCode::OptionAlreadySettled)
+        }
+        escrow_state::EscrowError::OptionStrikeMismatch => {
+            error!(ErrorCode::OptionStrikeMismatch)
+        }
+        escrow_state::EscrowError::DelegationExpired => {
+            error!(ErrorCode::DelegationExpired)
+        }
+        escrow_state::EscrowError::SettlementMintNotBound => {
+            error!(ErrorCode::SettlementMintNotBound)
+        }
+        escrow_state::EscrowError::SettlementRateInvalid => {
+            error!(ErrorCode::SettlementRateInvalid)
+        }
+        escrow_state::EscrowError::SettlementRateExpired => {
+            error!(ErrorCode::SettlementRateExpired)
+        }
     }
 }
 
@@ -21197,4 +21236,35 @@ pub enum ErrorCode {
     InvalidVoteLock,
     #[msg("Spend cap exceeded (AV-208): an operator release whose gross amount would push the grant's cumulative spent volume past its spend cap (see Escrow::delegate_authority_with_spend_cap) — the grant itself survives, the cap is a volume bound, not a revocation, and a refused release consumes nothing (SpendCapExceeded, code 318)")]
     SpendCapExceeded,
+    // AV-521: the option, delegation and settlement errors (codes
+    // 339–348) — the option escrow (`option_escrow.rs` exercise /
+    // expiry settlement), the time-bounded operator grant
+    // (`DelegationExpired`), and the settlement-mint binding and
+    // rate attestation (`settlement_mint.rs`) return them, and
+    // every handler maps through `escrow_error`, so without these
+    // variants an invalid option term, a non-buyer exercise, an
+    // expired or unexpired option, a double settlement, a strike
+    // mismatch, an expired delegation, an unbound settlement mint,
+    // or an invalid or expired rate attestation surfaced no real
+    // code on-chain.
+    #[msg("Invalid option terms (AV-214): option-escrow terms misconfiguration — a zero party key, seller == buyer, or a zero underlying / premium / strike / expiry (InvalidOptionTerms, code 339)")]
+    InvalidOptionTerms,
+    #[msg("Option not buyer (AV-214): exercise attempted by anyone but the option's buyer (OptionNotBuyer, code 340)")]
+    OptionNotBuyer,
+    #[msg("Option expired (AV-214): exercise at or after the option's expiry — the window closed, only expiry settlement remains (OptionExpired, code 341)")]
+    OptionExpired,
+    #[msg("Option not expired (AV-214): expiry settlement before the expiry timestamp — the buyer's window is still open (OptionNotExpired, code 342)")]
+    OptionNotExpired,
+    #[msg("Option already settled (AV-214): exercise or expiry on an option that already settled (exercised or expired) — terminal states settle once (OptionAlreadySettled, code 343)")]
+    OptionAlreadySettled,
+    #[msg("Option strike mismatch (AV-214): exercise payment other than the fixed strike — the strike never moves with the market, so any other payment is a mispriced exercise, not a partial one (OptionStrikeMismatch, code 344)")]
+    OptionStrikeMismatch,
+    #[msg("Delegation expired (AV-215): a time-bounded operator grant presented after its expires_at — the grant is deactivated, not cleared, so the owner may still renew it (with its spent intact) or revoke it (DelegationExpired, code 345)")]
+    DelegationExpired,
+    #[msg("Settlement mint not bound (AV-217): a settled release on an escrow with no settlement mint bound — the settled path needs a denomination to settle in (SettlementMintNotBound, code 346)")]
+    SettlementMintNotBound,
+    #[msg("Settlement rate invalid (AV-217): a settlement-rate attestation for the wrong settlement mint, with a zero denominator, or with either party's signature failing over the quoted terms — all binding failures share this error so a prober learns nothing about which check failed (SettlementRateInvalid, code 347)")]
+    SettlementRateInvalid,
+    #[msg("Settlement rate expired (AV-217): a settlement-rate attestation presented after its own expires_at — a release at now > expires_at; a release exactly at expires_at is still valid, the AV-206 deadline convention (SettlementRateExpired, code 348)")]
+    SettlementRateExpired,
 }

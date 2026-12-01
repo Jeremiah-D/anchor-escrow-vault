@@ -75292,6 +75292,113 @@ pub(crate) mod anchor_idl_tests {
         }
     }
 
+    /// AV-521: the option, delegation and settlement errors (codes
+    /// 339–348). Shared by the four tests below.
+    const OPTION_DELEGATION_SETTLEMENT_ERRORS: [(&str, u32); 10] = [
+        ("InvalidOptionTerms", 339),
+        ("OptionNotBuyer", 340),
+        ("OptionExpired", 341),
+        ("OptionNotExpired", 342),
+        ("OptionAlreadySettled", 343),
+        ("OptionStrikeMismatch", 344),
+        ("DelegationExpired", 345),
+        ("SettlementMintNotBound", 346),
+        ("SettlementRateInvalid", 347),
+        ("SettlementRateExpired", 348),
+    ];
+
+    #[test]
+    fn program_option_delegation_settlement_errors_have_escrow_error_arms() {
+        // AV-521: the ten option, delegation and settlement errors
+        // are returned by production state-machine paths (the
+        // option escrow in `option_escrow.rs`, the time-bounded
+        // operator grant in `lib.rs:12354`, the settlement-mint
+        // binding in `lib.rs:14806` / `:15092` and the rate
+        // attestation in `settlement_mint.rs`), and every program
+        // handler maps through `escrow_error` — each needs an arm
+        // there, or an invalid option term, a non-buyer exercise,
+        // an expired or unexpired option, a double settlement, a
+        // strike mismatch, an expired delegation, an unbound
+        // settlement mint, or an invalid or expired rate
+        // attestation surfaces no real code on-chain.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let arms = program_escrow_error_arms(src);
+        for (name, code) in OPTION_DELEGATION_SETTLEMENT_ERRORS {
+            assert!(
+                arms.contains(name),
+                "escrow_error has no arm for EscrowError::{name} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_option_delegation_settlement_errors_are_error_code_variants() {
+        // AV-521: the ten option, delegation and settlement errors
+        // must also be `ErrorCode` variants — an `escrow_error`
+        // arm cannot name a variant the program's error enum never
+        // declares.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        let variants = program_error_code_variants(src);
+        for (name, code) in OPTION_DELEGATION_SETTLEMENT_ERRORS {
+            assert!(
+                variants.contains(name),
+                "ErrorCode has no {name} variant (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn program_option_delegation_settlement_errors_msg_cite_lib_codes() {
+        // AV-521: each variant carries a `#[msg]` citing its lib
+        // code 339–348, in the established "(<Variant>, code
+        // NNN)" form — the message is the only place the
+        // program-side code is written down, so a wrong number
+        // there is a silent lie to the client.
+        let src = include_str!("../../programs/escrow-vault/src/program.rs");
+        for (name, code) in OPTION_DELEGATION_SETTLEMENT_ERRORS {
+            let cite = format!("({name}, code {code})");
+            assert!(
+                src.contains(&cite),
+                "ErrorCode::{name} has no #[msg] citing its lib code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn idl_and_lib_codes_agree_for_option_delegation_settlement_errors() {
+        // AV-521: the IDL code and the state machine's `code()`
+        // value agree for each of the ten option, delegation and
+        // settlement errors — the three tables (lib `code()`, IDL
+        // `errors`, program `#[msg]`) must pin the same number, or
+        // the client decodes a different error than the chain
+        // raised.
+        let lib = include_str!("lib.rs");
+        let code_start = lib
+            .find("pub fn code(&self) -> u32 {")
+            .expect("EscrowError::code is declared");
+        let code_rest = &lib[code_start..];
+        let code_end = code_rest
+            .find("\n        }\n    }")
+            .expect("code() closes its match and fn");
+        let code_body = &code_rest[..code_end];
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        for (name, code) in OPTION_DELEGATION_SETTLEMENT_ERRORS {
+            let arm = format!("EscrowError::{name} => {code},");
+            assert!(
+                code_body.contains(&arm),
+                "lib code() does not map EscrowError::{name} to {code}"
+            );
+            let entry = format!("{{\"code\": {code}, \"name\": \"{name}\"}}");
+            assert!(
+                idl.contains(&entry),
+                "IDL does not carry {name} at code {code}"
+            );
+        }
+    }
+
     #[test]
     fn every_error_code_variant_has_escrow_error_arm() {
         // AV-506: the full-table pin — every `ErrorCode` variant
