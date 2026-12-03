@@ -6394,6 +6394,72 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release through the credential gate (mirrors
+    /// [`Escrow::release_with_credential`], AV-523 — the program
+    /// side of the AV-212 pure-logic gate). Emits
+    /// [`EscrowEventKind::Released`] exactly like
+    /// [`IndexedEscrow::release`] — the credential is a check, not
+    /// a lifecycle move (no new event kind, the AV-27 timelock
+    /// precedent). The event actor is the initializer: their
+    /// signature authorized the payout; the issuer's credential
+    /// signature qualified the taker but the issuer is not a party
+    /// to the escrow. `at` doubles as the state machine's `now`
+    /// and the event timestamp; `is_revoked` is the issuer's
+    /// revocation verdict for this credential (on-chain: the
+    /// revocation-registry account's data, read by the Anchor
+    /// layer via `credential_is_revoked`). Failed credentialed
+    /// releases emit nothing and move nothing.
+    ///
+    /// [`Escrow::release_with_credential`]: crate::Escrow::release_with_credential
+    /// [`IndexedEscrow::release`]: IndexedEscrow::release
+    pub fn release_with_credential(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &crate::ReleaseCredential,
+        is_revoked: &dyn Fn(&crate::ReleaseCredential) -> bool,
+        at: u64,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_with_credential(
+            authority, at, amount, mint, payout_to, credential, is_revoked,
+        );
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `amount` is the gross *principal* payout by construction
+        // (`payout + fee == amount`); it cannot overflow u64 addition.
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(amount, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount
+        // (`payout + fee == amount` by construction).
+        self.stamp_memo(MemoTransition::Release, payout + fee);
+        Ok((payout, fee))
+    }
+
     /// Abort the live dual-control declaration (mirrors
     /// [`Escrow::cancel_release`], AV-130). Emits
     /// [`EscrowEventKind::DualControlCancelled`] (`from == to ==` the

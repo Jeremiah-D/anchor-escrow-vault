@@ -305,6 +305,98 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Release `amount` of the locked funds to the taker through the
+    /// credential gate (AV-523 — the program side of the AV-212
+    /// pure-logic `Escrow::release_with_credential`). The initializer
+    /// signs (or their RELEASE-scoped operator, AV-104); the taker
+    /// is qualified by one issuer credential (`taker`, `expires_at`,
+    /// `signature` — the credential's three fields as discrete
+    /// instruction params, since `ReleaseCredential` carries no
+    /// AnchorSerialize derive) plus the issuer's revocation verdict,
+    /// read out of `accounts.revocation_registry` (the issuer's
+    /// registry account: a sequence of revoked credential messages,
+    /// see `credential_is_revoked` — an empty registry revokes
+    /// nothing, a malformed one reads as revoked, fail-closed).
+    /// The issuer itself does not sign — the credential signature is
+    /// its authorization. `now` reads the clock sysvar (AV-27), so
+    /// the initializer cannot fast-forward the credential's expiry;
+    /// the slot timelock reads the clock sysvar's slot exactly like
+    /// `release` (AV-116). Partial releases accumulate in
+    /// `vault.released` and leave the escrow `Funded`; the closing
+    /// one moves it to `Released`. Returns `(taker_payout, fee)`
+    /// like `release`. Emits `Released` (no new event kind).
+    pub fn release_with_credential(
+        ctx: Context<ReleaseWithCredential>,
+        amount: u64,
+        taker: Pubkey,
+        expires_at: u64,
+        signature: Vec<u8>,
+    ) -> Result<(u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar — never
+        // an instruction param, so the initializer cannot fast-forward
+        // the lock they configured (and the credential's expiry with it).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as `release`.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // The credential's signature rides as bytes (Vec<u8>, the
+        // release_via_intent shape) and must be exactly 64 bytes — a
+        // wrong length is CredentialInvalid, never a panic.
+        let sig: [u8; 64] = signature
+            .try_into()
+            .map_err(|_| escrow_error(escrow_state::EscrowError::CredentialInvalid))?;
+        let credential = escrow_state::ReleaseCredential {
+            taker: taker.to_bytes(),
+            expires_at,
+            signature: sig,
+        };
+        // AV-523: the revocation verdict comes from the issuer's
+        // registry account — never a caller-supplied boolean. The
+        // registry lists revoked credential messages; membership is
+        // the verdict. Borrowed once and shared by the callback, so
+        // the verdict the pure logic sees is the verdict this
+        // account states.
+        let registry_data = ctx.accounts.revocation_registry.try_borrow_data()?;
+        let (payout, fee) = escrow
+            .release_with_credential(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                &credential,
+                &|c| escrow_state::credential_is_revoked(&registry_data, c),
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) — see `release`.
+        // AV-18: `payout + fee` is the gross amount (== the `amount`
+        // param); partial releases carry from == to == Funded, the
+        // closing one to == Released.
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Released,
+            from,
+            escrow.state() as u8,
+            payout + fee,
+            fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((payout, fee))
+    }
+
     /// Gasless release via the initializer's off-chain Ed25519 intent
     /// (AV-123 — the Solana meta-transaction pattern, payment fintech:
     /// the paymaster model). The relayer (`ctx.accounts.relayer`,
@@ -15189,6 +15281,51 @@ pub struct Release<'info> {
     /// (never an instruction param — a caller-supplied timestamp would
     /// let the initializer fast-forward the lock).
     pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account. The real build reads this
+    /// account's `mint` and the state machine requires it to equal the
+    /// bound `vault.mint` (`MintMismatch` otherwise). Unused on the
+    /// native-SOL path — the state machine then requires `None`.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-523: accounts for `release_with_credential` — the credential-gated
+/// release. Mirrors `Release` (vault/initializer/taker/payout_to/clock/
+/// vault_token_account) plus the issuer's revocation-registry account,
+/// whose data the handler reads for the revocation verdict (see
+/// `credential_is_revoked`). The issuer itself is not an account here —
+/// its authorization is the credential signature, verified by the state
+/// machine against the bound `credential_issuer`.
+#[derive(Accounts)]
+pub struct ReleaseWithCredential<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the release; receives the funds. The
+    /// credential's taker must equal the escrow's taker (checked by the
+    /// state machine, `CredentialInvalid` otherwise).
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49). The state machine
+    /// requires it to satisfy the escrow's payout policy: the taker,
+    /// or a member of the payout allowlist when one is configured
+    /// (`PayoutNotAllowlisted`, code 127, otherwise). Passed as an
+    /// account (not a param) so the IDL names the destination.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — a caller-supplied timestamp would
+    /// let the initializer fast-forward the lock and the credential's
+    /// expiry).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the issuer's revocation registry — the account whose
+    /// data carries the revocation verdict for the presented
+    /// credential (a sequence of REVOCATION_ENTRY_LEN-byte revoked
+    /// credential messages; empty revokes nothing, malformed reads
+    /// as revoked, fail-closed). The real build pins this account to
+    /// the issuer's registry (e.g. a PDA seeded by the issuer key);
+    /// the skeleton reads the account data as the issuer's verdict,
+    /// the read_oracle_quote precedent for caller-supplied external
+    /// accounts. Never a caller-supplied boolean: the holder must
+    /// never self-assert "not revoked".
+    pub revocation_registry: AccountInfo<'info>,
     /// CHECK: the vault's SPL token account. The real build reads this
     /// account's `mint` and the state machine requires it to equal the
     /// bound `vault.mint` (`MintMismatch` otherwise). Unused on the

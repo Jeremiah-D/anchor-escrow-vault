@@ -64,6 +64,17 @@
       ]
     },
     {
+      "name": "release_with_credential",
+      "discriminator": [173, 163, 175, 218, 242, 5, 226, 105],
+      "accounts": [],
+      "args": [
+        {"name": "amount", "type": "u64"},
+        {"name": "taker", "type": "publicKey"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "signature", "type": {"vec": "u8"}}
+      ]
+    },
+    {
       "name": "release_via_intent",
       "discriminator": [158, 25, 49, 55, 26, 145, 15, 117],
       "accounts": [],

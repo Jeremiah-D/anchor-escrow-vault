@@ -392,8 +392,9 @@ pub use milestone_verifier::{
 // taker binding, signature).
 mod credential_gate;
 pub use credential_gate::{
-    credential_message, sign_release_credential, verify_release_credential,
-    ReleaseCredential, CREDENTIAL_GATE_DOMAIN, UNBOUND_CREDENTIAL_ISSUER,
+    credential_is_revoked, credential_message, sign_release_credential,
+    verify_release_credential, ReleaseCredential, CREDENTIAL_GATE_DOMAIN,
+    REVOCATION_ENTRY_LEN, UNBOUND_CREDENTIAL_ISSUER,
 };
 
 // AV-213: release-time denylist gate — the caller-supplied denied
@@ -38927,6 +38928,37 @@ pub(crate) mod anchor_idl_tests {
                             (TimelockNotReached while now < unlock_at)",
         },
         InstructionSpec {
+            // AV-523: the credential-gated release — the program-level
+            // entry point for the AV-212 pure-logic
+            // `release_with_credential`. IDL: discriminator =
+            // sha256("global:release_with_credential")[..8] = [173,
+            // 163, 175, 218, 242, 5, 226, 105] — the Anchor
+            // instruction discriminator for the
+            // release_with_credential handler (pinned by the
+            // discriminator test below).
+            name: "release_with_credential",
+            params: &[
+                ("amount", "u64", "instruction param; the gross release amount"),
+                (
+                    "taker",
+                    "Pubkey",
+                    "instruction param; the taker this credential qualifies — must equal the escrow's taker (CredentialInvalid, code 336, otherwise, checked by verify_release_credential against the live escrow taker)",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the credential's own deadline — a release at now > expires_at is CredentialExpired (code 337); exactly at expires_at is still valid, the AV-206 deadline convention",
+                ),
+                (
+                    "signature",
+                    "Vec<u8>",
+                    "instruction param; the issuer's 64-byte Ed25519 signature over the credential's canonical message (credential_message: domain || taker || expires_at); a wrong length is CredentialInvalid (code 336) and a signature that does not verify against the bound credential_issuer is CredentialInvalid",
+                ),
+            ],
+            method: "Escrow::release_with_credential",
+            input_mapping: "amount, taker, expires_at, signature <- params (the credential's three fields travel as discrete instruction params — ReleaseCredential carries no AnchorSerialize derive, so the whole struct is never a param); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the credential's expiry); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the revocation verdict <- accounts.revocation_registry (the issuer's registry account — its data is a sequence of REVOCATION_ENTRY_LEN-byte revoked credential messages, read by credential_is_revoked; an empty registry revokes nothing and a malformed one reads as revoked, fail-closed) — the verdict is the issuer's, never a caller-supplied boolean (a holder must never self-assert 'not revoked'); the issuer itself does not sign (the credential signature is its authorization); two signatures authorize the release — the initializer's transaction signature plus the issuer's Ed25519 credential signature; the pure-logic check order runs — unbound gate is CredentialGateNotBound (code 335) -> credential expiry (CredentialExpired, code 337) -> revocation (CredentialRevoked, code 338) -> taker binding and signature (CredentialInvalid, code 336) -> pause (Paused, the AV-46 gate inside release_impl, after the credential checks — a stale credential on a paused escrow reports CredentialExpired, not Paused) -> reentrancy -> authority (Unauthorized unless the initializer or their RELEASE-scoped operator) -> dual-control routing (DualControlRequired on a dual-control escrow) -> state (Funded, or Disputed for the undisputed remainder per AV-131 — the release state gate, not the AV-434 config-change Funded-only rule; terminal states are InvalidStateTransition) -> the shared settlement (fee, cap, timelock, quorum and payout-allowlist gates all still run); the credentialed path does not route through the TWAP/price-gated release wrappers (no credentialed+oracle variant exists in the pure logic — the AV-212 boundary, stated here rather than silently routed); returns (taker_payout, fee) like release — the AV-17 protocol fee slices the payout and accumulates in fees_paid, partial releases accumulate in released and the closing one moves the escrow to Released; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the credential fields are transient params, the registry is an external account)",
+        },
+        InstructionSpec {
             // AV-123: gasless release — the initializer's off-chain
             // Ed25519 intent authorizes the payout, so any relayer
             // (any fee payer) may submit it (Solana meta-transaction
@@ -44148,6 +44180,9 @@ pub(crate) mod anchor_idl_tests {
             "Escrow::pause_vesting",
             "Escrow::resume_vesting",
             "Escrow::release",
+            // AV-523: the credential-gated release (AV-212 pure logic,
+            // program-wired here).
+            "Escrow::release_with_credential",
             // AV-123: gasless release via a signed Ed25519 intent.
             "Escrow::release_via_intent",
             "Escrow::release_split",
@@ -44860,6 +44895,12 @@ pub(crate) mod anchor_idl_tests {
                 &"initialize_claimants",
                 &"claim_share",
                 &"release",
+                // AV-523: amount + the credential's three fields ride
+                // as instruction params (taker, expires_at,
+                // signature); authority <- accounts.initializer,
+                // now <- clock sysvar, the revocation verdict <-
+                // accounts.revocation_registry.
+                &"release_with_credential",
                 // AV-123: the gasless intent rides as instruction
                 // params (amount, payout_to, nonce, expiry_slot,
                 // signature) — the initializer's authorization is the
@@ -50516,6 +50557,244 @@ pub(crate) mod anchor_idl_tests {
         assert_eq!(EscrowError::CredentialGateNotBound.code(), 335);
         assert_eq!(v.released_amount(), 0);
         assert_eq!(v.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_credential_instruction_spec_pinned() {
+        // AV-523: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-212 pure-logic credentialed
+        // release — the four discrete params (the credential's
+        // three fields never travel as one struct, which has no
+        // AnchorSerialize derive), the initializer-as-authority
+        // mapping, the clock sysvar, and the revocation-registry
+        // account that feeds the pure logic's `is_revoked`
+        // callback.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_with_credential")
+            .expect("INSTRUCTIONS carries release_with_credential");
+        assert_eq!(spec.method, "Escrow::release_with_credential");
+        assert_eq!(spec.params.len(), 4);
+        assert_eq!(spec.params[0].0, "amount");
+        assert_eq!(spec.params[0].1, "u64");
+        assert_eq!(spec.params[1].0, "taker");
+        assert_eq!(spec.params[1].1, "Pubkey");
+        assert_eq!(spec.params[2].0, "expires_at");
+        assert_eq!(spec.params[2].1, "u64");
+        assert_eq!(spec.params[3].0, "signature");
+        assert_eq!(spec.params[3].1, "Vec<u8>");
+        for phrase in [
+            "CredentialGateNotBound",
+            "CredentialExpired",
+            "CredentialRevoked",
+            "CredentialInvalid",
+            "Released",
+            "revocation_registry",
+            "clock sysvar",
+            "initializer",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_with_credential_checked_in_idl_carries_instruction() {
+        // AV-523: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the four args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"release_with_credential\""),
+            "checked-in IDL carries release_with_credential"
+        );
+        assert!(
+            idl.contains("[173, 163, 175, 218, 242, 5, 226, 105]"),
+            "checked-in IDL pins the AV-523 discriminator"
+        );
+        for arg in [
+            r#"{"name": "amount", "type": "u64"}"#,
+            r#"{"name": "taker", "type": "publicKey"}"#,
+            r#"{"name": "expires_at", "type": "u64"}"#,
+            r#"{"name": "signature", "type": {"vec": "u8"}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn release_with_credential_handler_settles_and_emits_released() {
+        // AV-523: the program handler mirrors
+        // `IndexedEscrow::release_with_credential` — the initializer
+        // signs, `now` comes from the clock, the revocation verdict
+        // comes from the issuer's registry account (here a registry
+        // listing a *different* revoked credential, so this
+        // credential reads as live), and a valid credential settles
+        // exactly like `release` and emits `Released` (no new event
+        // kind).
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = 1_750_000_000;
+        let cred = sign_release_credential(&issuer_key(), BOB, EXPIRES_AT);
+        let other_cred =
+            sign_release_credential(&issuer_key(), [0xBC; 32], EXPIRES_AT);
+        let registry = credential_message(&other_cred);
+        let is_revoked =
+            |c: &ReleaseCredential| credential_is_revoked(&registry, c);
+        let mut indexed =
+            IndexedEscrow::wrap([0xE0; 32], credential_gated_escrow());
+        let before = indexed.event_count();
+        let (payout, fee) = indexed
+            .release_with_credential(ALICE, 1_000_000, None, BOB, &cred, &is_revoked, NOW)
+            .unwrap();
+        assert_eq!((payout, fee), (1_000_000, 0));
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Released));
+        assert_eq!(ev.amounts.payout, 1_000_000);
+        assert_eq!(ev.amounts.fee, 0);
+        assert_eq!(indexed.inner().state(), EscrowState::Released);
+        // The state gate is the release gate, not the AV-434
+        // config-change Funded-only rule: a Disputed escrow still
+        // releases its undisputed remainder through the credentialed
+        // path (AV-131), staying Disputed until the remainder is
+        // gone.
+        const ARBITER: [u8; 32] = [0xA8; 32];
+        let mut d = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_dual_sig()
+            .unwrap()
+            .with_credential_gate(issuer_key().public_key())
+            .unwrap()
+            .with_arbiter(ARBITER)
+            .unwrap();
+        d.activate(ALICE).unwrap();
+        d.activate(BOB).unwrap();
+        d.fund(ALICE, 1_600_000_000).unwrap();
+        d.escalate(ALICE, EXPIRES_AT - 1, 400_000, None, None, 0)
+            .unwrap();
+        assert_eq!(d.state(), EscrowState::Disputed);
+        let (payout, fee) = d
+            .release_with_credential(ALICE, NOW, 600_000, None, BOB, &cred, &not_revoked)
+            .unwrap();
+        assert_eq!((payout, fee), (600_000, 0));
+        assert_eq!(d.state(), EscrowState::Disputed);
+        assert_eq!(d.released_amount(), 600_000);
+    }
+
+    #[test]
+    fn release_with_credential_expired_credential_refuses_and_gate_still_settles() {
+        // AV-523: an expired credential settles nothing and the
+        // gate stays bound — the same credential shape with a live
+        // expiry then settles in full.
+        const NOW: u64 = 1_750_000_000;
+        let mut e = credential_gated_escrow();
+        let stale = sign_release_credential(&issuer_key(), BOB, NOW - 1);
+        assert_eq!(
+            e.release_with_credential(ALICE, NOW, 1_000_000, None, BOB, &stale, &not_revoked),
+            Err(EscrowError::CredentialExpired)
+        );
+        assert_eq!(EscrowError::CredentialExpired.code(), 337);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.credential_issuer(),
+            issuer_key().public_key(),
+            "a refused release leaves the gate bound"
+        );
+        let cred = sign_release_credential(&issuer_key(), BOB, EXPIRES_AT);
+        let (payout, fee) = e
+            .release_with_credential(ALICE, NOW, 1_000_000, None, BOB, &cred, &not_revoked)
+            .unwrap();
+        assert_eq!((payout, fee), (1_000_000, 0));
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn release_with_credential_revoked_verdict_refuses_and_gate_still_settles() {
+        // AV-523: the revocation verdict comes from the issuer's
+        // registry, never from a flag the holder sets — a registry
+        // listing this credential's message refuses with
+        // CredentialRevoked, and the same credential with an empty
+        // registry settles.
+        const NOW: u64 = 1_750_000_000;
+        let mut e = credential_gated_escrow();
+        let cred = sign_release_credential(&issuer_key(), BOB, EXPIRES_AT);
+        let registry = credential_message(&cred);
+        let revoked =
+            |c: &ReleaseCredential| credential_is_revoked(&registry, c);
+        assert_eq!(
+            e.release_with_credential(ALICE, NOW, 1_000_000, None, BOB, &cred, &revoked),
+            Err(EscrowError::CredentialRevoked)
+        );
+        assert_eq!(EscrowError::CredentialRevoked.code(), 338);
+        assert_eq!(e.released_amount(), 0, "a revoked credential settles nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.credential_issuer(),
+            issuer_key().public_key(),
+            "a refused release leaves the gate bound"
+        );
+        let (payout, fee) = e
+            .release_with_credential(ALICE, NOW, 1_000_000, None, BOB, &cred, &not_revoked)
+            .unwrap();
+        assert_eq!((payout, fee), (1_000_000, 0));
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn release_with_credential_unbound_escrow_refuses() {
+        // AV-523: the credentialed path on an escrow with no gate
+        // bound refuses fail-closed — there is no issuer to verify
+        // the credential against.
+        const NOW: u64 = 1_750_000_000;
+        let mut e =
+            Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        e.fund(ALICE, 1_600_000_000).unwrap();
+        let cred = sign_release_credential(&issuer_key(), BOB, EXPIRES_AT);
+        assert_eq!(
+            e.release_with_credential(ALICE, NOW, 1_000_000, None, BOB, &cred, &not_revoked),
+            Err(EscrowError::CredentialGateNotBound)
+        );
+        assert_eq!(EscrowError::CredentialGateNotBound.code(), 335);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_credential_stranger_credential_refuses_and_gate_still_settles() {
+        // AV-523: a credential minted for a different taker proves
+        // nothing for this escrow — the binding check refuses with
+        // CredentialInvalid and the gate stays bound, and a
+        // credential minted for the live taker then settles.
+        const NOW: u64 = 1_750_000_000;
+        let mut e = credential_gated_escrow();
+        let foreign =
+            sign_release_credential(&issuer_key(), [0xBC; 32], EXPIRES_AT);
+        assert_eq!(
+            e.release_with_credential(ALICE, NOW, 1_000_000, None, BOB, &foreign, &not_revoked),
+            Err(EscrowError::CredentialInvalid)
+        );
+        assert_eq!(EscrowError::CredentialInvalid.code(), 336);
+        assert_eq!(e.released_amount(), 0, "a stranger credential settles nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.credential_issuer(),
+            issuer_key().public_key(),
+            "a refused release leaves the gate bound"
+        );
+        let cred = sign_release_credential(&issuer_key(), BOB, EXPIRES_AT);
+        let (payout, fee) = e
+            .release_with_credential(ALICE, NOW, 1_000_000, None, BOB, &cred, &not_revoked)
+            .unwrap();
+        assert_eq!((payout, fee), (1_000_000, 0));
+        assert_eq!(e.state(), EscrowState::Released);
     }
 
     #[test]
@@ -73287,7 +73566,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 256, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 257, "no new IDL instruction");
     }
 
     #[test]
@@ -81748,6 +82027,17 @@ pub(crate) mod anchor_idl_tests {
         ("release_via_intent", "nonce"),
         ("release_via_intent", "expiry_slot"),
         ("release_via_intent", "signature"),
+        // AV-523: the credential's three fields are consumed at call
+        // time and never persisted — the taker is checked at call
+        // time against the escrow's live taker, the expiry is
+        // checked at call time against the clock sysvar, and the
+        // signature is verified at call time against the bound
+        // issuer key (the release_via_intent precedent: only the
+        // gross `amount` persists, into `released` — see
+        // PARAM_FIELD_MAP).
+        ("release_with_credential", "taker"),
+        ("release_with_credential", "expires_at"),
+        ("release_with_credential", "signature"),
         // AV-130: the maker's declaration params ride the transaction
         // and authorize nothing persistent — they are frozen into the
         // `dual_control_intent` tail region at call time (see
@@ -81841,6 +82131,11 @@ pub(crate) mod anchor_idl_tests {
         // the same `released` counter — the intent-driven release
         // delegates to `release`, so the accounting is identical.
         ("release_via_intent", "amount", "released"),
+        // AV-523: the credentialed release's gross amount accumulates
+        // into the same `released` counter — the credentialed release
+        // is a release, not a new accounting path (the
+        // release_via_intent precedent).
+        ("release_with_credential", "amount", "released"),
         // AV-141: each batch leg's gross amount accumulates into its
         // own vault's `released` counter — one instruction, N vaults,
         // each leg's counter moving independently (the same
@@ -112911,6 +113206,23 @@ mod arbiter_rotation_tests {
             instruction_discriminator("rotate_credential_issuer"),
             [152, 182, 49, 47, 186, 171, 167, 38]
         );
+    }
+
+    #[test]
+    fn release_with_credential_instruction_discriminator_is_pinned() {
+        // AV-523. IDL: sha256("global:release_with_credential")[..8]
+        // — the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("release_with_credential"),
+            [173, 163, 175, 218, 242, 5, 226, 105]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"release_with_credential"));
     }
 
     #[test]

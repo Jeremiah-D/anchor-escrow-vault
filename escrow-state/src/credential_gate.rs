@@ -84,13 +84,16 @@
 //! second release the same credential could ever authorize, so a
 //! nonce would be a field with no failure mode to prevent.
 //!
-//! What this module deliberately does *not* do: the Anchor
-//! instruction that accepts the credential on chain (the program
-//! side passes the revocation-registry verdict through to
-//! `release_with_credential`) is follow-up work, like the AV-206 /
-//! AV-208 / AV-210 program-side notes — the pure-logic gate here
-//! is complete and tested, and the README states the boundary
-//! rather than claiming an instruction that does not exist yet.
+//! Program side (AV-523): the `release_with_credential` Anchor
+//! instruction accepts the credential on chain — `program.rs`
+//! passes the revocation-registry verdict through to
+//! `release_with_credential` via [`credential_is_revoked`], which
+//! reads the issuer's registry account (a sequence of revoked
+//! credential messages, see below). The pure-logic gate here stays
+//! complete and tested, and the README states the remaining
+//! boundary (the registry itself is the issuer's account, not a
+//! vault field) rather than claiming a registry that does not
+//! exist yet.
 
 use crate::ed25519::{verify as ed25519_verify, SigningKey};
 use crate::EscrowError;
@@ -173,6 +176,39 @@ pub fn verify_release_credential(
         return Err(EscrowError::CredentialInvalid);
     }
     Ok(())
+}
+
+/// Length of one revocation-registry entry: the canonical
+/// [`credential_message`] of one revoked credential — the domain
+/// (25 bytes) || the taker (32 bytes) || the expiry (8 bytes,
+/// little-endian).
+pub const REVOCATION_ENTRY_LEN: usize = CREDENTIAL_GATE_DOMAIN.len() + 32 + 8;
+
+/// Read the issuer's revocation verdict for one credential out of
+/// a revocation-registry account's data (AV-523 — the program side
+/// of [`Escrow::release_with_credential`]).
+///
+/// The registry is the issuer's own account; its data is a
+/// sequence of [`REVOCATION_ENTRY_LEN`]-byte entries, each the
+/// canonical [`credential_message`] of one revoked credential.
+/// The verdict is membership: `true` when the presented
+/// credential's message appears in the list. An empty registry
+/// revokes nothing. A registry whose length is not a whole number
+/// of entries is malformed and reads as revoked (fail-closed — a
+/// verdict the program cannot parse must never read as "not
+/// revoked", the `read_oracle_quote` precedent: a dark oracle
+/// fails the gate, never passes silently). The program passes
+/// this verdict into `release_with_credential` as its
+/// `is_revoked` callback, so revocation stays the issuer's
+/// verdict, never a flag the holder could set.
+pub fn credential_is_revoked(registry_data: &[u8], credential: &ReleaseCredential) -> bool {
+    if registry_data.len() % REVOCATION_ENTRY_LEN != 0 {
+        return true;
+    }
+    let message = credential_message(credential);
+    registry_data
+        .chunks_exact(REVOCATION_ENTRY_LEN)
+        .any(|entry| entry == message.as_slice())
 }
 
 /// Sign one credential with the issuer's key (AV-212). This is
@@ -368,5 +404,36 @@ mod tests {
         e.fund(ALICE, EXPIRES_AT - 3_600).unwrap();
         let (payout, _) = e.release(ALICE, NOW, 1_000_000, None, BOB).unwrap();
         assert_eq!(payout, 1_000_000);
+    }
+
+    #[test]
+    fn revocation_registry_verdict_is_membership_over_credential_messages() {
+        // AV-523: the program side reads the issuer's revocation
+        // verdict out of the registry account's data — a sequence
+        // of revoked credential messages — and passes it into
+        // `release_with_credential` as the `is_revoked` callback.
+        let (_, credential) = valid_credential();
+        let other = sign_release_credential(&issuer_key(), [0xBC; 32], EXPIRES_AT);
+        assert_eq!(
+            REVOCATION_ENTRY_LEN, 65,
+            "25-byte domain + 32-byte taker + 8-byte expiry"
+        );
+        // Empty registry revokes nothing.
+        assert!(!credential_is_revoked(&[], &credential));
+        assert!(!credential_is_revoked(&[], &other));
+        // A registry listing only the other credential leaves this
+        // one live, and vice versa — the verdict is per-credential.
+        let registry = credential_message(&other);
+        assert!(!credential_is_revoked(&registry, &credential));
+        assert!(credential_is_revoked(&registry, &other));
+        let registry = credential_message(&credential);
+        assert!(credential_is_revoked(&registry, &credential));
+        assert!(!credential_is_revoked(&registry, &other));
+        // A registry whose length is not a whole number of entries
+        // is malformed and reads as revoked (fail-closed).
+        let mut malformed = credential_message(&credential);
+        malformed.push(0x00);
+        assert!(credential_is_revoked(&malformed, &credential));
+        assert!(credential_is_revoked(&malformed, &other));
     }
 }
