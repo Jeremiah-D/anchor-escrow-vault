@@ -352,6 +352,9 @@ fn arg_idl_type(spec_ty: &str) -> IdlType {
         // AV-68: the dispute-evidence disclosure commitment
         // (non-optional — disclosure always carries a hash).
         "[u8; 32]" => IdlType::Array(ArrayElem::U8, 32),
+        // AV-524: the milestone attestation's 64-byte Ed25519
+        // signature instruction arg.
+        "[u8; 64]" => IdlType::Array(ArrayElem::U8, 64),
         // AV-81: the split_escrow instruction's explicit-inheritance
         // params — optional configs, so `Option<...>`; the per-child
         // milestone plans are one optional plan list.

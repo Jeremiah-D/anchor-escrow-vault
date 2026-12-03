@@ -319,6 +319,19 @@
       ]
     },
     {
+      "name": "release_milestone_verified",
+      "discriminator": [3, 150, 31, 183, 26, 151, 205, 141],
+      "accounts": [],
+      "args": [
+        {"name": "index", "type": "u8"},
+        {"name": "vault", "type": "publicKey"},
+        {"name": "milestone_index", "type": "u64"},
+        {"name": "tranche_hash", "type": {"array": ["u8", 32]}},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "skip_milestone",
       "discriminator": [167, 162, 64, 21, 105, 209, 152, 216],
       "accounts": [],

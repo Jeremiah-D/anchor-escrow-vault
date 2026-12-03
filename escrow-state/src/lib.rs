@@ -39664,6 +39664,47 @@ pub(crate) mod anchor_idl_tests {
                             now < unlock_at)",
         },
         InstructionSpec {
+            // AV-524: the verifier-gated milestone release — the
+            // program-level entry point for the AV-210 pure-logic
+            // `release_milestone_verified`. IDL: discriminator =
+            // sha256("global:release_milestone_verified")[..8] = [3,
+            // 150, 31, 183, 26, 151, 205, 141] — the Anchor
+            // instruction discriminator for the
+            // release_milestone_verified handler (pinned by the
+            // discriminator test below).
+            name: "release_milestone_verified",
+            params: &[
+                ("index", "u8", "instruction param; milestone index"),
+                (
+                    "vault",
+                    "Pubkey",
+                    "instruction param; the vault account key this attestation was minted for — must equal accounts.vault's key (the handler asserts it; the pure logic recomputes the tranche hash from the vault, so an attestation minted for another vault can never settle this vault's milestone)",
+                ),
+                (
+                    "milestone_index",
+                    "u64",
+                    "instruction param; the milestone ordinal this attestation authorizes — must equal index (MilestoneAttestationInvalid, code 326, otherwise)",
+                ),
+                (
+                    "tranche_hash",
+                    "[u8; 32]",
+                    "instruction param; milestone_tranche_hash of the tranche's deal terms — recomputed from the live plan amount, so a signature over stale terms never settles new terms",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the attestation's own deadline — a release at now > expires_at is MilestoneAttestationExpired (code 327); exactly at expires_at is still valid, the AV-206 deadline convention",
+                ),
+                (
+                    "signature",
+                    "[u8; 64]",
+                    "instruction param; the verifier's 64-byte Ed25519 signature over the attestation's canonical message (domain || vault || index || tranche_hash || expires_at)",
+                ),
+            ],
+            method: "Escrow::release_milestone_verified",
+            input_mapping: "index + the attestation's five fields <- params (vault, milestone_index, tranche_hash, expires_at, signature — the attestation travels as discrete instruction params, never as one struct: MilestoneAttestation carries no AnchorSerialize derive, the release_with_credential precedent); authority <- accounts.initializer (signer) — the initializer only, along the release_milestone initializer-as-authority shape (NOT dual-signed: the verified path inherits release_milestone's single-authority gate — the backlog's 'dual-signature' sketch was wrong against the AV-210 pure logic, which calls require_initializer once inside release_milestone_inner); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the attestation's expiry); the slot timelock reads the clock sysvar's slot exactly like release_milestone (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the handler asserts the vault param equals accounts.vault's key (MilestoneAttestationInvalid, code 326, otherwise — the pure logic recomputes the tranche hash from the vault, so an attestation minted for another vault can never settle this vault's milestone: the cross-vault replay binding); the verifier itself does not sign (the attestation signature is its authorization); the pure-logic check order runs — unbound verifier is MilestoneVerifierNotBound (code 325) FIRST, before pause/authority/state (the backlog's 'pause -> dual-sig -> Funded -> unbound' sketch was wrong: release_milestone_verified checks the gate before delegating to release_milestone_inner, so a paused unbound escrow reports MilestoneVerifierNotBound, not Paused) -> already-released tranche is MilestoneAttestationReplay (code 328) -> plan missing or index out of range is InvalidMilestones -> attestation verify: expiry first (MilestoneAttestationExpired, code 327; exactly at expires_at is still valid, the AV-206 deadline convention) -> vault/index/tranche-hash bindings and signature (MilestoneAttestationInvalid, code 326 — all binding failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only — Disputed is InvalidStateTransition, resolve first — funding-complete, mint, payout-allowlist, quorum, timelock, in-order, dual-confirmation, claim deadline, all still run inside release_milestone_inner with the verifier gate open); returns (taker_payout, fee) like release_milestone — the AV-17 protocol fee slices the payout and accumulates in fees_paid, the gross tranche accumulates in released and the final tranche moves the escrow to Released; emits the MilestoneReleased indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-435 precedent); no layout / rent change (the attestation fields are transient params, the verifier key is already stored)",
+        },
+        InstructionSpec {
             name: "skip_milestone",
             params: &[("index", "u8", "instruction param; milestone index")],
             method: "Escrow::skip_milestone",
@@ -44218,6 +44259,9 @@ pub(crate) mod anchor_idl_tests {
             "MilestonePlan::new + Escrow::with_milestones",
             "Escrow::confirm_milestone",
             "Escrow::release_milestone",
+            // AV-524: the verifier-gated milestone release (AV-210 pure
+            // logic, program-wired here).
+            "Escrow::release_milestone_verified",
             "Escrow::skip_milestone",
             // AV-70: milestone tranche re-split by dual-signed
             // governance (before any settlement).
@@ -44934,6 +44978,13 @@ pub(crate) mod anchor_idl_tests {
                 &"initialize_milestones",
                 &"confirm_milestone",
                 &"release_milestone",
+                // AV-524: the milestone index + the attestation's five
+                // fields ride as instruction params (vault,
+                // milestone_index, tranche_hash, expires_at,
+                // signature); authority <- accounts.initializer,
+                // now <- clock sysvar, the vault param is asserted
+                // against accounts.vault's key.
+                &"release_milestone_verified",
                 &"skip_milestone",
                 &"adjust_milestone_amounts",
                 // AV-155: the renegotiated tranche amounts ride as the
@@ -48850,6 +48901,303 @@ pub(crate) mod anchor_idl_tests {
             plain_ie.event_count(),
             0,
             "never-bound disable emits nothing"
+        );
+    }
+
+    #[test]
+    fn release_milestone_verified_instruction_spec_pinned() {
+        // AV-524: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-210 pure-logic verifier-gated
+        // release — the milestone index plus the attestation's five
+        // fields as discrete params (the attestation struct itself
+        // never travels as one param, which has no AnchorSerialize
+        // derive), the initializer-as-authority mapping, the clock
+        // sysvar, and the vault-binding assert that ties the
+        // attestation to the vault account's own key.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_milestone_verified")
+            .expect("INSTRUCTIONS carries release_milestone_verified");
+        assert_eq!(spec.method, "Escrow::release_milestone_verified");
+        assert_eq!(spec.params.len(), 6);
+        assert_eq!(spec.params[0].0, "index");
+        assert_eq!(spec.params[0].1, "u8");
+        assert_eq!(spec.params[1].0, "vault");
+        assert_eq!(spec.params[1].1, "Pubkey");
+        assert_eq!(spec.params[2].0, "milestone_index");
+        assert_eq!(spec.params[2].1, "u64");
+        assert_eq!(spec.params[3].0, "tranche_hash");
+        assert_eq!(spec.params[3].1, "[u8; 32]");
+        assert_eq!(spec.params[4].0, "expires_at");
+        assert_eq!(spec.params[4].1, "u64");
+        assert_eq!(spec.params[5].0, "signature");
+        assert_eq!(spec.params[5].1, "[u8; 64]");
+        for phrase in [
+            "MilestoneVerifierNotBound",
+            "MilestoneAttestationReplay",
+            "MilestoneAttestationExpired",
+            "MilestoneAttestationInvalid",
+            "MilestoneReleased",
+            "clock sysvar",
+            "initializer",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the unbound-gate refusal runs before pause/authority/
+        // state, and the authority is the initializer alone.
+        assert!(
+            spec.input_mapping.contains("FIRST, before pause"),
+            "input_mapping pins the unbound-gate-first order"
+        );
+        assert!(
+            spec.input_mapping.contains("NOT dual-signed"),
+            "input_mapping pins the initializer-only authority"
+        );
+    }
+
+    #[test]
+    fn release_milestone_verified_checked_in_idl_carries_instruction() {
+        // AV-524: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the six args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"release_milestone_verified\""),
+            "checked-in IDL carries release_milestone_verified"
+        );
+        assert!(
+            idl.contains("[3, 150, 31, 183, 26, 151, 205, 141]"),
+            "checked-in IDL pins the AV-524 discriminator"
+        );
+        for arg in [
+            r#"{"name": "index", "type": "u8"}"#,
+            r#"{"name": "vault", "type": "publicKey"}"#,
+            r#"{"name": "milestone_index", "type": "u64"}"#,
+            r#"{"name": "tranche_hash", "type": {"array": ["u8", 32]}}"#,
+            r#"{"name": "expires_at", "type": "u64"}"#,
+            r#"{"name": "signature", "type": {"array": ["u8", 64]}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn release_milestone_verified_handler_settles_and_emits_milestone_released() {
+        // AV-524: the program handler mirrors
+        // `IndexedEscrow::release_milestone_verified` — the
+        // initializer signs, `now` comes from the clock, the
+        // attestation's vault must equal the vault account's own
+        // key, and a valid attestation settles the tranche exactly
+        // like `release_milestone` and emits `MilestoneReleased`
+        // (no new event kind). The second tranche then settles
+        // under its own attestation, carrying the escrow to
+        // `Released`.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = 1_750_000_000;
+        let mut e = milestone_verified_escrow();
+        confirm_both(&mut e, 0);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        let (payout, fee) = indexed
+            .release_milestone_verified(ALICE, 0, None, BOB, VAULT, &attest(0, 400_000), NOW)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::MilestoneReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 0);
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        assert_eq!(indexed.inner().released_amount(), 400_000);
+        // The second tranche settles under its own attestation,
+        // carrying the escrow to `Released` (confirmation is
+        // strictly in-order, so tranche 1 confirms only after
+        // tranche 0 settles — the plain-escrow half of the same
+        // handler path).
+        let mut e2 = milestone_verified_escrow();
+        confirm_both(&mut e2, 0);
+        e2.release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &attest(0, 400_000))
+            .unwrap();
+        confirm_both(&mut e2, 1);
+        let (payout, fee) = e2
+            .release_milestone_verified(ALICE, NOW, 1, None, BOB, VAULT, &attest(1, 600_000))
+            .unwrap();
+        assert_eq!((payout, fee), (600_000, 0));
+        assert_eq!(e2.state(), EscrowState::Released);
+        assert_eq!(e2.released_amount(), 1_000_000);
+    }
+
+    #[test]
+    fn release_milestone_verified_expired_attestation_refuses_and_gate_still_settles() {
+        // AV-524: an expired attestation settles nothing and the
+        // gate stays bound — the same attestation shape with a live
+        // expiry then settles in full. Expiry is checked before the
+        // bindings, so a stale attestation is stale whatever it
+        // says.
+        const NOW: u64 = 1_750_000_000;
+        let mut e = milestone_verified_escrow();
+        confirm_both(&mut e, 0);
+        let stale = sign_milestone_attestation(
+            &verifier_key(),
+            VAULT,
+            0,
+            milestone_tranche_hash(VAULT, 0, 400_000),
+            NOW - 1,
+        );
+        assert_eq!(
+            e.release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &stale),
+            Err(EscrowError::MilestoneAttestationExpired)
+        );
+        assert_eq!(EscrowError::MilestoneAttestationExpired.code(), 327);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.milestone_verifier(),
+            verifier_key().public_key(),
+            "a refused release leaves the gate bound"
+        );
+        let (payout, fee) = e
+            .release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &attest(0, 400_000))
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_milestone_verified_replay_refuses() {
+        // AV-524: an attestation authorizes exactly one release —
+        // replaying it for the tranche it already settled refuses
+        // with MilestoneAttestationReplay, before the attestation
+        // is even re-verified.
+        const NOW: u64 = 1_750_000_000;
+        let mut e = milestone_verified_escrow();
+        confirm_both(&mut e, 0);
+        let attestation = attest(0, 400_000);
+        e.release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &attestation)
+            .unwrap();
+        assert!(e.milestone_settled(0));
+        assert_eq!(
+            e.release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &attestation),
+            Err(EscrowError::MilestoneAttestationReplay)
+        );
+        assert_eq!(EscrowError::MilestoneAttestationReplay.code(), 328);
+        assert_eq!(e.released_amount(), 400_000, "a replay pays nothing twice");
+    }
+
+    #[test]
+    fn release_milestone_verified_unbound_escrow_refuses() {
+        // AV-524: the verified path on an escrow with no verifier
+        // bound refuses fail-closed — there is no gate to check the
+        // attestation against. The unbound check runs first, before
+        // pause/authority/state (a paused unbound escrow reports
+        // MilestoneVerifierNotBound, not Paused).
+        const NOW: u64 = 1_750_000_000;
+        let mut e = milestone_escrow();
+        e.confirm_milestone(ALICE, 0).unwrap();
+        e.confirm_milestone(BOB, 0).unwrap();
+        assert_eq!(
+            e.release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &attest(0, 400_000)),
+            Err(EscrowError::MilestoneVerifierNotBound)
+        );
+        assert_eq!(EscrowError::MilestoneVerifierNotBound.code(), 325);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_milestone_verified_foreign_vault_attestation_refuses_and_gate_still_settles() {
+        // AV-524: an attestation minted for a different vault proves
+        // nothing for this vault — the binding check refuses with
+        // MilestoneAttestationInvalid and the gate stays bound, and
+        // an attestation minted for the live vault then settles.
+        // This is the pure-logic half of the handler's vault-key
+        // assert (the instruction vault param must equal the vault
+        // account's own key).
+        const NOW: u64 = 1_750_000_000;
+        const FOREIGN_VAULT: [u8; 32] = [0x99; 32];
+        let mut e = milestone_verified_escrow();
+        confirm_both(&mut e, 0);
+        let foreign = sign_milestone_attestation(
+            &verifier_key(),
+            FOREIGN_VAULT,
+            0,
+            milestone_tranche_hash(FOREIGN_VAULT, 0, 400_000),
+            EXPIRES_AT,
+        );
+        assert_eq!(
+            e.release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &foreign),
+            Err(EscrowError::MilestoneAttestationInvalid)
+        );
+        assert_eq!(EscrowError::MilestoneAttestationInvalid.code(), 326);
+        assert_eq!(e.released_amount(), 0, "a foreign attestation settles nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.milestone_verifier(),
+            verifier_key().public_key(),
+            "a refused release leaves the gate bound"
+        );
+        let (payout, fee) = e
+            .release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &attest(0, 400_000))
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_milestone_verified_refuses_stranger_and_disputed() {
+        // AV-524: the verified path inherits release_milestone's
+        // gates inside release_milestone_inner — a stranger's
+        // authority is Unauthorized (the initializer alone drives
+        // the release, no dual signature), and a Disputed escrow
+        // is InvalidStateTransition (resolve first — the dispute
+        // settles under the gate it started under).
+        const NOW: u64 = 1_750_000_000;
+        const ARBITER: [u8; 32] = [0xA8; 32];
+        const FUND_AT: u64 = 1_600_000_000;
+        let mut e = milestone_verified_escrow();
+        confirm_both(&mut e, 0);
+        assert_eq!(
+            e.release_milestone_verified(MALLORY, NOW, 0, None, BOB, VAULT, &attest(0, 400_000)),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(EscrowError::Unauthorized.code(), 100);
+        assert_eq!(e.released_amount(), 0, "a stranger release moves nothing");
+        let mut d = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_dual_sig()
+            .unwrap()
+            .with_milestones(plan_2())
+            .unwrap()
+            .with_milestone_verifier(verifier_key().public_key())
+            .unwrap()
+            .with_arbiter(ARBITER)
+            .unwrap();
+        d.activate(ALICE).unwrap();
+        d.activate(BOB).unwrap();
+        d.fund(ALICE, FUND_AT).unwrap();
+        confirm_both(&mut d, 0);
+        d.escalate(ALICE, EXPIRES_AT - 1, d.remaining_amount(), None, None, 0)
+            .unwrap();
+        assert_eq!(d.state(), EscrowState::Disputed);
+        assert_eq!(
+            d.release_milestone_verified(ALICE, NOW, 0, None, BOB, VAULT, &attest(0, 400_000)),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+        assert_eq!(d.released_amount(), 0, "a disputed release moves nothing");
+        assert_eq!(
+            d.milestone_verifier(),
+            verifier_key().public_key(),
+            "a refused release leaves the gate bound"
         );
     }
 
@@ -73566,7 +73914,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 257, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 258, "no new IDL instruction");
     }
 
     #[test]
@@ -82038,6 +82386,21 @@ pub(crate) mod anchor_idl_tests {
         ("release_with_credential", "taker"),
         ("release_with_credential", "expires_at"),
         ("release_with_credential", "signature"),
+        // AV-524: the attestation's five fields are consumed at call
+        // time and never persisted — the vault is checked at call
+        // time against the vault account's own key (the cross-vault
+        // replay binding), the milestone index and tranche hash are
+        // checked at call time against the live plan, the expiry is
+        // checked at call time against the clock sysvar, and the
+        // signature is verified at call time against the bound
+        // verifier key (the release_with_credential precedent: only
+        // the gross tranche persists, into `released` — see
+        // PARAM_FIELD_MAP).
+        ("release_milestone_verified", "vault"),
+        ("release_milestone_verified", "milestone_index"),
+        ("release_milestone_verified", "tranche_hash"),
+        ("release_milestone_verified", "expires_at"),
+        ("release_milestone_verified", "signature"),
         // AV-130: the maker's declaration params ride the transaction
         // and authorize nothing persistent — they are frozen into the
         // `dual_control_intent` tail region at call time (see
@@ -82255,6 +82618,12 @@ pub(crate) mod anchor_idl_tests {
         // allows for `resolve`'s taker_amount (the released bit in
         // `milestone_flags` is covered by that field's source entry).
         ("release_milestone", "index", "released"),
+        // AV-524: the verified release's tranche accumulates into
+        // the same `released` counter — the verified release is a
+        // release_milestone with an attestation check in front, not
+        // a new accounting path (the release_with_credential
+        // precedent).
+        ("release_milestone_verified", "index", "released"),
         ("skip_milestone", "index", "milestone_flags"),
         // AV-16: the base58 mint param populates the bound mint address;
         // the `Option` discriminant is implied (a bound mint is `Some`).
@@ -113400,6 +113769,24 @@ mod arbiter_rotation_tests {
             instruction_discriminator("disable_milestone_verifier"),
             [13, 37, 79, 239, 230, 171, 66, 214]
         );
+    }
+
+    #[test]
+    fn release_milestone_verified_instruction_discriminator_is_pinned() {
+        // AV-524. IDL:
+        // sha256("global:release_milestone_verified")[..8] —
+        // the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("release_milestone_verified"),
+            [3, 150, 31, 183, 26, 151, 205, 141]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"release_milestone_verified"));
     }
 
     #[test]

@@ -82,10 +82,13 @@
 //! What this module deliberately does *not* do: the Anchor
 //! instruction that accepts the attestation on chain (the program
 //! side passes the vault account key and the attestation bytes
-//! through to `release_milestone_verified`) is follow-up work,
-//! like the AV-206/AV-208 program-side notes — the pure-logic gate
-//! here is complete and tested, and the README states the boundary
-//! rather than claiming an instruction that does not exist yet.
+//! through to `release_milestone_verified`) landed as AV-524
+//! (`ReleaseMilestoneVerified` accounts + the
+//! `release_milestone_verified` handler in
+//! `programs/escrow-vault/src/program.rs`), so this module no
+//! longer carries the follow-up-work boundary — the pure-logic
+//! gate here is complete and tested, and the program side wires
+//! it to the chain.
 
 use crate::ed25519::{verify as ed25519_verify, SigningKey};
 use crate::{sha256, EscrowError};

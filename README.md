@@ -89,6 +89,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `initialize_milestones(milestones)`          | `Uninitialized`| `Uninitialized` | initializer (once, before funding; tranche amounts must sum to the locked amount) |
 | `confirm_milestone(authority, index)`        | `Funded`       | — (no state change) | initializer **or** taker (in order; a milestone is confirmed once *both* parties confirmed) |
 | `release_milestone(authority, now, index)`        | `Funded`       | `Funded` (partial) / `Released` (final tranche) | initializer; milestone dual-confirmed (+ quorum satisfied when configured; the timelock gate when a lock is configured — `now >= unlock_at` (AV-27) or `now >= fund_at + secs` (AV-64) — `TimelockNotReached` otherwise) |
+| `release_milestone_verified(authority, now, index, vault, milestone_index, tranche_hash, expires_at, signature)` (AV-524) | `Funded` | `Funded` (partial) / `Released` (final tranche) | initializer; milestone dual-confirmed (+ quorum satisfied when configured; the timelock gate when a lock is configured — `now >= unlock_at` (AV-27) or `now >= fund_at + secs` (AV-64) — `TimelockNotReached` otherwise); the caller presents one third-party attestation — the attestation's vault must equal the vault account's own key (`MilestoneAttestationInvalid`, code 326, otherwise), expiry (`MilestoneAttestationExpired`, code 327), bindings and signature (`MilestoneAttestationInvalid`), replay for an already-released tranche (`MilestoneAttestationReplay`, code 328), and the verified path on an unbound escrow is `MilestoneVerifierNotBound` (code 325, checked first, before pause/authority/state); AV-524 adds the program-level `release_milestone_verified(index, vault, milestone_index, tranche_hash, expires_at, signature)` instruction (discriminator [3, 150, 31, 183, 26, 151, 205, 141]) — the initializer signs, `now` reads the clock sysvar, the verifier itself does not sign, and it settles exactly like `release_milestone` and emits `MilestoneReleased` |
 | `release_milestone_partial(authority, now, index, amount)` (AV-229) | `Funded` | `Funded` (partial slice) / `Released` (final slice of the final tranche) | initializer; milestone dual-confirmed (+ quorum satisfied when configured, priced on the slice's own amount; the timelock gate when a lock is configured); `amount` must be positive and no larger than the tranche's unclaimed remainder (`ReleaseExceedsLocked` otherwise, fail-closed — a refused slice settles nothing and charges no fee); slices accumulate into `released` / `fees_paid` / `penalty_paid` exactly like full releases and the per-tranche ledger `milestone_partial_claimed_at()` records the claimed gross, so a full `release_milestone` on a partially claimed tranche settles only the remainder and never re-pays a slice; the tranche stays the next milestone until the slices sum to the full tranche, when the released bit is set; the AV-206 late penalty prices the slice's own amount and the AV-225 claim deadline gates the slice like a full claim — past the deadline the slice is rejected with `MilestoneClaimExpired` and only the unclaimed remainder returns to remainder (already-claimed slices stay paid); emits `MilestonePartiallyClaimed` (discriminant 93) with the slice's gross in payout and the protocol fee in fee |
 | `skip_milestone(authority, index)`           | `Funded`       | — (no state change) | initializer **or** taker, **both** must approve (dual-sig skip; skipped tranche refunded to the initializer) |
 | `unskip_milestone(initializer, taker, index)` (AV-232) | `Funded` | — (no state change; restores the tranche to the claimable schedule) | **both** parties must sign (dual-signature governance — one party alone cannot resurrect a tranche the other agreed to refund); the tranche must currently be skipped, every earlier tranche settled (so the restored tranche becomes the earliest unsettled one), and no later tranche settled (a skip followed by a later settlement is final — restoration is last-settled-first-restored); the `SKIPPED_BIT` and both skip-approval bits clear and the tranche amount leaves the skipped pool (checked, fail-closed, zero-write on refusal); per-tranche confirmations survive (they accept the deliverable, not the settlement); a released or never-skipped tranche is `InvalidStateTransition`; emits `MilestoneUnskipped` (discriminant 96), all amounts zero |
@@ -3389,11 +3390,15 @@ New error codes (never renumbered): `InvalidMilestoneVerifier`
 `SPACE` 7755→7787, no-quorum 7265→7297, IDL regenerated).
 Orthogonal to AV-101 (keeper report signatures never gate a
 release) and AV-203 (the taker's own delivery confirmation, not a
-third party). Boundary: the Anchor instruction that accepts the
-attestation on chain (passing the vault account key and attestation
-bytes through to `release_milestone_verified`) is follow-up work —
-the pure-logic gate here is complete and tested, and no such
-instruction is claimed. (Solana: third-party milestone acceptance.)
+third party). AV-524 adds the program-level
+`release_milestone_verified(index, vault, milestone_index,
+tranche_hash, expires_at, signature)` instruction (discriminator
+[3, 150, 31, 183, 26, 151, 205, 141]) — the initializer signs,
+`now` reads the clock sysvar, the attestation's vault param is
+asserted against the vault account's own key (the cross-vault
+replay binding), the verifier itself does not sign, and it settles
+exactly like `release_milestone` and emits `MilestoneReleased`.
+(Solana: third-party milestone acceptance.)
 
 **Milestone verifier rotation (AV-234).** A verifier key fixed at
 funding cannot follow a key that is compromised, lost, or handed to

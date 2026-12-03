@@ -13051,6 +13051,104 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release a milestone's tranche through the verifier gate (mirrors
+    /// [`Escrow::release_milestone_verified`], AV-524 — the program
+    /// side of the AV-210 pure-logic gate). Emits `MilestoneReleased`
+    /// with the gross tranche in `amounts.payout` exactly like
+    /// [`IndexedEscrow::release_milestone`]; the final tranche carries
+    /// `to == Released`. Returns `(taker_payout, fee)` like the inner
+    /// method. `at` is both the event timestamp and the state machine's
+    /// `now` (AV-27 timelock gate); `vault` is the vault account key
+    /// the attestation was minted for (the handler asserts it equals
+    /// the wrapped vault's key — the cross-vault replay binding).
+    /// A failed attestation emits nothing and moves nothing. AV-225:
+    /// a vested tranche claimed past its deadline emits
+    /// `MilestoneClaimExpired` instead, mirroring
+    /// [`IndexedEscrow::release_milestone`].
+    pub fn release_milestone_verified(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        vault: [u8; 32],
+        attestation: &crate::MilestoneAttestation,
+        at: u64,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        // The tranche amount is fixed by the plan; read it before
+        // the call so the expiry path can audit it. A successful
+        // release implies a configured plan and an in-range index,
+        // so the fallback is unreachable on the event path.
+        let tranche = self
+            .inner
+            .milestone_plan()
+            .and_then(|p| p.amount_at(index as usize))
+            .unwrap_or(0);
+        let result = self.inner.release_milestone_verified(
+            authority,
+            at,
+            index,
+            mint,
+            payout_to,
+            vault,
+            attestation,
+        );
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(EscrowError::MilestoneClaimExpired) => {
+                // AV-225: see `release_milestone` — the inner call
+                // already returned the tranche to remainder, so this
+                // is a real state move audited before the error is
+                // reported.
+                self.emit_auto_unpause(pause_state, at, auto_unpaused);
+                let state = self.inner.state();
+                self.push_event(
+                    EscrowEventKind::MilestoneClaimExpired,
+                    state,
+                    state,
+                    EventAmounts::refund(tranche),
+                    at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(authority),
+                );
+                if let Some(last) = self.events.last_mut() {
+                    last.milestone_claim_expired = Some(index);
+                }
+                return self.map_reentrant(Err(EscrowError::MilestoneClaimExpired), at);
+            }
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the gross tranche (`<= amount`); no overflow
+        // possible.
+        self.push_event(
+            EscrowEventKind::MilestoneReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee))
+    }
+
     /// Release part of a milestone's tranche to the taker (mirrors
     /// [`Escrow::release_milestone_partial`]). Emits
     /// `MilestonePartiallyClaimed` with the slice's gross in

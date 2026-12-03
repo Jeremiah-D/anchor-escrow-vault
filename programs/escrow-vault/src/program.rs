@@ -5741,6 +5741,97 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Release a milestone's tranche through the verifier gate (AV-524;
+    /// mirrors `Escrow::release_milestone_verified`, the AV-210 pure
+    /// logic). Only the initializer signs; the milestone must be
+    /// dual-confirmed and the caller presents one third-party
+    /// attestation (`vault`, `milestone_index`, `tranche_hash`,
+    /// `expires_at`, `signature` — the attestation's five fields as
+    /// discrete instruction params, since `MilestoneAttestation`
+    /// carries no AnchorSerialize derive). The attestation's `vault`
+    /// must equal the vault account's own key (the pure logic
+    /// recomputes the tranche hash from the vault, so an attestation
+    /// minted for another vault can never settle this vault's
+    /// milestone — the cross-vault replay binding); a mismatch is
+    /// `MilestoneAttestationInvalid`. The verifier itself does not
+    /// sign — the attestation signature is its authorization. `now`
+    /// reads the clock sysvar (AV-27). Returns `(taker_payout, fee)`
+    /// like `release_milestone`; emits `MilestoneReleased` (no new
+    /// event kind).
+    pub fn release_milestone_verified(
+        ctx: Context<ReleaseMilestoneVerified>,
+        index: u8,
+        vault: Pubkey,
+        milestone_index: u64,
+        tranche_hash: [u8; 32],
+        expires_at: u64,
+        signature: [u8; 64],
+    ) -> Result<(u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar (see
+        // `release_milestone`).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as `release_milestone`.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-524: the attestation binds to the vault account's own key
+        // — the pure logic recomputes the tranche hash from the vault,
+        // so an attestation minted for another vault must never settle
+        // this vault's milestone. A mismatched vault param is
+        // MilestoneAttestationInvalid, the same refusal the pure
+        // logic's binding check returns.
+        let vault_key = ctx.accounts.vault.key();
+        if vault != vault_key {
+            return Err(escrow_error(
+                escrow_state::EscrowError::MilestoneAttestationInvalid,
+            ));
+        }
+        let attestation = escrow_state::MilestoneAttestation {
+            vault: vault.to_bytes(),
+            milestone_index,
+            tranche_hash,
+            expires_at,
+            signature,
+        };
+        let (payout, fee) = escrow
+            .release_milestone_verified(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                index,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                vault_key.to_bytes(),
+                &attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout`
+        // (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
+        // AV-18: `payout + fee` is the gross tranche; the final tranche
+        // carries to == Released.
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::MilestoneReleased,
+            from,
+            escrow.state() as u8,
+            payout + fee,
+            fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((payout, fee))
+    }
+
     /// Skip a milestone by mutual agreement (AV-15; mirrors
     /// `Escrow::skip_milestone`). Either the initializer or the taker
     /// signs; the skip executes (tranche refunded to the initializer)
@@ -17480,6 +17571,35 @@ pub struct ReleaseMilestone<'info> {
     pub vault: Account<'info, Vault>,
     /// Only the initializer drives tranche releases; the state machine
     /// enforces the dual-confirmation gate.
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the tranche; receives the funds.
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-524: accounts for `release_milestone_verified` — the
+/// verifier-gated milestone release. Mirrors `ReleaseMilestone`
+/// exactly (vault / initializer / taker / payout_to / clock /
+/// vault_token_account): the verifier itself is deliberately *not*
+/// an account — the attestation's Ed25519 signature is its
+/// authorization, so a verifier service that cannot sign on chain
+/// (or is offline) never blocks the release; the attestation's five
+/// fields ride as discrete instruction params (see the handler).
+#[derive(Accounts)]
+pub struct ReleaseMilestoneVerified<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives verified tranche releases; the state
+    /// machine enforces the dual-confirmation gate.
     pub initializer: Signer<'info>,
     /// CHECK: beneficiary of the tranche; receives the funds.
     pub taker: AccountInfo<'info>,
