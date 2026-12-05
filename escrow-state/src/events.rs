@@ -14067,6 +14067,50 @@ impl IndexedEscrow {
         Ok(())
     }
 
+    /// Grant an operator a time-bounded slice of the caller's
+    /// authority (AV-526; mirrors
+    /// [`Escrow::delegate_authority_with_expiry`]). Emits
+    /// [`EscrowEventKind::DelegationGranted`] (`from == to ==` the
+    /// current state, amounts zero, actor = the granting party) on an
+    /// actual change — a pure expiry move on the identical grant is a
+    /// change too, so the before/after comparison covers the grant
+    /// and its window together; the identical re-grant is an
+    /// idempotent no-op that emits nothing (the inner machine's
+    /// no-op rule, which keeps the live `spent`). On failure the
+    /// state machine rolls back and nothing is emitted, like every
+    /// other failed transition. `at` is the caller-supplied event
+    /// timestamp.
+    ///
+    /// [`Escrow::delegate_authority_with_expiry`]: super::Escrow::delegate_authority_with_expiry
+    pub fn delegate_authority_with_expiry(
+        &mut self,
+        caller: [u8; 32],
+        delegate: [u8; 32],
+        scopes: u32,
+        expires_at: u64,
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        let before = (self.inner.delegation(), self.inner.delegation_expires_at());
+        self.inner
+            .delegate_authority_with_expiry(caller, delegate, scopes, expires_at)?;
+        if (self.inner.delegation(), self.inner.delegation_expires_at()) != before {
+            let state = self.inner.state();
+            self.push_event(
+                EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                EventAmounts::none(),
+                at,
+                None,
+                None,
+                None,
+                None,
+                Some(caller),
+            );
+        }
+        Ok(())
+    }
+
     /// Revoke the live operator grant (AV-104; mirrors
     /// [`Escrow::revoke_delegation`]). Emits
     /// [`EscrowEventKind::DelegationRevoked`] (`from == to ==` the

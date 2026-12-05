@@ -41818,6 +41818,37 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "delegate <- param (Pubkey -> [u8; 32] conversion); scopes <- param (u32); caller <- accounts.caller (signer) — the grant is a party power: only the initializer or the taker may grant, a stranger (or the operator themselves — no sub-delegation) is Unauthorized; a paused escrow fails fast (Paused); Uninitialized / Funded only (InvalidStateTransition otherwise); the zero operator key, an empty scope bitmap, or scope bits outside the mask are InvalidDelegation (code 160); the grant overwrites any previous grant (single slot) and writes the 53-byte region in place; re-granting the identical (operator, scopes) pair is a no-op success with no event; emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the granting party)",
         },
         InstructionSpec {
+            // AV-526: grant a time-bounded slice of the caller's
+            // authority to an operator (the AV-215 pure-logic
+            // `delegate_authority_with_expiry` wired to the chain).
+            // IDL: discriminator =
+            // sha256("global:delegate_authority_with_expiry")[..8] =
+            // [71, 255, 132, 254, 126, 209, 76, 252] — the Anchor
+            // instruction discriminator for the
+            // delegate_authority_with_expiry handler (pinned by the
+            // discriminator test below).
+            name: "delegate_authority_with_expiry",
+            params: &[
+                (
+                    "delegate",
+                    "Pubkey",
+                    "instruction param; the operator's key — the zero key is rejected (a grant to nowhere)",
+                ),
+                (
+                    "scopes",
+                    "u32",
+                    "instruction param; the scope bitmap (fund = 1, release = 2, cancel = 4) — empty or with bits outside the mask is rejected",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the grant's expiry timestamp — 0 is rejected (0 in storage always means 'never expires', so a bounded grant is never ambiguous with an AV-104 grant)",
+                ),
+            ],
+            method: "Escrow::delegate_authority_with_expiry",
+            input_mapping: "delegate <- param (Pubkey -> [u8; 32] conversion); scopes <- param (u32); expires_at <- param (u64); caller <- accounts.caller (signer) — the grant is a party power: only the initializer or the taker may grant, a stranger (or the operator themselves — no sub-delegation) is Unauthorized; a paused escrow fails fast (Paused); Uninitialized / Funded only (InvalidStateTransition otherwise); the zero operator key, an empty scope bitmap, scope bits outside the mask, or a zero expiry are InvalidDelegation (code 160); the grant overwrites any previous grant (single slot) and writes the 53-byte delegation region plus the 9-byte delegation_expires_at tail field in place; re-granting the identical (operator, scopes, expiry) bound is a no-op success with no event that keeps the live spent (the AV-208 precedent); changing only the expiry on the identical grant keeps spent too (a re-bound grant is the same grant with a new window, not a new grant) while changing the grant identity starts fresh with spent == 0; while now < expires_at the grant behaves exactly like an AV-104 grant and once now >= expires_at every operator operation is refused with DelegationExpired (code 345) by require_scoped_authority — the parties are never gated and the grant itself is not cleared, so the owner may still renew it with its spent intact via renew_delegation or revoke it; emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the granting party) — a pure expiry move on the identical grant is a change too, so the handler compares the grant and its window together before deciding to emit; no new event kind, no new error code, no layout change (delegation_expires_at is the AV-215 tail field)",
+        },
+        InstructionSpec {
             // AV-104: revoke the live operator grant. IDL:
             // sha256("global:revoke_delegation")[..8] — the Anchor
             // instruction discriminator for the revoke_delegation
@@ -44463,6 +44494,9 @@ pub(crate) mod anchor_idl_tests {
             // AV-104: authority delegation — a bounded operator grant
             // with a scope bitmap (fund/release/cancel), revocable.
             "Escrow::delegate_authority",
+            // AV-526: the time-bounded delegation (AV-215 pure logic,
+            // program-wired here).
+            "Escrow::delegate_authority_with_expiry",
             "Escrow::revoke_delegation",
             // AV-105: atomic swap pairs — link two mirrored escrows
             // pre-fund, then release / cancel / expire-cancel both
@@ -45131,6 +45165,9 @@ pub(crate) mod anchor_idl_tests {
                 &"initialize_streaming_fee",
                 // AV-104: the grant params (operator key + scope bitmap).
                 &"delegate_authority",
+                // AV-526: the grant params (operator key + scope bitmap)
+                // plus the expiry timestamp.
+                &"delegate_authority_with_expiry",
                 // AV-105: the swap-pair params (leg ids + asserted leg
                 // amounts; the settlement legs are consumed at call
                 // time).
@@ -49664,6 +49701,376 @@ pub(crate) mod anchor_idl_tests {
             Some(SETTLE_MINT),
             "a refused release leaves the mint bound"
         );
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_instruction_spec_pinned() {
+        // AV-526: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-215 pure-logic time-bounded grant —
+        // the operator key, the scope bitmap and the expiry
+        // timestamp as discrete params, the party-only authority
+        // mapping, the no-op / spent rules and the expiry gate.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "delegate_authority_with_expiry")
+            .expect("INSTRUCTIONS carries delegate_authority_with_expiry");
+        assert_eq!(spec.method, "Escrow::delegate_authority_with_expiry");
+        assert_eq!(spec.params.len(), 3);
+        assert_eq!(spec.params[0].0, "delegate");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        assert_eq!(spec.params[1].0, "scopes");
+        assert_eq!(spec.params[1].1, "u32");
+        assert_eq!(spec.params[2].0, "expires_at");
+        assert_eq!(spec.params[2].1, "u64");
+        for phrase in [
+            "InvalidDelegation",
+            "160",
+            "DelegationExpired",
+            "345",
+            "DelegationGranted",
+            "no-op",
+            "spent",
+            "renew_delegation",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The params map to exactly their vault fields — and the
+        // expiry field is no longer a field source (every field gets
+        // exactly one source kind).
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "delegate_authority_with_expiry",
+                "delegate",
+                "delegation"
+            )),
+            "PARAM_FIELD_MAP carries the delegate mapping"
+        );
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "delegate_authority_with_expiry",
+                "scopes",
+                "delegation"
+            )),
+            "PARAM_FIELD_MAP carries the scopes mapping"
+        );
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "delegate_authority_with_expiry",
+                "expires_at",
+                "delegation_expires_at"
+            )),
+            "PARAM_FIELD_MAP carries the expires_at mapping"
+        );
+        assert!(
+            !FIELD_SOURCES.iter().any(|(f, _)| *f == "delegation_expires_at"),
+            "delegation_expires_at retired from FIELD_SOURCES once param-sourced"
+        );
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_checked_in_idl_carries_instruction() {
+        // AV-526: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the three args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"delegate_authority_with_expiry\""),
+            "checked-in IDL carries delegate_authority_with_expiry"
+        );
+        assert!(
+            idl.contains("[71, 255, 132, 254, 126, 209, 76, 252]"),
+            "checked-in IDL pins the AV-526 discriminator"
+        );
+        for arg in [
+            r#"{"name": "delegate", "type": "publicKey"}"#,
+            r#"{"name": "scopes", "type": "u32"}"#,
+            r#"{"name": "expires_at", "type": "u64"}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_handler_grants_and_emits() {
+        // AV-526: the program handler mirrors
+        // `IndexedEscrow::delegate_authority_with_expiry` — either
+        // party may grant, the window lands on the grant, and a real
+        // change emits `DelegationGranted` (no new event kind).
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const NOW: u64 = 1_700_000_000;
+        const WINDOW: u64 = 1_750_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        indexed
+            .delegate_authority_with_expiry(ALICE, OPERATOR, full_scopes(), WINDOW, NOW)
+            .unwrap();
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::DelegationGranted);
+        assert_eq!(
+            (ev.from, ev.to),
+            (EscrowState::Uninitialized, EscrowState::Uninitialized)
+        );
+        assert_eq!(ev.amounts.payout, 0);
+        assert_eq!(ev.at, NOW);
+        let grant = indexed.inner().delegation().expect("grant live");
+        assert_eq!(grant.delegate(), OPERATOR);
+        assert_eq!(grant.scopes(), full_scopes());
+        assert_eq!(indexed.inner().delegation_expires_at(), Some(WINDOW));
+        assert_eq!(indexed.inner().state(), EscrowState::Uninitialized);
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_handler_refuses_stranger_and_bad_config() {
+        // AV-526: the grant is a party power — a stranger is
+        // Unauthorized — and the config gate is fail-closed: a zero
+        // operator key, an empty or out-of-mask bitmap, or a zero
+        // expiry are all InvalidDelegation (code 160). A refused
+        // grant writes nothing and emits nothing; a Released escrow
+        // refuses outright (Uninitialized / Funded only).
+        use crate::events::IndexedEscrow;
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const NOW: u64 = 1_700_000_000;
+        const WINDOW: u64 = 1_750_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        assert_eq!(EscrowError::InvalidDelegation.code(), 160);
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        assert_eq!(
+            indexed.delegate_authority_with_expiry(
+                MALLORY,
+                OPERATOR,
+                full_scopes(),
+                WINDOW,
+                NOW
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            indexed.delegate_authority_with_expiry(
+                ALICE,
+                [0u8; 32],
+                full_scopes(),
+                WINDOW,
+                NOW
+            ),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed
+                .delegate_authority_with_expiry(ALICE, OPERATOR, 0, WINDOW, NOW),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed.delegate_authority_with_expiry(
+                ALICE,
+                OPERATOR,
+                DELEGATION_SCOPE_MASK + 1,
+                WINDOW,
+                NOW
+            ),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed.delegate_authority_with_expiry(
+                ALICE,
+                OPERATOR,
+                full_scopes(),
+                0,
+                NOW
+            ),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed.event_count(),
+            before,
+            "refused grants emit nothing"
+        );
+        assert_eq!(indexed.inner().delegation(), None);
+        assert_eq!(indexed.inner().delegation_expires_at(), None);
+        indexed.fund(ALICE, NOW).unwrap();
+        indexed.release(ALICE, 1_000_000, None, BOB, NOW).unwrap();
+        assert_eq!(indexed.inner().state(), EscrowState::Released);
+        assert_eq!(
+            indexed.delegate_authority_with_expiry(
+                ALICE,
+                OPERATOR,
+                full_scopes(),
+                WINDOW,
+                NOW
+            ),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+    }
+
+    fn delegation_expiry_escrow_with_spent() -> crate::events::IndexedEscrow {
+        // AV-526: a funded escrow whose operator grant carries a live
+        // window and 100_000 of settled volume (the AV-208 audit
+        // counter), built through the IndexedEscrow mirror so the
+        // program path is exercised end to end.
+        use crate::events::IndexedEscrow;
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const T0: u64 = 1_700_000_000;
+        const WINDOW: u64 = 1_750_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        indexed
+            .delegate_authority_with_expiry(ALICE, OPERATOR, full_scopes(), WINDOW, T0)
+            .unwrap();
+        indexed.fund(OPERATOR, T0).unwrap();
+        let (payout, fee) = indexed.release(OPERATOR, 100_000, None, BOB, T0).unwrap();
+        assert_eq!((payout, fee), (100_000, 0));
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "operator volume accumulates as spent"
+        );
+        indexed
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_noop_regrant_keeps_spent_and_emits_nothing() {
+        // AV-526: re-granting the identical (operator, scopes,
+        // expiry) bound is a no-op success — it keeps the live
+        // spent and emits nothing (the AV-208 precedent).
+        const NOW: u64 = 1_700_000_000;
+        let mut indexed = delegation_expiry_escrow_with_spent();
+        let grant = indexed.inner().delegation().unwrap();
+        let (operator, scopes, window) =
+            (grant.delegate(), grant.scopes(), indexed.inner().delegation_expires_at().unwrap());
+        let before = indexed.event_count();
+        indexed
+            .delegate_authority_with_expiry(ALICE, operator, scopes, window, NOW)
+            .unwrap();
+        assert_eq!(
+            indexed.event_count(),
+            before,
+            "identical re-grant emits nothing"
+        );
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "spent survives the no-op"
+        );
+        assert_eq!(indexed.inner().delegation_expires_at(), Some(window));
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_expiry_only_change_keeps_spent_and_emits() {
+        // AV-526: changing only the expiry on the identical grant
+        // keeps `spent` — a re-bound grant is the same grant with a
+        // new window, not a new grant — and the move is a real change,
+        // so it emits `DelegationGranted`.
+        use crate::events::EscrowEventKind;
+        const NOW: u64 = 1_700_000_000;
+        let mut indexed = delegation_expiry_escrow_with_spent();
+        let grant = indexed.inner().delegation().unwrap();
+        let (operator, scopes, window) =
+            (grant.delegate(), grant.scopes(), indexed.inner().delegation_expires_at().unwrap());
+        let new_window = window + 86_400;
+        let before = indexed.event_count();
+        indexed
+            .delegate_authority_with_expiry(ALICE, operator, scopes, new_window, NOW)
+            .unwrap();
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::DelegationGranted);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "spent survives the re-bind"
+        );
+        assert_eq!(
+            indexed.inner().delegation_expires_at(),
+            Some(new_window),
+            "the window moves"
+        );
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_new_grant_zeroes_spent() {
+        // AV-526: changing the grant identity starts fresh — the
+        // counter belongs to the live grant, never to the operator
+        // key — so a grant to a new operator zeroes `spent`.
+        const OPERATOR2: [u8; 32] = [0x0E; 32];
+        const NOW: u64 = 1_700_000_000;
+        let mut indexed = delegation_expiry_escrow_with_spent();
+        let grant = indexed.inner().delegation().unwrap();
+        let (scopes, window) =
+            (grant.scopes(), indexed.inner().delegation_expires_at().unwrap());
+        let before = indexed.event_count();
+        indexed
+            .delegate_authority_with_expiry(ALICE, OPERATOR2, scopes, window, NOW)
+            .unwrap();
+        assert_eq!(indexed.event_count(), before + 1);
+        let live = indexed.inner().delegation().unwrap();
+        assert_eq!(live.delegate(), OPERATOR2);
+        assert_eq!(live.spent(), 0, "a new grant starts fresh");
+        assert_eq!(indexed.inner().delegation_expires_at(), Some(window));
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_expired_grant_refuses_operator_and_parties_settle() {
+        // AV-526: at the expiry instant itself the window is already
+        // closed — every operator operation is refused with
+        // DelegationExpired (code 345), before any scope or state
+        // question — while the parties settle past the window without
+        // a hiccup. The grant and its `spent` survive the lapse
+        // (expiry deactivates, it never clears); the renewal matrix
+        // that reactivates the same grant lives in
+        // tests/delegation_expiry.rs.
+        use crate::events::IndexedEscrow;
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const T0: u64 = 1_700_000_000;
+        const WINDOW: u64 = 1_750_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        indexed
+            .delegate_authority_with_expiry(ALICE, OPERATOR, full_scopes(), WINDOW, T0)
+            .unwrap();
+        indexed.fund(OPERATOR, T0).unwrap();
+        indexed.release(OPERATOR, 100_000, None, BOB, T0).unwrap();
+        assert_eq!(
+            indexed.release(OPERATOR, 100_000, None, BOB, WINDOW),
+            Err(EscrowError::DelegationExpired)
+        );
+        assert_eq!(EscrowError::DelegationExpired.code(), 345);
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "spent survives the lapse"
+        );
+        assert_eq!(
+            indexed.inner().delegation_expires_at(),
+            Some(WINDOW),
+            "the grant itself is not cleared"
+        );
+        let (payout, fee) = indexed.release(ALICE, 100_000, None, BOB, WINDOW).unwrap();
+        assert_eq!((payout, fee), (100_000, 0));
+        assert_eq!(indexed.inner().released_amount(), 200_000);
     }
 
     #[test]
@@ -74379,7 +74786,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 259, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 260, "no new IDL instruction");
     }
 
     #[test]
@@ -83404,6 +83811,20 @@ pub(crate) mod anchor_idl_tests {
         // `review_appeal` / `appeal_ballot` above).
         ("delegate_authority", "delegate", "delegation"),
         ("delegate_authority", "scopes", "delegation"),
+        // AV-526: the time-bounded grant params populate the same
+        // region plus the expiry tail field — the delegate and
+        // scopes land in `delegation` (a second param source for
+        // the field, like `delegate_authority` above) and the
+        // expiry lands in `delegation_expires_at`, which retires
+        // from FIELD_SOURCES once param-sourced (the AV-494 /
+        // AV-497 precedent).
+        ("delegate_authority_with_expiry", "delegate", "delegation"),
+        ("delegate_authority_with_expiry", "scopes", "delegation"),
+        (
+            "delegate_authority_with_expiry",
+            "expires_at",
+            "delegation_expires_at",
+        ),
         // AV-105: `link_swap` writes the counterparty's id into each
         // leg's swap_link region — the params name the *other* leg's
         // id, so (link_swap, escrow_id_b) populates this vault's
@@ -85175,17 +85596,13 @@ pub(crate) mod anchor_idl_tests {
         // `renew_delegation`; cleared with the grant by
         // `revoke_delegation`, by a grant without an expiry, and
         // by party rotation; read by `require_scoped_authority`
-        // as the operator gate. Same field-source rationale as
-        // the credential issuer above: no instruction param
-        // writes this field.
-        (
-            "delegation_expires_at",
-            "zeroed by initialize; set by delegate_authority_with_expiry \
-             (with the grant) or renew_delegation (alone); cleared with \
-             the grant by revoke_delegation, expiry-less re-grant and \
-             party rotation; read by require_scoped_authority as the \
-             operator gate",
-        ),
+        // as the operator gate. Retired from FIELD_SOURCES by
+        // AV-526: the `delegate_authority_with_expiry` instruction
+        // param `expires_at` writes this field (see
+        // PARAM_FIELD_MAP), so the field is param-sourced now —
+        // the AV-494 / AV-497 retirement precedent. The
+        // `renew_delegation` program instruction does not exist
+        // (pure logic only), so no second param source is listed.
         // AV-216: the late-delivery penalty rate was a field source
         // (`0` by `initialize`; set by
         // `with_late_delivery_penalty_bps`, Uninitialized only; read
@@ -114291,6 +114708,24 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"release_with_settlement_rate"));
+    }
+
+    #[test]
+    fn delegate_authority_with_expiry_instruction_discriminator_is_pinned() {
+        // AV-526. IDL:
+        // sha256("global:delegate_authority_with_expiry")[..8] —
+        // the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("delegate_authority_with_expiry"),
+            [71, 255, 132, 254, 126, 209, 76, 252]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"delegate_authority_with_expiry"));
     }
 
     #[test]

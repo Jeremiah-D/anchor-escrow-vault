@@ -988,6 +988,16 @@
       ]
     },
     {
+      "name": "delegate_authority_with_expiry",
+      "discriminator": [71, 255, 132, 254, 126, 209, 76, 252],
+      "accounts": [],
+      "args": [
+        {"name": "delegate", "type": "publicKey"},
+        {"name": "scopes", "type": "u32"},
+        {"name": "expires_at", "type": "u64"}
+      ]
+    },
+    {
       "name": "revoke_delegation",
       "discriminator": [188, 92, 135, 67, 160, 181, 54, 62],
       "accounts": [],

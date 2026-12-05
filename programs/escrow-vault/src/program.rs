@@ -12996,6 +12996,74 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Grant a time-bounded slice of the caller's authority to an
+    /// operator (AV-526; mirrors
+    /// `Escrow::delegate_authority_with_expiry` — the AV-215
+    /// pure-logic delegation window wired to the chain). Only the
+    /// initializer or the taker may grant: a stranger is
+    /// `Unauthorized`, and the operator cannot sub-delegate (the grant
+    /// is a party power). `Uninitialized` / `Funded` only
+    /// (`InvalidStateTransition` otherwise); the zero operator key, an
+    /// empty scope bitmap, scope bits outside
+    /// `escrow_state::DELEGATION_SCOPE_MASK`, or a zero expiry are
+    /// `InvalidDelegation` (code 160). The grant overwrites any
+    /// previous grant (single slot) and writes the 37-byte delegation
+    /// region plus the 9-byte expiry tail field in place — no realloc
+    /// in the real build. Emits `DelegationGranted` (from == to == the
+    /// current state) on an actual change — a pure expiry move on the
+    /// identical grant is a change too, so the handler compares the
+    /// grant and its window together; an identical re-grant is a
+    /// no-op success that emits nothing and keeps the live `spent`
+    /// (the handler re-reads the vault after the transition and
+    /// skips the emit when the grant and window are unchanged,
+    /// mirroring `update_payout_allowlist`). While `now < expires_at`
+    /// the grant behaves exactly like an AV-104 grant; once
+    /// `now >= expires_at` every operator operation is refused with
+    /// `DelegationExpired` (code 345) — the parties are never gated
+    /// and the grant itself is not cleared, so the owner may still
+    /// renew it with its `spent` intact via `renew_delegation` or
+    /// revoke it.
+    pub fn delegate_authority_with_expiry(
+        ctx: Context<DelegateAuthorityWithExpiry>,
+        delegate: Pubkey,
+        scopes: u32,
+        expires_at: u64,
+    ) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let before = (escrow.delegation(), escrow.delegation_expires_at());
+        escrow
+            .delegate_authority_with_expiry(
+                ctx.accounts.caller.key().to_bytes(),
+                delegate.to_bytes(),
+                scopes,
+                expires_at,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // Writes `vault.delegation` (37 bytes) and
+        // `vault.delegation_expires_at` (9 bytes) in place in the real
+        // build (both regions always reserved, zeroed when `None`).
+        if (escrow.delegation(), escrow.delegation_expires_at()) != before {
+            emit_transition(
+                &ctx.accounts.vault,
+                escrow_state::EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                0,
+                0,
+                0,
+                Clock::get()?.unix_timestamp as u64,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        Ok(())
+    }
+
     /// Revoke the live operator grant (AV-104; mirrors
     /// `Escrow::revoke_delegation`). Either party may revoke — the
     /// initializer can cut off a taker-appointed operator and vice
@@ -15799,6 +15867,20 @@ pub struct CancelBasketAll<'info> {
 /// operator (mirrors `Escrow::delegate_authority`).
 #[derive(Accounts)]
 pub struct DelegateAuthority<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Either the initializer or the taker; the state machine enforces
+    /// the party-only rule (a stranger — or the operator themselves —
+    /// is `Unauthorized`, so grants never sub-delegate). A constraint
+    /// in the real build additionally asserts `caller.key() ==
+    /// vault.initializer || caller.key() == vault.taker`.
+    pub caller: Signer<'info>,
+}
+
+/// AV-526: grant a time-bounded slice of the caller's authority to an
+/// operator (mirrors `Escrow::delegate_authority_with_expiry`).
+#[derive(Accounts)]
+pub struct DelegateAuthorityWithExpiry<'info> {
     #[account(mut)]
     pub vault: Account<'info, Vault>,
     /// Either the initializer or the taker; the state machine enforces
