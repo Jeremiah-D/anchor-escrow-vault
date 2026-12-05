@@ -397,6 +397,110 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Release `amount` of the locked funds to the taker in the
+    /// settlement mint at a dual-signed rate (AV-525 — the program
+    /// side of the AV-217 pure-logic
+    /// `Escrow::release_with_settlement_rate`). The initializer
+    /// signs (or their RELEASE-scoped operator, AV-104); the taker
+    /// does not sign the transaction — the "dual" signing lives in
+    /// the attestation itself, one Ed25519 signature from each
+    /// party over the canonical quote message
+    /// (`settlement_rate_message`), verified by the state machine
+    /// against the escrow's live parties. The attestation's six
+    /// fields ride as discrete instruction params
+    /// (`settle_mint`, `numerator`, `denominator`, `expires_at`,
+    /// `initializer_signature`, `taker_signature` — the
+    /// attestation's fields as discrete params, since
+    /// `SettlementRateAttestation` carries no AnchorSerialize
+    /// derive, the release_with_credential precedent). `now` reads
+    /// the clock sysvar (AV-27), so the initializer cannot
+    /// fast-forward the quote's expiry; the slot timelock reads the
+    /// clock sysvar's slot exactly like `release` (AV-116).
+    /// Partial releases accumulate in `vault.released` (funded
+    /// units) and leave the escrow `Funded`; the closing one moves
+    /// it to `Released`. Returns `(taker_payout, fee, penalty)` —
+    /// the three settle-unit legs (the AV-191 referral share rides
+    /// inside the fee leg; the penalty leg is zero when no late
+    /// confirmation was recorded). Emits `Released` (no new event
+    /// kind) with the settle-unit gross in `payout + fee`.
+    pub fn release_with_settlement_rate(
+        ctx: Context<ReleaseWithSettlementRate>,
+        amount: u64,
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar — never
+        // an instruction param, so the initializer cannot fast-forward
+        // the quote's expiry (and the slot lock with it).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as `release`.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-525: the attestation's six fields ride as discrete
+        // instruction params (the release_with_credential precedent:
+        // SettlementRateAttestation carries no AnchorSerialize
+        // derive, so the whole struct is never a param). The
+        // signatures are verified by the state machine against the
+        // escrow's live initializer and taker — a quote signed by
+        // anyone else settles nothing.
+        let attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        let settled = escrow
+            .release_with_settlement_rate(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                &attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) — see `release`.
+        // AV-18: `settled.payout + settled.fee` is the settle-unit gross;
+        // partial releases carry from == to == Funded, the closing one
+        // to == Released. The gross saturates rather than wraps: each
+        // leg is a floored conversion that saturates at u64::MAX on a
+        // pathological rate (see `SettlementRate::convert`), so the
+        // event gross saturates with it. The penalty leg rides the
+        // return tuple (and the funded-unit `penalty_paid` counter) —
+        // the `Released` event carries the gross + fee shape like
+        // `release`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Released,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Gasless release via the initializer's off-chain Ed25519 intent
     /// (AV-123 — the Solana meta-transaction pattern, payment fintech:
     /// the paymaster model). The relayer (`ctx.accounts.relayer`,
@@ -15421,6 +15525,40 @@ pub struct ReleaseWithCredential<'info> {
     /// account's `mint` and the state machine requires it to equal the
     /// bound `vault.mint` (`MintMismatch` otherwise). Unused on the
     /// native-SOL path — the state machine then requires `None`.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-525: accounts for `release_with_settlement_rate` — the
+/// settlement-mint release. Mirrors `ReleaseMilestoneVerified`
+/// exactly (vault / initializer / taker / payout_to / clock /
+/// vault_token_account): the taker itself is deliberately *not* a
+/// signer — the attestation's two Ed25519 signatures (initializer
+/// + taker over the canonical quote message) are its
+/// authorization, so a taker that cannot sign on chain never
+/// blocks the release; the attestation's six fields ride as
+/// discrete instruction params (see the handler).
+#[derive(Accounts)]
+pub struct ReleaseWithSettlementRate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives settled releases (or their
+    /// RELEASE-scoped operator, AV-104); the state machine
+    /// enforces the scoped-authority gate.
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the release; receives the funds. The
+    /// attestation's taker signature must verify against the
+    /// escrow's taker (checked by the state machine,
+    /// `SettlementRateInvalid` otherwise).
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
 }
 

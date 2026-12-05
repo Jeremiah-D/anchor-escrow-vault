@@ -75,6 +75,20 @@
       ]
     },
     {
+      "name": "release_with_settlement_rate",
+      "discriminator": [62, 191, 152, 57, 45, 8, 235, 43],
+      "accounts": [],
+      "args": [
+        {"name": "amount", "type": "u64"},
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "release_via_intent",
       "discriminator": [158, 25, 49, 55, 26, 145, 15, 117],
       "accounts": [],
