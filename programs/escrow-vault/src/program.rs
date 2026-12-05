@@ -501,6 +501,96 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
+    /// Release `amount` of the locked funds to the taker in the
+    /// settlement mint at a live on-chain oracle price (AV-528 —
+    /// the program side of the
+    /// `Escrow::release_with_settlement_rate_oracle` pure logic:
+    /// the second rate source alongside AV-525's dual-signed
+    /// quote). The initializer signs (or their RELEASE-scoped
+    /// operator, AV-104); no attestation is signed — the rate
+    /// comes from the oracle account, which travels as the first
+    /// remaining account (the `read_oracle_quote` convention) and
+    /// is decoded by `read_oracle_settlement_rate` (a Pyth price
+    /// account, or the keeper 16-byte quote layout for
+    /// Switchboard/keeper-fed quotes). The oracle price is
+    /// interpreted as settle-mint units per funded-mint unit at
+    /// 8-decimal fixed point (`ORACLE_QUOTE_DECIMALS`), so the
+    /// rate is `SettlementRate { numerator: oracle_price,
+    /// denominator: 10^8 }`. `now` reads the clock sysvar
+    /// (AV-27), so the initializer cannot fast-forward the
+    /// quote's freshness; the slot timelock reads the clock
+    /// sysvar's slot exactly like `release` (AV-116). Partial
+    /// releases accumulate in `vault.released` (funded units)
+    /// and leave the escrow `Funded`; the closing one moves it
+    /// to `Released`. Returns `(taker_payout, fee, penalty)` —
+    /// the three settle-unit legs (the AV-191 referral share
+    /// rides inside the fee leg; the penalty leg is zero when no
+    /// late confirmation was recorded). Emits `Released` (no new
+    /// event kind) with the settle-unit gross in `payout + fee`.
+    pub fn release_with_settlement_rate_oracle(
+        ctx: Context<ReleaseWithSettlementRateOracle>,
+        amount: u64,
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar — never
+        // an instruction param, so the initializer cannot fast-forward
+        // the quote's freshness (and the slot lock with it).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as `release`.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-528: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let settled = escrow
+            .release_with_settlement_rate_oracle(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) — see `release`.
+        // AV-18: `settled.payout + settled.fee` is the settle-unit gross;
+        // partial releases carry from == to == Funded, the closing one
+        // to == Released. The gross saturates rather than wraps: each
+        // leg is a floored conversion that saturates at u64::MAX on a
+        // pathological rate (see `SettlementRate::convert`), so the
+        // event gross saturates with it. The penalty leg rides the
+        // return tuple (and the funded-unit `penalty_paid` counter) —
+        // the `Released` event carries the gross + fee shape like
+        // `release`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Released,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Release a milestone's tranche to the taker in the settlement
     /// mint at a dual-signed rate (AV-527 — the program side of the
     /// `Escrow::release_milestone_with_settlement_rate` pure logic:
@@ -15771,6 +15861,34 @@ pub struct ReleaseWithSettlementRate<'info> {
     pub vault_token_account: AccountInfo<'info>,
 }
 
+/// AV-528: accounts for `release_with_settlement_rate_oracle` —
+/// the oracle-rated settlement-mint release. Mirrors
+/// `ReleaseWithSettlementRate` minus the taker: no attestation is
+/// signed here, so no taker account is needed — the rate comes
+/// from the oracle account, which travels as the first remaining
+/// account (the `read_oracle_quote` convention, decoded by
+/// `read_oracle_settlement_rate`), never as a named account.
+/// Only `amount` rides as an instruction param (see the handler).
+#[derive(Accounts)]
+pub struct ReleaseWithSettlementRateOracle<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives oracle-rated releases (or their
+    /// RELEASE-scoped operator, AV-104); the state machine
+    /// enforces the scoped-authority gate.
+    pub initializer: Signer<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
 /// AV-527: accounts for `release_milestone_with_settlement_rate` —
 /// the settled milestone release. Mirrors
 /// `ReleaseWithSettlementRate` exactly (vault / initializer /
@@ -19898,6 +20016,91 @@ fn read_oracle_quote(remaining: &[AccountInfo]) -> Result<escrow_state::PriceQuo
     let price = u64::from_le_bytes(data[0..8].try_into().unwrap());
     let observed_at = u64::from_le_bytes(data[8..16].try_into().unwrap());
     Ok(escrow_state::PriceQuote { price, observed_at })
+}
+
+/// AV-528: decode the settlement rate for an oracle-rated release
+/// from the oracle account, which travels as the first remaining
+/// account (the `read_oracle_quote` convention). Two layouts, in
+/// order — the Pyth price account first, the keeper quote second:
+///
+/// - Pyth: bytes carrying the Pyth magic header (`0xa1b2c3d4` in bytes 0..4)
+///   validate via `PythPriceFeed::from_account_data(bytes, now,
+///   OracleValidationParams { max_age_secs: 120, max_conf_bps:
+///   200 })` — the AV-193 defaults — with its fail-closed mapping
+///   (`InvalidOracleAccount` 279 / `OraclePriceStale` 280 /
+///   `OraclePriceUnreliable` 281). Routing on the magic alone
+///   (never on length first) means a truncated Pyth account can
+///   never fall through to the keeper layout below and be
+///   misread as a quote — the adapter itself refuses a short
+///   account with `InvalidOracleAccount` (279).
+/// - Keeper: otherwise, bytes at least 16 long use the 16-byte
+///   quote (`price` u64 LE ++ `observed_at` u64 LE, the
+///   `read_oracle_quote` morphology — this is how
+///   Switchboard/keeper-fed quotes arrive, since Switchboard
+///   carries no confidence interval to check): stale when
+///   `now.saturating_sub(observed_at) > 120` is `OraclePriceStale`
+///   (280), a zero price is `OraclePriceUnreliable` (281).
+///
+/// A missing account or fewer than 16 bytes is
+/// `InvalidOracleAccount` (279) — a dark oracle fails the decode,
+/// never passes silently. Never panics on short data: every slice
+/// is length-checked before it is read. The returned rate quotes
+/// settle-mint units per funded-mint unit at 8-decimal fixed
+/// point: `SettlementRate { numerator: oracle_price, denominator:
+/// 10^ORACLE_QUOTE_DECIMALS }`.
+fn read_oracle_settlement_rate(
+    remaining: &[AccountInfo],
+    now: u64,
+) -> Result<escrow_state::SettlementRate> {
+    let account = remaining
+        .first()
+        .ok_or_else(|| escrow_error(escrow_state::EscrowError::InvalidOracleAccount))?;
+    let data = account.try_borrow_data()?;
+    let denominator = 10u64.pow(escrow_state::ORACLE_QUOTE_DECIMALS);
+    // Pyth first: an account carrying the magic header is a Pyth
+    // v2 price account — validate it with the AV-193 adapter
+    // (staleness, confidence, status, exponent). The magic alone
+    // routes here: the adapter fails closed on a short account,
+    // so a truncated Pyth account never falls through to the
+    // keeper layout below.
+    if data.len() >= 4
+        && u32::from_le_bytes(data[0..4].try_into().unwrap()) == escrow_state::PYTH_MAGIC
+    {
+        let feed = escrow_state::PythPriceFeed::from_account_data(
+            &data,
+            now,
+            escrow_state::OracleValidationParams {
+                max_age_secs: 120,
+                max_conf_bps: 200,
+            },
+        )
+        .map_err(|e| escrow_error(e))?;
+        return Ok(escrow_state::SettlementRate {
+            numerator: feed.price(),
+            denominator,
+        });
+    }
+    // Keeper second: the 16-byte quote layout. Fewer than 16 bytes
+    // is not a quote at all — fail closed, never read past the end.
+    if data.len() < 16 {
+        return Err(escrow_error(
+            escrow_state::EscrowError::InvalidOracleAccount,
+        ));
+    }
+    let price = u64::from_le_bytes(data[0..8].try_into().unwrap());
+    let observed_at = u64::from_le_bytes(data[8..16].try_into().unwrap());
+    if now.saturating_sub(observed_at) > 120 {
+        return Err(escrow_error(escrow_state::EscrowError::OraclePriceStale));
+    }
+    if price == 0 {
+        return Err(escrow_error(
+            escrow_state::EscrowError::OraclePriceUnreliable,
+        ));
+    }
+    Ok(escrow_state::SettlementRate {
+        numerator: price,
+        denominator,
+    })
 }
 
 /// AV-113: the [`escrow_state::PriceFeed`] adapter for a single

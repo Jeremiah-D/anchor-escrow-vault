@@ -15075,10 +15075,11 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// sizings. The attestation is reusable within its validity
     /// window (a rate quote, not a one-time voucher) and is
     /// re-verified on every call; an expired quote refuses
-    /// outright. The AV-113 price gate, when configured, still
-    /// gates this path underneath — it decides whether a payout
-    /// may happen at all, this item decides what currency and
-    /// amount it settles in.
+    /// outright. Note: the AV-113 price gate is not evaluated on
+    /// this path — the gate is a program-layer routing check (the
+    /// handler routes through `release_price_gated` only for
+    /// plain `release` / `claim`), and the settlement rate here
+    /// IS the price input, so no separate gate applies.
     pub fn release_with_settlement_rate(
         &mut self,
         authority: [u8; 32],
@@ -15115,6 +15116,99 @@ let fee = self.charge_protocol_fee(net_amount)?;
         let penalty_funded = self.late_delivery_penalty(amount);
         let (payout_funded, fee_funded) =
             self.release_impl(authority, now, amount, mint, payout_to, false, false)?;
+        Ok(SettledRelease {
+            payout: rate.convert(payout_funded),
+            fee: rate.convert(fee_funded),
+            penalty: rate.convert(penalty_funded),
+            settle_mint,
+        })
+    }
+
+    /// Release in the settlement mint at a live on-chain oracle
+    /// rate (AV-528): the second rate source alongside AV-525's
+    /// dual-signed quote — the same settled release, with the
+    /// rate read off an on-chain oracle account instead of a
+    /// dual-signed attestation. `rate` is the oracle price
+    /// already decoded and validated by the Anchor handler (see
+    /// `read_oracle_settlement_rate` in
+    /// `programs/escrow-vault/src/program.rs`): the numerator is
+    /// the oracle price — settle-mint units per funded-mint unit
+    /// at [`ORACLE_QUOTE_DECIMALS`] decimals — and the
+    /// denominator is `10^ORACLE_QUOTE_DECIMALS`, so one funded
+    /// unit settles as `price / 10^8` settle units. Check order:
+    /// the settlement mint must be bound
+    /// ([`EscrowError::SettlementMintNotBound`] otherwise), then
+    /// the live allowlist gates the bound mint
+    /// ([`EscrowError::SettlementMintNotAllowlisted`]), then the
+    /// rate sanity (a zero numerator or denominator is
+    /// [`EscrowError::SettlementRateInvalid`] — a zero price
+    /// prices nothing, and a zero denominator divides by
+    /// nothing), then the exact [`Escrow::release`] settlement
+    /// runs — authority, state, mint (the *funded* mint, AV-16),
+    /// destination, quorum, timelock, cooling, amount math,
+    /// fees, interest — so an oracle-rated release is a release,
+    /// never a bypass. A failed rate settles nothing and charges
+    /// no fee, because every check above runs before
+    /// `release_impl` touches any balance.
+    ///
+    /// Returns [`SettledRelease`]: the taker payout, the
+    /// protocol fee leg (the AV-191 referral share rides inside
+    /// it), and the late-delivery penalty leg (AV-216, zero when
+    /// no late confirmation was recorded) — each converted from
+    /// its funded-unit value at the oracle rate with floor
+    /// rounding (see [`SettlementRate::convert`]). The funded
+    /// counters (`released`, `penalty_paid`) still move in
+    /// funded units: funded-unit conservation remains the
+    /// audited identity, and the settle-unit legs are transfer
+    /// sizings. The oracle price is re-read and re-validated on
+    /// every call (a live quote, not a stored rate), so a stale
+    /// or unreliable feed refuses at the handler before this
+    /// method ever sees it. Note: the AV-113 price gate is not
+    /// evaluated on this path — the gate is a program-layer
+    /// routing check (the handler routes through
+    /// `release_price_gated` only for plain `release` / `claim`),
+    /// and the oracle rate here IS the price input, so no
+    /// separate gate applies.
+    pub fn release_with_settlement_rate_oracle(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        funded_mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: SettlementRate,
+    ) -> Result<SettledRelease, EscrowError> {
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        // AV-218: the settlement-mint allowlist gates the bound
+        // mint before any rate sanity or conversion pricing runs
+        // — a non-allowlisted mint is a policy refusal, not a
+        // rate problem. There is no attestation mint here (the
+        // rate is decoded from the oracle account for the bound
+        // mint by construction), so the bound mint itself is
+        // what the list gates.
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &settle_mint,
+        )?;
+        // The oracle rate sanity: a zero price prices nothing,
+        // and a zero denominator divides by nothing — both are
+        // SettlementRateInvalid. (The handler's decode already
+        // refuses a zero Pyth/keeper price as OraclePriceUnreliable
+        // and a short account as InvalidOracleAccount; this is the
+        // fail-closed floor for direct pure-logic callers.)
+        if rate.numerator == 0 || rate.denominator == 0 {
+            return Err(EscrowError::SettlementRateInvalid);
+        }
+        // The AV-216 penalty leg for this call, priced in funded
+        // units before settlement (the settled path converts it
+        // below; `release_impl` prices it again internally, and
+        // both computations read the same recorded late flag, so
+        // they agree by construction).
+        let penalty_funded = self.late_delivery_penalty(amount);
+        let (payout_funded, fee_funded) =
+            self.release_impl(authority, now, amount, funded_mint, payout_to, false, false)?;
         Ok(SettledRelease {
             payout: rate.convert(payout_funded),
             fee: rate.convert(fee_funded),
@@ -39198,6 +39292,27 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "index + the milestone attestation's five fields (vault, milestone_index, tranche_hash, milestone_expires_at, signature) + the rate attestation's six fields (settle_mint, numerator, denominator, rate_expires_at, initializer_signature, taker_signature) <- params (the two attestations travel as discrete instruction params, never as structs: neither MilestoneAttestation nor SettlementRateAttestation carries an AnchorSerialize derive, the release_with_credential precedent; the two expires_at fields are renamed milestone_expires_at / rate_expires_at so each deadline rides as its own param); authority <- accounts.initializer (signer) — the initializer only, along the release_milestone initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote, the release_milestone_verified correction precedent; the verifier itself does not sign either, the milestone attestation signature is its authorization); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward either attestation's expiry); the slot timelock reads the clock sysvar's slot exactly like release_milestone (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the handler asserts the vault param equals accounts.vault's key (MilestoneAttestationInvalid, code 326, otherwise — the pure logic recomputes the tranche hash from the vault, so an attestation minted for another vault can never settle this vault's milestone: the cross-vault replay binding); mint <- the vault token account's mint, pinned exactly like release_milestone; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, the milestone attestation block, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at rate_expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the milestone attestation block in the AV-524 inner order: unbound verifier is MilestoneVerifierNotBound (code 325) -> already-released tranche is MilestoneAttestationReplay (code 328) -> plan missing or index out of range is InvalidMilestones -> attestation verify: expiry first (MilestoneAttestationExpired, code 327; exactly at milestone_expires_at is still valid, the AV-206 deadline convention) -> vault/index/tranche-hash bindings and signature (MilestoneAttestationInvalid, code 326 — all binding failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only — Disputed is InvalidStateTransition, resolve first — funding-complete, mint, payout-allowlist, quorum, timelock, in-order, dual-confirmation, claim deadline, all still run inside release_milestone_inner with the verifier gate open); returns (taker_payout, fee, penalty) — the three settle-unit legs, each converted from its funded-unit value at the verified rate with floor rounding (see SettlementRate::convert; the AV-191 referral share rides inside the fee leg, the penalty leg carries the AV-206 late penalty plus the AV-216 delivery penalty priced on this tranche, converted like the rest, and is zero when no lateness was recorded); the funded counters (released, penalty_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; the rate quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call, while the milestone attestation authorizes exactly this tranche; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released, the settle-unit gross in amounts.payout; no new event kind — NOT MilestoneReleased, the AV-525 precedent: a settled release is a release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint, allowlist and verifier key are already stored)",
         },
         InstructionSpec {
+            // AV-528: the oracle-rated settlement-mint release —
+            // the program-level entry point for the
+            // `release_with_settlement_rate_oracle` pure logic
+            // (the AV-525 settled release at a live on-chain
+            // oracle price instead of a dual-signed quote). IDL:
+            // discriminator =
+            // sha256("global:release_with_settlement_rate_oracle")[..8]
+            // = [131, 205, 141, 117, 150, 37, 106, 26] — the Anchor
+            // instruction discriminator for the
+            // release_with_settlement_rate_oracle handler (pinned
+            // by the discriminator test below).
+            name: "release_with_settlement_rate_oracle",
+            params: &[(
+                "amount",
+                "u64",
+                "instruction param; the gross release amount in funded units",
+            )],
+            method: "Escrow::release_with_settlement_rate_oracle",
+            input_mapping: "amount <- param (the gross release amount in funded units); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — no attestation is signed here at all: the rate comes from the oracle account, the AV-525 dual-signed quote is the other rate source, never mixed into this path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's freshness); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule); mint <- the vault token account's mint, pinned exactly like release; the oracle account travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, scoped authority, dual-control routing, Funded state — Disputed releases its undisputed remainder per AV-131 — funding-complete, funded mint, payout-allowlist, quorum, timelock, cooling, amount math, fees and interest all still run inside release_impl); returns (taker_payout, fee, penalty) — the three settle-unit legs, each converted from its funded-unit value at the oracle rate with floor rounding (see SettlementRate::convert; the AV-191 referral share rides inside the fee leg, the penalty leg is zero when no late confirmation was recorded); the funded counters (released, penalty_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released, the settle-unit gross in amounts.payout; no new event kind); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored)",
+        },
+        InstructionSpec {
             // AV-123: gasless release — the initializer's off-chain
             // Ed25519 intent authorizes the payout, so any relayer
             // (any fee payer) may submit it (Solana meta-transaction
@@ -44501,6 +44616,11 @@ pub(crate) mod anchor_idl_tests {
             // in front of the AV-524 milestone attestation gate,
             // program-wired here).
             "Escrow::release_milestone_with_settlement_rate",
+            // AV-528: the oracle-rated settlement-mint release
+            // (the AV-525 settled release at a live on-chain
+            // oracle price instead of a dual-signed quote,
+            // program-wired here).
+            "Escrow::release_with_settlement_rate_oracle",
             // AV-123: gasless release via a signed Ed25519 intent.
             "Escrow::release_via_intent",
             "Escrow::release_split",
@@ -45243,6 +45363,13 @@ pub(crate) mod anchor_idl_tests {
                 // vault param is asserted against
                 // accounts.vault's key.
                 &"release_milestone_with_settlement_rate",
+                // AV-528: only amount rides as an instruction param;
+                // the oracle account travels as the first remaining
+                // account and is decoded by the handler (a Pyth
+                // account or the keeper 16-byte layout); authority
+                // <- accounts.initializer, now <- clock sysvar,
+                // mint <- the vault token account's mint.
+                &"release_with_settlement_rate_oracle",
                 // AV-123: the gasless intent rides as instruction
                 // params (amount, payout_to, nonce, expiry_slot,
                 // signature) — the initializer's authorization is the
@@ -50757,6 +50884,473 @@ pub(crate) mod anchor_idl_tests {
             400_000,
             "the funded counter still moves in funded units"
         );
+    }
+
+    // AV-528: the oracle-rate test helpers — a synthetic Pyth v2
+    // price account following the real `#[repr(C)]` layout pinned
+    // in `pyth_offsets` (the oracle_adapter test helper, rebuilt
+    // here so the AV-528 tests can drive the handler's decode
+    // inputs without depending on that module's private helper).
+    fn oracle_params() -> OracleValidationParams {
+        OracleValidationParams {
+            max_age_secs: 120,
+            max_conf_bps: 200, // 2% — the AV-193 defaults the handler uses
+        }
+    }
+
+    fn oracle_pyth_account(
+        expo: i32,
+        price: i64,
+        conf: u64,
+        status: u32,
+        timestamp: i64,
+    ) -> Vec<u8> {
+        use crate::oracle_adapter::pyth_offsets::*;
+        let mut a = vec![0u8; 512];
+        a[MAGIC..MAGIC + 4].copy_from_slice(&PYTH_MAGIC.to_le_bytes());
+        a[VER..VER + 4].copy_from_slice(&PYTH_VERSION.to_le_bytes());
+        a[ATYPE..ATYPE + 4].copy_from_slice(&PYTH_ATYPE_PRICE.to_le_bytes());
+        a[PTYPE..PTYPE + 4].copy_from_slice(&PYTH_PTYPE_PRICE.to_le_bytes());
+        a[EXPO..EXPO + 4].copy_from_slice(&expo.to_le_bytes());
+        a[TIMESTAMP..TIMESTAMP + 8].copy_from_slice(&timestamp.to_le_bytes());
+        a[AGG_PRICE..AGG_PRICE + 8].copy_from_slice(&price.to_le_bytes());
+        a[AGG_CONF..AGG_CONF + 8].copy_from_slice(&conf.to_le_bytes());
+        a[AGG_STATUS..AGG_STATUS + 4].copy_from_slice(&status.to_le_bytes());
+        a[AGG_PUB_SLOT..AGG_PUB_SLOT + 8].copy_from_slice(&1_000_000u64.to_le_bytes());
+        a
+    }
+
+    /// The oracle rate for a price already in 8-decimal fixed
+    /// point — the exact construction the handler performs: the
+    /// normalized oracle price as the numerator over
+    /// `10^ORACLE_QUOTE_DECIMALS`.
+    fn oracle_rate(price: u64) -> SettlementRate {
+        SettlementRate {
+            numerator: price,
+            denominator: 10u64.pow(ORACLE_QUOTE_DECIMALS),
+        }
+    }
+
+    /// Validate a synthetic Pyth quote with the handler's params
+    /// and build the oracle rate from it — the exact construction
+    /// the handler performs on a live Pyth account (expo -8, so
+    /// the raw price is already in 8-decimal fixed point).
+    fn oracle_rate_from_pyth(price_raw: i64, now: u64) -> SettlementRate {
+        let account = oracle_pyth_account(
+            -8,
+            price_raw,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            now as i64 - 10,
+        );
+        let feed =
+            PythPriceFeed::from_account_data(&account, now, oracle_params()).unwrap();
+        oracle_rate(feed.price())
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_instruction_spec_pinned() {
+        // AV-528: the INSTRUCTIONS table carries the program-level
+        // entry point for the oracle-rated settlement-mint release
+        // — only `amount` rides as an instruction param (the
+        // oracle account is a remaining account, decoded by the
+        // handler), the initializer-as-authority mapping, the clock
+        // sysvar, and the measured check order (unbound mint first,
+        // then the allowlist, then the rate sanity).
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_with_settlement_rate_oracle")
+            .expect("INSTRUCTIONS carries release_with_settlement_rate_oracle");
+        assert_eq!(
+            spec.method,
+            "Escrow::release_with_settlement_rate_oracle"
+        );
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].0, "amount");
+        assert_eq!(spec.params[0].1, "u64");
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateInvalid",
+            "InvalidOracleAccount",
+            "OraclePriceStale",
+            "OraclePriceUnreliable",
+            "Released",
+            "clock sysvar",
+            "initializer",
+            "remaining account",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the unbound-mint refusal runs before the allowlist, the
+        // rate sanity, pause/authority/state — and the authority is
+        // the initializer alone (no attestation is signed here at
+        // all; the rate comes from the oracle account).
+        assert!(
+            spec.input_mapping.contains("FIRST, before the allowlist"),
+            "input_mapping pins the unbound-mint-first order"
+        );
+        assert!(
+            spec.input_mapping.contains("NOT dual-signed"),
+            "input_mapping pins the initializer-only authority"
+        );
+        // The gross amount persists into `released` — the
+        // oracle-rated release is a release, not a new accounting
+        // path (the AV-525 precedent); the oracle account is a
+        // remaining account, so no param is transient.
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "release_with_settlement_rate_oracle",
+                "amount",
+                "released"
+            )),
+            "PARAM_FIELD_MAP carries the amount mapping"
+        );
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_checked_in_idl_carries_instruction() {
+        // AV-528: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the single arg (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"release_with_settlement_rate_oracle\""),
+            "checked-in IDL carries release_with_settlement_rate_oracle"
+        );
+        assert!(
+            idl.contains("[131, 205, 141, 117, 150, 37, 106, 26]"),
+            "checked-in IDL pins the AV-528 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "amount", "type": "u64"}"#),
+            "checked-in IDL carries the amount arg"
+        );
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_handler_settles_and_emits_released() {
+        // AV-528: the program handler mirrors
+        // `IndexedEscrow::release_with_settlement_rate_oracle` —
+        // the initializer signs, `now` comes from the clock, and a
+        // live Pyth quote (validated by the adapter with the
+        // handler's 120s/200bps params) settles the gross amount
+        // at the oracle rate and emits `Released` (no new event
+        // kind). The funded counters still move in funded units
+        // while the returned legs are settle units. A second
+        // release of the remainder then carries the escrow to
+        // `Released`.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = 1_750_000_000;
+        let (e, init_key, taker_key) = settlement_rate_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        let settled = indexed
+            .release_with_settlement_rate_oracle(init, 1_000, None, tak, rate, NOW)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500, 0, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 1_500);
+        assert_eq!(ev.amounts.fee, 0);
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        assert_eq!(indexed.inner().released_amount(), 1_000);
+        // The remainder settles under a fresh oracle quote,
+        // carrying the escrow to `Released`.
+        let (mut e2, init_key2, taker_key2) = settlement_rate_escrow();
+        let init2 = init_key2.public_key();
+        let tak2 = taker_key2.public_key();
+        let rate2 = oracle_rate_from_pyth(150_000_000, NOW);
+        let first = e2
+            .release_with_settlement_rate_oracle(init2, NOW, 400_000, None, tak2, rate2)
+            .unwrap();
+        assert_eq!((first.payout, first.fee), (600_000, 0));
+        assert_eq!(e2.state(), EscrowState::Funded);
+        let rest = e2
+            .release_with_settlement_rate_oracle(init2, NOW, 600_000, None, tak2, rate2)
+            .unwrap();
+        assert_eq!((rest.payout, rest.fee), (900_000, 0));
+        assert_eq!(e2.state(), EscrowState::Released);
+        assert_eq!(e2.released_amount(), 1_000_000);
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_refuses_stranger_and_unfunded() {
+        // AV-528: the oracle-rated path inherits `release`'s gates
+        // inside release_impl — a stranger's authority is
+        // Unauthorized (the initializer alone drives the release,
+        // no attestation to sign), and a bound-but-unfunded escrow
+        // is InvalidStateTransition (the settlement mint is bound,
+        // the oracle rate is sane, but there is nothing funded to
+        // settle).
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = settlement_rate_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = oracle_rate(150_000_000);
+        assert_eq!(
+            e.release_with_settlement_rate_oracle(MALLORY, NOW, 1_000, None, tak, rate),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(EscrowError::Unauthorized.code(), 100);
+        assert_eq!(e.released_amount(), 0, "a stranger release moves nothing");
+        let mut a = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_dual_sig()
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        a.activate(init).unwrap();
+        a.activate(tak).unwrap();
+        assert_eq!(a.state(), EscrowState::Activated);
+        assert_eq!(
+            a.release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, rate),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+        assert_eq!(a.released_amount(), 0, "an unfunded release moves nothing");
+        assert_eq!(
+            a.settlement_mint(),
+            Some(SETTLE_MINT),
+            "a refused release leaves the mint bound"
+        );
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_unbound_mint_refuses() {
+        // AV-528: the oracle-rated path on an escrow with no
+        // settlement mint bound refuses fail-closed — there is no
+        // denomination to settle in. The unbound check runs first,
+        // before pause/authority/state (a stranger's call on the
+        // same unbound escrow reports SettlementMintNotBound, not
+        // Unauthorized).
+        const NOW: u64 = 1_750_000_000;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT).unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let rate = oracle_rate(150_000_000);
+        assert_eq!(
+            e.release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, rate),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(
+            e.release_with_settlement_rate_oracle(MALLORY, NOW, 1_000, None, tak, rate),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_non_allowlisted_mint_refuses() {
+        // AV-528: the oracle-rated path gates the *bound* mint
+        // against the live allowlist — there is no attestation
+        // mint here, the rate is decoded for the bound mint by
+        // construction, so a list excluding the bound mint is a
+        // policy refusal (SettlementMintNotAllowlisted, code 350)
+        // before any rate sanity runs, and the gate still settles
+        // once the list admits the bound mint.
+        const NOW: u64 = 1_750_000_000;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[OTHER_MINT])
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let rate = oracle_rate(150_000_000);
+        assert_eq!(
+            e.release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, rate),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        // A list admitting the bound mint settles at the oracle rate.
+        let mut e2 = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[SETTLE_MINT])
+            .unwrap();
+        e2.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let settled = e2
+            .release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, rate)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (1_500, 0));
+        assert_eq!(e2.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_zero_rate_refuses() {
+        // AV-528: a zero oracle price prices nothing and a zero
+        // denominator divides by nothing — both are
+        // SettlementRateInvalid (code 347) at the pure-logic
+        // floor, and a sane oracle rate still settles afterwards.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = settlement_rate_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let zero_price = SettlementRate {
+            numerator: 0,
+            denominator: 10u64.pow(ORACLE_QUOTE_DECIMALS),
+        };
+        assert_eq!(
+            e.release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, zero_price),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        let zero_denom = SettlementRate {
+            numerator: 150_000_000,
+            denominator: 0,
+        };
+        assert_eq!(
+            e.release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, zero_denom),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good = oracle_rate(150_000_000);
+        let settled = e
+            .release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, good)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500, 0, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_stale_pyth_quote_refuses() {
+        // AV-528: the handler's decode refuses a stale Pyth quote
+        // with OraclePriceStale (code 280) before any settlement
+        // runs — a quote older than the 120s window is stale
+        // whatever it says — while a fresh quote from the same
+        // feed settles in full.
+        const NOW: u64 = 1_750_000_000;
+        let stale = oracle_pyth_account(
+            -8,
+            150_000_000,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 121,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&stale, NOW, oracle_params()).unwrap_err(),
+            EscrowError::OraclePriceStale
+        );
+        assert_eq!(EscrowError::OraclePriceStale.code(), 280);
+        let (mut e, init_key, taker_key) = settlement_rate_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let settled = e
+            .release_with_settlement_rate_oracle(init, NOW, 1_000, None, tak, rate)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (1_500, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_wide_confidence_pyth_quote_refuses() {
+        // AV-528: a Pyth quote whose confidence interval is wider
+        // than 2% of the price is OraclePriceUnreliable (code 281)
+        // at decode time — the oracle itself says the quote is too
+        // uncertain to act on, so the handler never builds a rate
+        // from it.
+        const NOW: u64 = 1_750_000_000;
+        let wide = oracle_pyth_account(
+            -8,
+            150_000_000,
+            10_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&wide, NOW, oracle_params()).unwrap_err(),
+            EscrowError::OraclePriceUnreliable
+        );
+        assert_eq!(EscrowError::OraclePriceUnreliable.code(), 281);
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_zero_price_quote_refuses() {
+        // AV-528: a zero-price Pyth quote is OraclePriceUnreliable
+        // (code 281) at decode time — a price of zero is not
+        // actionable, so the handler never builds a rate from it
+        // (and the pure-logic floor agrees: a zero-numerator rate
+        // is SettlementRateInvalid, code 347).
+        const NOW: u64 = 1_750_000_000;
+        let zero = oracle_pyth_account(
+            -8,
+            0,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&zero, NOW, oracle_params()).unwrap_err(),
+            EscrowError::OraclePriceUnreliable
+        );
+        assert_eq!(EscrowError::OraclePriceUnreliable.code(), 281);
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_short_account_refuses() {
+        // AV-528: a missing or short oracle account refuses with
+        // InvalidOracleAccount (code 279) — a dark oracle fails the
+        // decode, never passes silently. Both decode paths share
+        // this refusal: the Pyth path (shorter than
+        // PYTH_MIN_ACCOUNT_LEN) and the keeper path (fewer than 16
+        // bytes for the price/observed_at layout).
+        const NOW: u64 = 1_750_000_000;
+        assert_eq!(
+            PythPriceFeed::from_account_data(&[0u8; 15], NOW, oracle_params()).unwrap_err(),
+            EscrowError::InvalidOracleAccount
+        );
+        let short_pyth = oracle_pyth_account(
+            -8,
+            150_000_000,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&short_pyth[..239], NOW, oracle_params())
+                .unwrap_err(),
+            EscrowError::InvalidOracleAccount
+        );
+        let mut bad_magic = oracle_pyth_account(
+            -8,
+            150_000_000,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        bad_magic[0..4].copy_from_slice(&0xdeadbeefu32.to_le_bytes());
+        assert_eq!(
+            PythPriceFeed::from_account_data(&bad_magic, NOW, oracle_params()).unwrap_err(),
+            EscrowError::InvalidOracleAccount
+        );
+        assert_eq!(EscrowError::InvalidOracleAccount.code(), 279);
     }
 
     #[test]
@@ -75842,7 +76436,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 261, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 262, "no new IDL instruction");
     }
 
     #[test]
@@ -84470,6 +85064,15 @@ pub(crate) mod anchor_idl_tests {
         // (the release_with_credential precedent); the settle-unit
         // legs are transfer sizings, not a second ledger.
         ("release_with_settlement_rate", "amount", "released"),
+        // AV-528: the oracle-rated release's funded-unit gross
+        // amount accumulates into the same `released` counter —
+        // the oracle-rated release is a release, not a new
+        // accounting path (the AV-525 precedent); the settle-unit
+        // legs are transfer sizings, not a second ledger. No
+        // TRANSIENT_PARAMS entry: the only param is `amount`
+        // (persisted into `released`), and the oracle account is
+        // a remaining account, not a param.
+        ("release_with_settlement_rate_oracle", "amount", "released"),
         // AV-141: each batch leg's gross amount accumulates into its
         // own vault's `released` counter — one instruction, N vaults,
         // each leg's counter moving independently (the same
@@ -115811,6 +116414,24 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"release_milestone_with_settlement_rate"));
+    }
+
+    #[test]
+    fn release_with_settlement_rate_oracle_instruction_discriminator_is_pinned() {
+        // AV-528. IDL:
+        // sha256("global:release_with_settlement_rate_oracle")[..8] —
+        // the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("release_with_settlement_rate_oracle"),
+            [131, 205, 141, 117, 150, 37, 106, 26]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"release_with_settlement_rate_oracle"));
     }
 
     #[test]
