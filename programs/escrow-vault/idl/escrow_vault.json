@@ -89,6 +89,25 @@
       ]
     },
     {
+      "name": "release_milestone_with_settlement_rate",
+      "discriminator": [60, 246, 118, 62, 207, 108, 169, 157],
+      "accounts": [],
+      "args": [
+        {"name": "index", "type": "u8"},
+        {"name": "vault", "type": "publicKey"},
+        {"name": "milestone_index", "type": "u64"},
+        {"name": "tranche_hash", "type": {"array": ["u8", 32]}},
+        {"name": "milestone_expires_at", "type": "u64"},
+        {"name": "signature", "type": {"array": ["u8", 64]}},
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "rate_expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "release_via_intent",
       "discriminator": [158, 25, 49, 55, 26, 145, 15, 117],
       "accounts": [],

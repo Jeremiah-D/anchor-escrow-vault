@@ -6533,6 +6533,124 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Release a milestone's tranche in the settlement mint at a
+    /// dual-signed rate (mirrors
+    /// [`Escrow::release_milestone_with_settlement_rate`], AV-527
+    /// — the program side of the settled milestone gate). Emits
+    /// `Released` with the settle-unit gross (`payout + fee`) in
+    /// `amounts.payout` exactly like
+    /// [`IndexedEscrow::release_with_settlement_rate`] — the
+    /// settled milestone release is a release, not a milestone
+    /// event: no `MilestoneReleased` here, the AV-525 precedent.
+    /// The funded counters (`released`, `penalty_paid`) still move
+    /// in funded units, and the penalty leg is observable via the
+    /// `penalty_paid` counter like the plain settled path.
+    /// Returns the [`SettledRelease`] — the taker payout, the
+    /// protocol fee leg, and the late penalty leg, each in
+    /// settlement-mint units. `at` is both the event timestamp
+    /// and the state machine's `now` (AV-27 timelock gate);
+    /// `vault` is the vault account key the milestone attestation
+    /// was minted for (the handler asserts it equals the wrapped
+    /// vault's key — the cross-vault replay binding). A failed
+    /// attestation emits nothing and moves nothing. AV-225: a
+    /// vested tranche claimed past its deadline emits
+    /// `MilestoneClaimExpired` instead, mirroring
+    /// [`IndexedEscrow::release_milestone_verified`].
+    pub fn release_milestone_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        vault: [u8; 32],
+        milestone_attestation: &crate::MilestoneAttestation,
+        rate_attestation: &crate::SettlementRateAttestation,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        // The tranche amount is fixed by the plan; read it before
+        // the call so the expiry path can audit it. A successful
+        // release implies a configured plan and an in-range index,
+        // so the fallback is unreachable on the event path.
+        let tranche = self
+            .inner
+            .milestone_plan()
+            .and_then(|p| p.amount_at(index as usize))
+            .unwrap_or(0);
+        let result = self.inner.release_milestone_with_settlement_rate(
+            authority,
+            at,
+            index,
+            mint,
+            payout_to,
+            vault,
+            milestone_attestation,
+            rate_attestation,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(EscrowError::MilestoneClaimExpired) => {
+                // AV-225: see `release_milestone_verified` — the
+                // inner call already returned the tranche to
+                // remainder, so this is a real state move audited
+                // before the error is reported.
+                self.emit_auto_unpause(pause_state, at, auto_unpaused);
+                let state = self.inner.state();
+                self.push_event(
+                    EscrowEventKind::MilestoneClaimExpired,
+                    state,
+                    state,
+                    EventAmounts::refund(tranche),
+                    at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(authority),
+                );
+                if let Some(last) = self.events.last_mut() {
+                    last.milestone_claim_expired = Some(index);
+                }
+                return self.map_reentrant(Err(EscrowError::MilestoneClaimExpired), at);
+            }
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event exactly
+        // like the funded-unit gross rides `release`'s. It
+        // saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological
+        // rate (see `SettlementRate::convert`), so the event gross
+        // saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount — in
+        // settle units here, like the event above (the funded-unit
+        // gross is the tranche, recorded in `released`).
+        self.stamp_memo(MemoTransition::Release, gross);
+        Ok(settled)
+    }
+
     /// Abort the live dual-control declaration (mirrors
     /// [`Escrow::cancel_release`], AV-130). Emits
     /// [`EscrowEventKind::DualControlCancelled`] (`from == to ==` the
