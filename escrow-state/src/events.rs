@@ -9705,6 +9705,76 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Claim the vested-but-unreleased portion in the settlement
+    /// mint at a dual-signed rate (mirrors
+    /// [`Escrow::claim_with_settlement_rate`], AV-529 — the
+    /// program side of the settled claim: the AV-525 rate gate in
+    /// front of the AV-13 claim settlement). Emits `Claimed` with
+    /// the settle-unit gross (`payout + fee`) in `amounts.payout`
+    /// exactly like [`IndexedEscrow::claim`] — the settled claim
+    /// is a claim, not a new accounting path: the funded counters
+    /// (`released`, `penalty_paid`) still move in funded units,
+    /// and the penalty leg is always zero on this path (claim
+    /// prices no late-delivery penalty leg). Returns the
+    /// [`SettledRelease`] — the taker payout and the protocol fee
+    /// leg, each in settlement-mint units. `at` is both the event
+    /// timestamp and the state machine's `now` (AV-27 timelock
+    /// gate). A failed attestation emits nothing and moves
+    /// nothing.
+    pub fn claim_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result =
+            self.inner
+                .claim_with_settlement_rate(authority, at, mint, payout_to, attestation);
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Claimed` event exactly
+        // like the funded-unit gross rides `claim`'s. It saturates
+        // rather than wraps: each leg is a floored conversion that
+        // saturates at u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the event gross saturates
+        // with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross claimed amount — in
+        // settle units here, like the event above (the funded-unit
+        // gross is the claimable priced by `claim`, recorded in
+        // `released`).
+        self.stamp_memo(MemoTransition::Claim, gross);
+        Ok(settled)
+    }
+
     /// Escalate the escrow into arbitration (mirrors [`Escrow::escalate`]).
     /// Emits `Escalated` (`Funded -> Disputed`) carrying the evidence
     /// hash and the AV-91 evidence Merkle root attached at escalation;

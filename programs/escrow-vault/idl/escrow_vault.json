@@ -265,6 +265,19 @@
       "args": []
     },
     {
+      "name": "claim_with_settlement_rate",
+      "discriminator": [4, 143, 25, 233, 107, 98, 254, 173],
+      "accounts": [],
+      "args": [
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "decline_escrow",
       "discriminator": [111, 167, 119, 192, 35, 99, 36, 84],
       "accounts": [],

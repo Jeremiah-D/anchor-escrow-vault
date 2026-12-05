@@ -1907,6 +1907,124 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Claim the vested-but-unreleased portion in the settlement
+    /// mint at a dual-signed rate (AV-529 — the program side of
+    /// the `Escrow::claim_with_settlement_rate` pure logic: the
+    /// AV-525 rate gate in front of the AV-13 claim settlement).
+    /// Only the taker may call this; the taker signs the
+    /// transaction (the initializer does not — the "dual" signing
+    /// lives in the attestation itself, one Ed25519 signature
+    /// from each party over the canonical quote message
+    /// (`settlement_rate_message`), verified by the state machine
+    /// against the escrow's live parties). The attestation's six
+    /// fields ride as discrete instruction params
+    /// (`settle_mint`, `numerator`, `denominator`, `expires_at`,
+    /// `initializer_signature`, `taker_signature` — the
+    /// attestation's fields as discrete params, since
+    /// `SettlementRateAttestation` carries no AnchorSerialize
+    /// derive, the release_with_credential precedent). `now`
+    /// reads the clock sysvar (AV-27), so the taker cannot
+    /// fast-forward the quote's expiry; the slot timelock reads
+    /// the clock sysvar's slot exactly like `claim` (AV-116),
+    /// and the AV-121 claim cooldown gates the pull on the same
+    /// slot and is anchored at this claim's slot — the settled
+    /// claim is a claim, so it must not bypass the cooldown.
+    /// The TWAP/price-gated claim wrappers do not apply here —
+    /// the dual-signed rate IS the price input, so no separate
+    /// gate runs (the AV-528 precedent). Returns
+    /// `(taker_payout, fee, penalty)` — the two settle-unit legs
+    /// (the AV-191 referral share rides inside the fee leg) plus
+    /// a penalty leg that is always zero on this path (`claim`
+    /// prices no late-delivery penalty leg). Emits `Claimed` (no
+    /// new event kind) with the settle-unit gross in
+    /// `payout + fee`.
+    pub fn claim_with_settlement_rate(
+        ctx: Context<ClaimWithSettlementRate>,
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let from = escrow.state() as u8;
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as the AV-27 gate. Evaluated before the AV-113
+        // price-gate routing so the two gates compose; a no-op when no
+        // slot lock is configured.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-121: the per-taker claim cooldown gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as the AV-116 slot lock. Evaluated after the
+        // slot-timelock gate so the two gates compose; a no-op when
+        // no cooldown is configured, and the taker's first claim is
+        // always eligible.
+        if !escrow.is_claim_cooldown_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::InvalidClaimCooldown));
+        }
+        // AV-529: the attestation's six fields ride as discrete
+        // instruction params (the release_with_credential precedent:
+        // SettlementRateAttestation carries no AnchorSerialize
+        // derive, so the whole struct is never a param). The
+        // signatures are verified by the state machine against the
+        // escrow's live initializer and taker — a quote signed by
+        // anyone else settles nothing.
+        let attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        let settled = escrow
+            .claim_with_settlement_rate(
+                ctx.accounts.taker.key().to_bytes(),
+                now,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                &attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        // AV-121: anchor the cooldown window at this claim's slot —
+        // the next claim is eligible at `slot +
+        // claim_cooldown_slots`. Written in place (`vault.last_claim_slot`
+        // is always present, 9 bytes, `None`-zeroed by default).
+        escrow.record_claim_slot(slot);
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Claim`) —
+        // see `claim`: the payout leg goes to the taker, the fee leg to
+        // the protocol fee recipient (AV-17). The penalty leg is
+        // always zero on this path, so it rides the return tuple
+        // only (no transfer to size).
+        // AV-18: `settled.payout + settled.fee` is the settle-unit
+        // gross; `now` doubles as the event's `at`, mirroring
+        // `IndexedEscrow::claim_with_settlement_rate`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Claimed,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Pull one claimant's share of the locked funds (AV-149;
     /// mirrors `Escrow::claim_share`). Only the claimant may call
     /// this, and only for their own leg — `authority` must equal
@@ -17634,6 +17752,35 @@ pub struct ReleaseMany<'info> {
 
 #[derive(Accounts)]
 pub struct Claim<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the taker may pull the vested stream; the state machine
+    /// rejects anyone else with `Unauthorized`.
+    pub taker: Signer<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the vesting curve (never an
+    /// instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-529: accounts for `claim_with_settlement_rate` — the
+/// settled taker claim. Mirrors `Claim` exactly (vault / taker /
+/// payout_to / clock / vault_token_account): only the taker may
+/// pull the vested stream, and the state machine rejects anyone
+/// else with `Unauthorized`. The initializer itself is
+/// deliberately *not* an account — the rate attestation's two
+/// Ed25519 signatures (initializer + taker over the canonical
+/// quote message) are its authorization, so the initializer
+/// never signs the transaction; the attestation's six fields
+/// ride as discrete instruction params (see the handler).
+#[derive(Accounts)]
+pub struct ClaimWithSettlementRate<'info> {
     #[account(mut)]
     pub vault: Account<'info, Vault>,
     /// Only the taker may pull the vested stream; the state machine
