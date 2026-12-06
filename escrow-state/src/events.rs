@@ -9775,6 +9775,93 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Claim the vested-but-unreleased portion in the settlement
+    /// mint at a live on-chain oracle rate (mirrors
+    /// [`Escrow::claim_with_settlement_rate_oracle`], AV-533 —
+    /// the program side of the oracle-rated settled claim: the
+    /// AV-528 rate gate in front of the AV-13 claim settlement).
+    /// Emits `Claimed` with the settle-unit gross (`payout +
+    /// fee`) in `amounts.payout` exactly like
+    /// [`IndexedEscrow::claim_with_settlement_rate`] — the
+    /// oracle-rated settled claim is a claim, not a new
+    /// accounting path: the funded counters (`released`,
+    /// `penalty_paid`) still move in funded units, and the
+    /// penalty leg is always zero on this path (claim prices no
+    /// late-delivery penalty leg). Returns the [`SettledRelease`]
+    /// — the taker payout and the protocol fee leg, each in
+    /// settlement-mint units. `at` is both the event timestamp
+    /// and the state machine's `now` (AV-27 timelock gate);
+    /// `rate` is the oracle price already decoded and validated
+    /// by the handler (`SettlementRate { numerator:
+    /// oracle_price, denominator: 10^8 }` — the price quotes
+    /// settle-mint units per funded-mint unit at 8 decimals).
+    /// A failed rate emits nothing and moves nothing.
+    ///
+    /// Fold note: the event-sourced fold books a `Claimed`
+    /// payout as `released` — the AV-529 settled-claim
+    /// precedent, where the event gross is a principal claim in
+    /// settle units. Here the gross is likewise settle units,
+    /// and the state machine's `released` accumulates the
+    /// funded-unit gross; the fold's `released` therefore
+    /// over-books by the conversion difference on this path.
+    /// The state machine stays the audited identity
+    /// (funded-unit `released`); an indexer reading this event
+    /// must treat a settle-unit `Claimed` gross as the transfer
+    /// sizing, not the funded-unit release.
+    pub fn claim_with_settlement_rate_oracle(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: crate::SettlementRate,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .claim_with_settlement_rate_oracle(authority, at, mint, payout_to, rate);
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Claimed` event exactly
+        // like the funded-unit gross rides `claim`'s. It saturates
+        // rather than wraps: each leg is a floored conversion that
+        // saturates at u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the event gross saturates
+        // with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross claimed amount — in
+        // settle units here, like the event above (the funded-unit
+        // gross is the claimable priced by `claim`, recorded in
+        // `released`).
+        self.stamp_memo(MemoTransition::Claim, gross);
+        Ok(settled)
+    }
+
     /// Claim the accrued yield in the settlement mint at a dual-signed
     /// rate (mirrors
     /// [`Escrow::claim_interest_with_settlement_rate`], AV-531 — the

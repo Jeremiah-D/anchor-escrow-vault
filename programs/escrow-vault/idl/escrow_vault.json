@@ -292,6 +292,12 @@
       ]
     },
     {
+      "name": "claim_with_settlement_rate_oracle",
+      "discriminator": [63, 68, 122, 59, 95, 85, 51, 76],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "decline_escrow",
       "discriminator": [111, 167, 119, 192, 35, 99, 36, 84],
       "accounts": [],
