@@ -1191,6 +1191,19 @@
       "args": []
     },
     {
+      "name": "claim_deadman_with_settlement_rate",
+      "discriminator": [231, 15, 182, 246, 43, 39, 137, 242],
+      "accounts": [],
+      "args": [
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "rotate_deadman_heir",
       "discriminator": [4, 156, 195, 195, 58, 126, 14, 94],
       "accounts": [],
