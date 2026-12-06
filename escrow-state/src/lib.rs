@@ -23079,6 +23079,101 @@ let fee = self.charge_protocol_fee(claimable)?;
         Ok((claimant_payout, fee))
     }
 
+    /// Pull one claimant's share of the locked funds in the
+    /// settlement mint at a dual-signed rate (AV-532): the
+    /// roster-side symmetric counterpart of AV-529's
+    /// [`Escrow::claim_with_settlement_rate`] — the same
+    /// settlement conversion, with a roster claimant pulling
+    /// their own leg instead of the taker pulling the vested
+    /// portion. `claim_with_settlement_rate` covers only the
+    /// bilateral taker claim; a claimant on a roster escrow had
+    /// no settle-unit path and could only pull in funded units
+    /// and convert off chain. This closes that gap: the rate
+    /// gate runs in front of the exact [`Escrow::claim_share`]
+    /// settlement, so a settled roster pull is a roster pull,
+    /// never a bypass. Check order, along AV-529: the
+    /// settlement mint must be bound
+    /// ([`EscrowError::SettlementMintNotBound`] otherwise, first
+    /// — before the allowlist, the rate verification,
+    /// pause/authority/state), then the live allowlist gates the
+    /// attestation's mint
+    /// ([`EscrowError::SettlementMintNotAllowlisted`]), then the
+    /// rate verification ([`verify_settlement_rate`]: expiry
+    /// first — [`EscrowError::SettlementRateExpired`], exactly
+    /// at `expires_at` still valid, the AV-206 deadline
+    /// convention — then the mint binding and the zero
+    /// denominator, then both signatures last, all
+    /// [`EscrowError::SettlementRateInvalid`]), then the shared
+    /// settlement — the claimant authority, the roster and
+    /// bitmask gates, the milestone-plan refusal
+    /// ([`EscrowError::InvalidMilestones`], AV-15), the
+    /// funding-complete gate, the share_bps pricing and the
+    /// dust-absorbing last leg all still run inside
+    /// [`Escrow::claim_share`]. A failed rate settles nothing
+    /// and charges no fee, because every check above runs
+    /// before `claim_share` touches any balance.
+    ///
+    /// Returns [`SettledRelease`]: the claimant payout and the
+    /// protocol fee leg, each converted from its funded-unit
+    /// value at the verified rate with floor rounding (see
+    /// [`SettlementRate::convert`]). The penalty leg is always
+    /// zero on this path — `claim_share` prices no late-delivery
+    /// penalty leg, so there is nothing to convert — and the
+    /// funded counters (`released`, `fees_paid`) still move in
+    /// funded units: funded-unit conservation remains the
+    /// audited identity, and the settle-unit legs are transfer
+    /// sizings. The quote is reusable within its validity
+    /// window (a rate quote, not a one-time voucher) and is
+    /// re-verified on every call. The AV-113 price gate is not
+    /// evaluated on this path — the gate is a program-layer
+    /// routing check (the handler routes through
+    /// `claim_price_gated` only for plain `claim`), and the
+    /// dual-signed rate here IS the price input, so no separate
+    /// gate applies (the AV-528 precedent).
+    pub fn claim_share_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        claimant: [u8; 32],
+        now: u64,
+        attestation: &SettlementRateAttestation,
+    ) -> Result<SettledRelease, EscrowError> {
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        // AV-218: the settlement-mint allowlist gates the
+        // attestation's mint before any rate verification or
+        // conversion pricing runs — a non-allowlisted mint is a
+        // policy refusal, not a quote problem, so it fails
+        // before signatures are checked.
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &attestation.settle_mint,
+        )?;
+        let rate = verify_settlement_rate(
+            settle_mint,
+            self.initializer,
+            self.taker,
+            attestation,
+            now,
+        )?;
+        // The shared settlement: the exact `claim_share` guard
+        // chain (pause, reentrancy, claimant authority, `Funded`
+        // state, roster, bitmask, milestone refusal,
+        // funding-complete, share_bps pricing with the
+        // dust-absorbing last leg) prices the leg's gross in
+        // funded units; the settled path converts the priced
+        // legs below. `claim_share` prices no late-delivery
+        // penalty leg, so the settled penalty is zero by
+        // construction.
+        let (payout_funded, fee_funded) = self.claim_share(authority, claimant, now)?;
+        Ok(SettledRelease {
+            payout: rate.convert(payout_funded),
+            fee: rate.convert(fee_funded),
+            penalty: 0,
+            settle_mint,
+        })
+    }
+
     /// The vesting pause marker (AV-150): `Some` while the unlock
     /// schedule is frozen by [`Escrow::pause_vesting`], `None`
     /// otherwise.
@@ -39430,6 +39525,56 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "claimant <- param; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg; `now` <- clock sysvar (never an instruction param); full check sequence — pause (Paused) -> reentrancy (ReentrantCall) -> claimant authority (Unauthorized unless authority == claimant) -> state (Funded only; InvalidStateTransition otherwise — the roster path closes once the deal leaves Funded) -> roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured) -> bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull) -> config (a milestone plan refuses the pull — InvalidMilestones, the AV-13 claim precedent; the AV-111 funding plan must be complete — FundingIncomplete); the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount); the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule); returns (claimant_payout, fee) so the real build can size the claimant's transfer and the protocol fee; touches the deadman clock; emits the ShareClaimed indexer event (discriminant 77; the fold books the gross like `Claimed`)",
         },
         InstructionSpec {
+            // AV-532: one claimant pulls their own roster leg in
+            // the settlement mint at a dual-signed rate. IDL:
+            // discriminator =
+            // sha256("global:claim_share_with_settlement_rate")[..8]
+            // = [48, 194, 25, 187, 181, 161, 207, 29] — the Anchor
+            // instruction discriminator for the
+            // claim_share_with_settlement_rate handler (pinned by
+            // the discriminator test below).
+            name: "claim_share_with_settlement_rate",
+            params: &[
+                (
+                    "claimant",
+                    "[u8; 32]",
+                    "instruction param; the claimant pulling their own leg — must equal the signer (a stranger, the initializer, or one claimant for another is Unauthorized)",
+                ),
+                (
+                    "settle_mint",
+                    "Pubkey",
+                    "instruction param; the settlement mint this quote prices — must equal the escrow's bound settlement mint (SettlementRateInvalid, code 347, otherwise, checked by verify_settlement_rate against the live binding)",
+                ),
+                (
+                    "numerator",
+                    "u64",
+                    "instruction param; the rate numerator (settle units per `denominator` funded units)",
+                ),
+                (
+                    "denominator",
+                    "u64",
+                    "instruction param; the rate denominator — zero is SettlementRateInvalid (code 347), a quote that divides by zero prices nothing",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the quote's own deadline — a pull at now > expires_at is SettlementRateExpired (code 348); exactly at expires_at is still valid, the AV-206 deadline convention",
+                ),
+                (
+                    "initializer_signature",
+                    "[u8; 64]",
+                    "instruction param; the initializer's 64-byte Ed25519 signature over the quote's canonical message (settlement_rate_message: domain || settle_mint || numerator || denominator || expires_at)",
+                ),
+                (
+                    "taker_signature",
+                    "[u8; 64]",
+                    "instruction param; the taker's 64-byte Ed25519 signature over the same canonical message — either signature failing is SettlementRateInvalid (code 347), so a prober learns nothing about which party's signature failed",
+                ),
+            ],
+            method: "Escrow::claim_share_with_settlement_rate",
+            input_mapping: "claimant <- param; the attestation's six fields <- params (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature — the attestation travels as discrete instruction params, never as one struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — each leg is priced by the roster's share_bps against the current locked remainder inside claim_share, exactly like plain claim_share; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg, along the claim_share claimant-as-authority shape (one claimant cannot pull another's share; the initializer keeps the release push path, not the roster pull path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the claimant cannot fast-forward the quote's expiry); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, claimant authority, Funded state — a terminal escrow is InvalidStateTransition — roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured), bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull), a milestone plan refuses the pull with InvalidMilestones per AV-15, the AV-111 funding plan must be complete — FundingIncomplete — the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount) — the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule)); the TWAP/price-gated claim wrappers do not apply here — the dual-signed rate IS the price input, so no separate gate runs (the AV-528 precedent); returns (claimant_payout, fee, penalty) — the two settle-unit legs (claimant payout, protocol fee) plus a penalty leg that is always zero on this path (claim_share prices no late-delivery penalty leg), each converted from its funded-unit value at the verified rate with floor rounding (see SettlementRate::convert); the funded counters (released, fees_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; the quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call; emits the ShareClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released, the settle-unit leg gross in amounts.payout; no new event kind — the fold books a ShareClaimed gross as released, so an indexer must treat a settle-unit ShareClaimed gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored, the roster region is already reserved)",
+        },
+        InstructionSpec {
             // AV-150: freeze the vesting unlock clock (the initializer
             // halts a streaming-payments schedule mid-flight). IDL:
             // discriminator = sha256("global:pause_vesting")[..8] —
@@ -45075,6 +45220,10 @@ pub(crate) mod anchor_idl_tests {
             // and the per-claimant share pull.
             "Escrow::with_claimants",
             "Escrow::claim_share",
+            // AV-532: the settlement-mint roster pull (the AV-529
+            // rate gate in front of the AV-149 roster settlement,
+            // program-wired here).
+            "Escrow::claim_share_with_settlement_rate",
             // AV-150: the vesting pause/resume pair (the streaming
             // unlock clock freeze).
             "Escrow::pause_vesting",
@@ -45826,6 +45975,15 @@ pub(crate) mod anchor_idl_tests {
                 // the param on the pull.
                 &"initialize_claimants",
                 &"claim_share",
+                // AV-532: the claimant's own key plus the
+                // attestation's six fields ride as instruction
+                // params (settle_mint, numerator, denominator,
+                // expires_at, initializer_signature,
+                // taker_signature); there is no amount param — each
+                // leg is priced by the roster's share_bps inside
+                // claim_share; authority <- accounts.claimant, now
+                // <- clock sysvar.
+                &"claim_share_with_settlement_rate",
                 &"release",
                 // AV-523: amount + the credential's three fields ride
                 // as instruction params (taker, expires_at,
@@ -53123,6 +53281,564 @@ pub(crate) mod anchor_idl_tests {
         assert_eq!(e.interest_paid(), 100_000);
         assert_eq!(e.interest_accrued(), 0);
         assert_eq!(e.released_amount(), 0);
+    }
+
+    // AV-532: the settled-roster test escrow — the AV-149 roster
+    // shape plus the AV-525 settlement mint, built from signing
+    // keys so the tests can sign quotes. Three legs
+    // (3333/3333/3334 bps) on a 1_000_000 lockup: C1 grosses
+    // 333_300, C2 grosses 333_300, the last leg C3 takes the whole
+    // remainder 333_400 (dust-absorbing, so the Σ of funded grosses
+    // is exactly the locked amount), so a 3/2 quote settles
+    // 499_950 / 499_950 / 500_100.
+    const SETTLED_SHARE_C1: [u8; 32] = [0xC1; 32];
+    const SETTLED_SHARE_C2: [u8; 32] = [0xC2; 32];
+    const SETTLED_SHARE_C3: [u8; 32] = [0xC3; 32];
+    const SETTLED_SHARE_FUND_AT: u64 = 1_700_000_000;
+    const SETTLED_SHARE_NOW: u64 = 1_750_000_000;
+
+    fn settlement_rate_roster_escrow() -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let mut e = Escrow::initialize(
+            init_key.public_key(),
+            taker_key.public_key(),
+            1_000_000,
+            EXPIRES_AT,
+        )
+        .unwrap()
+        .with_claimants(&[
+            (SETTLED_SHARE_C1, 3333),
+            (SETTLED_SHARE_C2, 3333),
+            (SETTLED_SHARE_C3, 3334),
+        ])
+        .unwrap()
+        .with_settlement_mint(SETTLE_MINT)
+        .unwrap();
+        e.fund(init_key.public_key(), SETTLED_SHARE_FUND_AT)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.settlement_mint(), Some(SETTLE_MINT));
+        assert_eq!(e.claimants().unwrap().claimant_count, 3);
+        (e, init_key, taker_key)
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_instruction_spec_pinned() {
+        // AV-532: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-149 pure-logic
+        // `claim_share_with_settlement_rate` (the AV-529 rate gate
+        // in front of the AV-149 roster settlement) — the
+        // claimant's own key plus the attestation's six fields as
+        // discrete params (the attestation struct itself never
+        // travels as one param, which has no AnchorSerialize
+        // derive), the claimant-as-authority mapping, the clock
+        // sysvar, and the measured check order (the rate gate
+        // first, then the roster settlement). There is no amount
+        // param: each leg is priced by the roster's share_bps
+        // against the current locked remainder inside claim_share.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_share_with_settlement_rate")
+            .expect("INSTRUCTIONS carries claim_share_with_settlement_rate");
+        assert_eq!(spec.method, "Escrow::claim_share_with_settlement_rate");
+        assert_eq!(spec.params.len(), 7);
+        assert_eq!(spec.params[0].0, "claimant");
+        assert_eq!(spec.params[0].1, "[u8; 32]");
+        assert_eq!(spec.params[1].0, "settle_mint");
+        assert_eq!(spec.params[1].1, "Pubkey");
+        assert_eq!(spec.params[2].0, "numerator");
+        assert_eq!(spec.params[2].1, "u64");
+        assert_eq!(spec.params[3].0, "denominator");
+        assert_eq!(spec.params[3].1, "u64");
+        assert_eq!(spec.params[4].0, "expires_at");
+        assert_eq!(spec.params[4].1, "u64");
+        assert_eq!(spec.params[5].0, "initializer_signature");
+        assert_eq!(spec.params[5].1, "[u8; 64]");
+        assert_eq!(spec.params[6].0, "taker_signature");
+        assert_eq!(spec.params[6].1, "[u8; 64]");
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateExpired",
+            "SettlementRateInvalid",
+            "ClaimantNotInRoster",
+            "ClaimantAlreadyClaimed",
+            "ShareClaimed",
+            "clock sysvar",
+            "claimant",
+            "no amount param",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the rate gate runs first — the unbound-mint refusal runs
+        // before the allowlist, the rate verification,
+        // pause/authority/state — and the roster settlement runs
+        // after it.
+        assert!(
+            spec.input_mapping.contains("FIRST, before the allowlist"),
+            "input_mapping pins the unbound-mint-first order"
+        );
+        // The claimant param flips the caller's bit in the
+        // persisted claimed bitmask (the `claim_share` precedent);
+        // the attestation's six fields are consumed at call time
+        // and never persisted.
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "claim_share_with_settlement_rate",
+                "claimant",
+                "claimants"
+            )),
+            "PARAM_FIELD_MAP carries the claimant mapping"
+        );
+        for param in [
+            "settle_mint",
+            "numerator",
+            "denominator",
+            "expires_at",
+            "initializer_signature",
+            "taker_signature",
+        ] {
+            assert!(
+                TRANSIENT_PARAMS.contains(&("claim_share_with_settlement_rate", param)),
+                "TRANSIENT_PARAMS carries the {param} param"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_checked_in_idl_carries_instruction() {
+        // AV-532: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the seven args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"claim_share_with_settlement_rate\""),
+            "checked-in IDL carries claim_share_with_settlement_rate"
+        );
+        assert!(
+            idl.contains("[48, 194, 25, 187, 181, 161, 207, 29]"),
+            "checked-in IDL pins the AV-532 discriminator"
+        );
+        for arg in [
+            r#"{"name": "claimant", "type": {"array": ["u8", 32]}}"#,
+            r#"{"name": "settle_mint", "type": "publicKey"}"#,
+            r#"{"name": "numerator", "type": "u64"}"#,
+            r#"{"name": "denominator", "type": "u64"}"#,
+            r#"{"name": "expires_at", "type": "u64"}"#,
+            r#"{"name": "initializer_signature", "type": {"array": ["u8", 64]}}"#,
+            r#"{"name": "taker_signature", "type": {"array": ["u8", 64]}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_handler_settles_and_emits_share_claimed() {
+        // AV-532: the program handler mirrors
+        // `IndexedEscrow::claim_share_with_settlement_rate` — the
+        // claimant signs, `now` comes from the clock, and a valid
+        // dual-signed quote settles each roster leg at the verified
+        // rate and emits `ShareClaimed` (no new event kind) with
+        // the settle-unit leg gross. The funded counters still
+        // move in funded units while the returned legs are settle
+        // units. A stranger's pull is Unauthorized, one claimant
+        // pulling for another is Unauthorized, and a replayed leg
+        // is ClaimantAlreadyClaimed — all moving nothing. The
+        // three legs settle to exactly the locked amount in
+        // funded units, and the last leg takes the whole
+        // remainder (dust-absorbing), carrying the escrow to
+        // `Released`.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = SETTLED_SHARE_NOW;
+        let (e, init_key, taker_key) = settlement_rate_roster_escrow();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        assert_eq!(
+            indexed.claim_share_with_settlement_rate(
+                MALLORY,
+                SETTLED_SHARE_C1,
+                NOW,
+                &quote,
+                NOW
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            indexed.claim_share_with_settlement_rate(
+                SETTLED_SHARE_C2,
+                SETTLED_SHARE_C1,
+                NOW,
+                &quote,
+                NOW
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(EscrowError::Unauthorized.code(), 100);
+        assert_eq!(indexed.inner().released_amount(), 0);
+        let before = indexed.event_count();
+        let first = indexed
+            .claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &quote, NOW)
+            .unwrap();
+        assert_eq!((first.payout, first.fee, first.penalty), (499_950, 0, 0));
+        assert_eq!(first.settle_mint, SETTLE_MINT);
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::ShareClaimed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 499_950);
+        assert_eq!(ev.amounts.fee, 0);
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        assert_eq!(indexed.inner().released_amount(), 333_300);
+        // A replayed leg is refused and moves nothing.
+        assert_eq!(
+            indexed.claim_share_with_settlement_rate(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                NOW,
+                &quote,
+                NOW
+            ),
+            Err(EscrowError::ClaimantAlreadyClaimed)
+        );
+        assert_eq!(EscrowError::ClaimantAlreadyClaimed.code(), 210);
+        assert_eq!(indexed.inner().released_amount(), 333_300);
+        // C2 prices against the remainder; C3 takes the whole
+        // remainder, carrying the escrow to `Released`.
+        let second = indexed
+            .claim_share_with_settlement_rate(SETTLED_SHARE_C2, SETTLED_SHARE_C2, NOW, &quote, NOW)
+            .unwrap();
+        assert_eq!((second.payout, second.fee, second.penalty), (499_950, 0, 0));
+        assert_eq!(indexed.inner().released_amount(), 666_600);
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        let third = indexed
+            .claim_share_with_settlement_rate(SETTLED_SHARE_C3, SETTLED_SHARE_C3, NOW, &quote, NOW)
+            .unwrap();
+        assert_eq!((third.payout, third.fee, third.penalty), (500_100, 0, 0));
+        assert_eq!(indexed.inner().state(), EscrowState::Released);
+        assert_eq!(indexed.inner().released_amount(), 1_000_000);
+        assert_eq!(
+            first.payout + second.payout + third.payout,
+            1_500_000,
+            "the settled legs sum to the lockup at the 3/2 rate"
+        );
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_expired_quote_refuses_and_gate_still_settles() {
+        // AV-532: an expired quote settles nothing and the gate
+        // stays bound — the same quote shape with a live expiry
+        // then settles in full. Expiry is checked before the
+        // bindings, so a stale quote is stale whatever it says.
+        // Exactly at expires_at is still valid (the AV-206
+        // deadline convention).
+        const NOW: u64 = SETTLED_SHARE_NOW;
+        let (mut e, init_key, taker_key) = settlement_rate_roster_escrow();
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        assert_eq!(
+            e.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &stale),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(EscrowError::SettlementRateExpired.code(), 348);
+        assert_eq!(e.released_amount(), 0, "a refused pull moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.settlement_mint(),
+            Some(SETTLE_MINT),
+            "a refused pull leaves the mint bound"
+        );
+        let edge =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW);
+        let settled = e
+            .claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &edge)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (499_950, 0, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 333_300);
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_unbound_escrow_refuses() {
+        // AV-532: the settled path on an escrow with no settlement
+        // mint bound refuses fail-closed — there is no denomination
+        // to settle in. The rate gate runs first, before
+        // pause/authority/state (a stranger's call on the same
+        // unbound escrow reports SettlementMintNotBound, not
+        // Unauthorized).
+        const NOW: u64 = SETTLED_SHARE_NOW;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_claimants(&[(SETTLED_SHARE_C1, 5000), (SETTLED_SHARE_C2, 5000)])
+            .unwrap();
+        e.fund(init, SETTLED_SHARE_FUND_AT).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &quote),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(
+            e.claim_share_with_settlement_rate(MALLORY, SETTLED_SHARE_C1, NOW, &quote),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_non_allowlisted_mint_refuses() {
+        // AV-532: a quote for a non-allowlisted mint is a policy
+        // refusal, not a quote problem — it fails before signatures
+        // are checked, even when perfectly signed, and the gate
+        // still settles a quote for the allowlisted mint.
+        const NOW: u64 = SETTLED_SHARE_NOW;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_claimants(&[(SETTLED_SHARE_C1, 5000), (SETTLED_SHARE_C2, 5000)])
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[SETTLE_MINT])
+            .unwrap();
+        e.fund(init, SETTLED_SHARE_FUND_AT).unwrap();
+        let foreign =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &foreign),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.released_amount(), 0, "a refused pull moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &good)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (750_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 500_000);
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_wrong_mint_zero_denominator_and_bad_signature_refuse() {
+        // AV-532: a quote for another mint — even perfectly signed
+        // — is not a quote for this escrow, a zero denominator
+        // prices nothing, and a signature over the wrong terms (or
+        // by the wrong key) proves nothing; all three are
+        // SettlementRateInvalid, and a good quote still settles
+        // afterwards.
+        const NOW: u64 = SETTLED_SHARE_NOW;
+        let (mut e, init_key, taker_key) = settlement_rate_roster_escrow();
+        let wrong =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &wrong),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        let zero =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 0, 2_000_000_000);
+        assert_eq!(
+            e.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &zero),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let mut tampered =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        tampered.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.claim_share_with_settlement_rate(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                NOW,
+                &tampered
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(e.released_amount(), 0, "a refused pull moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &good)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (499_950, 0, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 333_300);
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_roster_gates_still_enforced() {
+        // AV-532: the settled path inherits the roster pull's own
+        // gates inside the shared settlement — only the claimant
+        // may pull their own leg, the claimant must be on the
+        // roster, a pulled leg stays pulled, a milestone plan owns
+        // the release path, and the pull is `Funded`-only. The
+        // rate gate runs first, so a stranger with a stale quote
+        // is SettlementRateExpired (not Unauthorized) and a stale
+        // quote on a paused escrow is SettlementRateExpired while
+        // a live quote is Paused.
+        const NOW: u64 = SETTLED_SHARE_NOW;
+        const OUTSIDER: [u8; 32] = [0xC9; 32];
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        // The rate gate runs before the roster gates.
+        let (mut e, _, _) = settlement_rate_roster_escrow();
+        assert_eq!(
+            e.claim_share_with_settlement_rate(MALLORY, SETTLED_SHARE_C1, NOW, &stale),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        // Only the claimant may pull their own leg.
+        assert_eq!(
+            e.claim_share_with_settlement_rate(MALLORY, SETTLED_SHARE_C1, NOW, &quote),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            e.claim_share_with_settlement_rate(SETTLED_SHARE_C2, SETTLED_SHARE_C1, NOW, &quote),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(EscrowError::Unauthorized.code(), 100);
+        assert_eq!(e.released_amount(), 0);
+        // Not a roster leg: ClaimantNotInRoster.
+        assert_eq!(
+            e.claim_share_with_settlement_rate(OUTSIDER, OUTSIDER, NOW, &quote),
+            Err(EscrowError::ClaimantNotInRoster)
+        );
+        assert_eq!(EscrowError::ClaimantNotInRoster.code(), 209);
+        // A pulled leg stays pulled.
+        e.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &quote)
+            .unwrap();
+        assert_eq!(
+            e.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &quote),
+            Err(EscrowError::ClaimantAlreadyClaimed)
+        );
+        // A milestone plan owns the release path.
+        let mut m = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_claimants(&[(SETTLED_SHARE_C1, 5000), (SETTLED_SHARE_C2, 5000)])
+            .unwrap()
+            .with_milestones(MilestonePlan::new(&[400_000, 600_000]).unwrap())
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        m.fund(init, SETTLED_SHARE_FUND_AT).unwrap();
+        assert_eq!(
+            m.claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &quote),
+            Err(EscrowError::InvalidMilestones)
+        );
+        assert_eq!(EscrowError::InvalidMilestones.code(), 110);
+        assert_eq!(m.released_amount(), 0);
+        // Unfunded: the shared settlement reports the state.
+        let mut unfunded = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_claimants(&[(SETTLED_SHARE_C1, 5000), (SETTLED_SHARE_C2, 5000)])
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        assert_eq!(
+            unfunded.claim_share_with_settlement_rate(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                NOW,
+                &quote
+            ),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+        // Paused: the rate gate runs first (a stale quote is
+        // SettlementRateExpired), then the shared settlement
+        // reports the pause.
+        let mut paused = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_pause_authority(init)
+            .unwrap()
+            .with_claimants(&[(SETTLED_SHARE_C1, 5000), (SETTLED_SHARE_C2, 5000)])
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        paused.fund(init, SETTLED_SHARE_FUND_AT).unwrap();
+        paused.pause(init, None).unwrap();
+        assert_eq!(
+            paused.claim_share_with_settlement_rate(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                NOW,
+                &stale
+            ),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(
+            paused.claim_share_with_settlement_rate(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                NOW,
+                &quote
+            ),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(EscrowError::Paused.code(), 124);
+        assert_eq!(paused.released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_converts_fee_and_keeps_funded_counters_funded_unit() {
+        // AV-532: the settled pull converts both priced legs — the
+        // claimant payout and the AV-17 protocol fee — at the
+        // verified rate, while the funded counters stay
+        // funded-unit (`released` keeps the funded-unit gross,
+        // `fees_paid` keeps the funded-unit fee), so a later plain
+        // `claim_share` prices the next leg in funded units
+        // against the same funded-unit counters — the settled path
+        // never restates the audited identity.
+        const NOW: u64 = SETTLED_SHARE_NOW;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let mut e = Escrow::initialize(init, taker_key.public_key(), 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_claimants(&[(SETTLED_SHARE_C1, 5000), (SETTLED_SHARE_C2, 5000)])
+            .unwrap()
+            .with_protocol_fee(100)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        e.fund(init, SETTLED_SHARE_FUND_AT).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_share_with_settlement_rate(SETTLED_SHARE_C1, SETTLED_SHARE_C1, NOW, &quote)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (742_500, 7_500, 0));
+        assert_eq!(e.fees_paid(), 5_000);
+        assert_eq!(e.released_amount(), 500_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The second leg settles in funded units through the plain
+        // path, against the same counters.
+        let (payout, fee) = e.claim_share(SETTLED_SHARE_C2, SETTLED_SHARE_C2, NOW).unwrap();
+        assert_eq!((payout, fee), (495_000, 5_000));
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.state(), EscrowState::Released);
     }
 
     #[test]
@@ -78208,7 +78924,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 265, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 266, "no new IDL instruction");
     }
 
     #[test]
@@ -86760,6 +87476,24 @@ pub(crate) mod anchor_idl_tests {
         ("claim_deadman_with_settlement_rate", "expires_at"),
         ("claim_deadman_with_settlement_rate", "initializer_signature"),
         ("claim_deadman_with_settlement_rate", "taker_signature"),
+        // AV-532: the roster pull's attestation fields are consumed
+        // at call time and never persisted — the settle mint is
+        // checked at call time against the bound settlement mint,
+        // the rate is checked at call time against the dual
+        // signatures, the expiry is checked at call time against
+        // the clock sysvar, and the signatures are verified at
+        // call time against the live parties (the AV-529
+        // precedent: the funded-unit leg gross is preserved for
+        // audit in `released` — via claim_share, not via a param,
+        // so there is no PARAM_FIELD_MAP entry for these fields;
+        // the claimant param maps to `claimants`, see
+        // PARAM_FIELD_MAP).
+        ("claim_share_with_settlement_rate", "settle_mint"),
+        ("claim_share_with_settlement_rate", "numerator"),
+        ("claim_share_with_settlement_rate", "denominator"),
+        ("claim_share_with_settlement_rate", "expires_at"),
+        ("claim_share_with_settlement_rate", "initializer_signature"),
+        ("claim_share_with_settlement_rate", "taker_signature"),
         // AV-527: both attestations' fields are consumed at call
         // time and never persisted — the milestone attestation's
         // vault, index, tranche hash, expiry and signature are
@@ -86846,6 +87580,11 @@ pub(crate) mod anchor_idl_tests {
         // two params may write one field).
         ("initialize_claimants", "shares", "claimants"),
         ("claim_share", "claimant", "claimants"),
+        // AV-532: the settled roster pull's claimant param flips
+        // the caller's bit in the persisted claimed bitmask, like
+        // `claim_share`'s (one param, one field — the `released`
+        // precedent: two params may write one field).
+        ("claim_share_with_settlement_rate", "claimant", "claimants"),
         ("initialize", "expires_at", "expires_at"),
         // AV-124: the opt-in keeper-bounty terms — the pre-funded
         // bounty pool and the fixed per-crank bounty (both lamports);
@@ -118290,6 +119029,24 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"claim_deadman_with_settlement_rate"));
+    }
+
+    #[test]
+    fn claim_share_with_settlement_rate_instruction_discriminator_is_pinned() {
+        // AV-532. IDL:
+        // sha256("global:claim_share_with_settlement_rate")[..8] —
+        // the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("claim_share_with_settlement_rate"),
+            [48, 194, 25, 187, 181, 161, 207, 29]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"claim_share_with_settlement_rate"));
     }
 
     #[test]

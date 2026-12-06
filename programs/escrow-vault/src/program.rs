@@ -2072,6 +2072,101 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Pull one claimant's share of the locked funds in the
+    /// settlement mint at a dual-signed rate (AV-532; mirrors
+    /// `Escrow::claim_share_with_settlement_rate`). Only the
+    /// claimant may call this, and only for their own leg —
+    /// `authority` must equal `claimant` (`Unauthorized`
+    /// otherwise), so one claimant cannot pull another's share.
+    /// `Funded` only (`InvalidStateTransition` otherwise); the
+    /// claimant must be on the roster (`ClaimantNotInRoster`,
+    /// code 209) and the leg unpulled (`ClaimantAlreadyClaimed`,
+    /// code 210). The settlement mint must be bound
+    /// (`SettlementMintNotBound`, code 346, checked first inside
+    /// the rate gate), the attestation's mint must be allowlisted
+    /// when a list is configured (`SettlementMintNotAllowlisted`,
+    /// code 350), expiry (`SettlementRateExpired`, code 348),
+    /// mint binding, zero denominator and either signature failing
+    /// (`SettlementRateInvalid`, code 347). The attestation's six
+    /// fields ride as discrete instruction params (`claimant`,
+    /// `settle_mint`, `numerator`, `denominator`, `expires_at`,
+    /// `initializer_signature`, `taker_signature` — the
+    /// attestation struct itself never travels as one param,
+    /// which has no AnchorSerialize derive). `now` comes from the
+    /// Solana clock sysvar (never an instruction param). Returns
+    /// `(claimant_payout, fee, penalty)` — the settle-unit leg
+    /// plus the converted protocol fee and a penalty leg that is
+    /// always zero on this path (`claim_share` prices no
+    /// late-delivery penalty leg). The leg's gross is its share
+    /// of the current locked remainder; the last unclaimed leg
+    /// takes the whole remainder (dust-absorbing), so the final
+    /// pull moves the escrow `Funded` -> `Released`. Emits
+    /// `ShareClaimed` (no new event kind) with the settle-unit
+    /// leg gross in `amounts.payout`.
+    pub fn claim_share_with_settlement_rate(
+        ctx: Context<ClaimShareWithSettlementRate>,
+        claimant: [u8; 32],
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let from = escrow.state() as u8;
+        // AV-532: the attestation's six fields ride as discrete
+        // instruction params (the release_with_credential precedent:
+        // SettlementRateAttestation carries no AnchorSerialize
+        // derive, so the whole struct is never a param). The
+        // signatures are verified by the state machine against the
+        // escrow's live initializer and taker — a quote signed by
+        // anyone else settles nothing.
+        let attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        let settled = escrow
+            .claim_share_with_settlement_rate(
+                ctx.accounts.claimant.key().to_bytes(),
+                claimant,
+                now,
+                &attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` — see `claim_share`:
+        // the payout leg goes to the claimant, the fee leg to the
+        // protocol fee account. `settled.payout + settled.fee` is
+        // the leg's settle-unit gross. The penalty leg is always
+        // zero on this path, so it rides the return tuple only (no
+        // transfer to size).
+        // AV-18: `now` doubles as the event's `at`, mirroring
+        // `IndexedEscrow::claim_share_with_settlement_rate`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::ShareClaimed,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Freeze the vesting unlock clock (AV-150; mirrors
     /// `Escrow::pause_vesting`). The initializer (signer) halts a
     /// streaming-payments schedule mid-flight; `now` comes from the
@@ -17143,6 +17238,33 @@ pub struct ClaimShare<'info> {
     /// CHECK: the vault's SPL token account (see `Claim`). The real
     /// build funds the claimant's transfer from the vault's holdings;
     /// unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-532: accounts for `claim_share_with_settlement_rate` — the
+/// settled roster pull. Mirrors `ClaimShare` exactly (vault /
+/// claimant / clock / vault_token_account): only the claiming
+/// claimant may pull their own leg, and the state machine rejects
+/// anyone else with `Unauthorized`. The initializer and the taker
+/// are deliberately *not* accounts — the rate attestation's two
+/// Ed25519 signatures (initializer + taker over the canonical
+/// quote message) are its authorization, so neither party signs
+/// the transaction; the attestation's six fields ride as discrete
+/// instruction params (see the handler). The `claimant` param must
+/// match the signer (the state machine's authority check).
+#[derive(Accounts)]
+pub struct ClaimShareWithSettlementRate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// The claiming claimant — must match the `claimant` instruction
+    /// param (the state machine's authority check).
+    pub claimant: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the deadman clock touch
+    /// and the quote's expiry (never an instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `ClaimShare`). The
+    /// real build funds the claimant's transfer from the vault's
+    /// holdings; unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
 }
 
