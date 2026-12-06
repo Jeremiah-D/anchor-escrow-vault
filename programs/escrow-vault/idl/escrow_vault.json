@@ -1146,6 +1146,12 @@
       ]
     },
     {
+      "name": "claim_interest_with_settlement_rate_oracle",
+      "discriminator": [45, 213, 213, 141, 170, 100, 35, 232],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "initialize_compound_interest",
       "discriminator": [178, 122, 174, 98, 7, 63, 5, 238],
       "accounts": [],

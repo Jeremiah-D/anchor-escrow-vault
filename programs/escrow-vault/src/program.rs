@@ -2599,6 +2599,107 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
+    /// Claim the accrued yield in the settlement mint at a live
+    /// on-chain oracle price (AV-534 — the program side of the
+    /// `Escrow::claim_interest_with_settlement_rate_oracle` pure
+    /// logic: the AV-107/AV-117 yield gates in front of the
+    /// AV-533 rate gate, in front of the AV-107 interest
+    /// settlement, at a live oracle price instead of a
+    /// dual-signed quote). Only the taker may call this; the taker
+    /// signs the transaction — no attestation is signed here at
+    /// all, the rate comes from the oracle account, which travels
+    /// as the first remaining account (the `read_oracle_quote`
+    /// convention) and is decoded by `read_oracle_settlement_rate`
+    /// (a Pyth price account, or the keeper 16-byte quote layout
+    /// for Switchboard/keeper-fed quotes). The oracle price is
+    /// interpreted as settle-mint units per funded-mint unit at
+    /// 8-decimal fixed point (`ORACLE_QUOTE_DECIMALS`), so the
+    /// rate is `SettlementRate { numerator: oracle_price,
+    /// denominator: 10^8 }`. `now` reads the clock sysvar
+    /// (AV-27), so the taker cannot fast-forward the quote's
+    /// freshness or the yield clock; the slot timelock reads the
+    /// clock sysvar's slot exactly like `claim` (AV-116), and the
+    /// AV-121 claim cooldown gates the pull on the same slot and
+    /// is anchored at this claim's slot — the settled harvest is
+    /// a harvest, so it must not bypass the cooldown. The
+    /// TWAP/price-gated claim wrappers do not apply here — the
+    /// oracle rate IS the price input, so no separate gate runs
+    /// (the AV-528 precedent). Returns `(interest_payout, fee,
+    /// penalty)` — the settle-unit yield payout plus fee and
+    /// penalty legs that are always zero on this path
+    /// (`claim_interest` charges no protocol fee — the yield leg
+    /// rides fee-free — and prices no late-delivery penalty leg).
+    /// Emits `Claimed` (no new event kind) with the settle-unit
+    /// interest payout in `payout` (`from == to == Funded` — a
+    /// harvest never leaves `Funded`).
+    pub fn claim_interest_with_settlement_rate_oracle(
+        ctx: Context<ClaimInterestWithSettlementRateOracle>,
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let from = escrow.state() as u8;
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as the AV-27 gate. Evaluated before the AV-113
+        // price-gate routing so the two gates compose; a no-op when no
+        // slot lock is configured.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-121: the per-taker claim cooldown gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as the AV-116 slot lock. Evaluated after the
+        // slot-timelock gate so the two gates compose; a no-op when
+        // no cooldown is configured, and the taker's first claim is
+        // always eligible.
+        if !escrow.is_claim_cooldown_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::InvalidClaimCooldown));
+        }
+        // AV-534: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let settled = escrow
+            .claim_interest_with_settlement_rate_oracle(
+                ctx.accounts.taker.key().to_bytes(),
+                now,
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        // AV-121: anchor the cooldown window at this claim's slot —
+        // the next claim is eligible at `slot +
+        // claim_cooldown_slots`. Written in place (`vault.last_claim_slot`
+        // is always present, 9 bytes, `None`-zeroed by default).
+        escrow.record_claim_slot(slot);
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-18: `settled.payout` is the settle-unit interest payout
+        // (`from == to == Funded` — a harvest never leaves `Funded`);
+        // `now` doubles as the event's `at`, mirroring
+        // `IndexedEscrow::claim_interest_with_settlement_rate_oracle`. The
+        // fee and penalty legs are always zero on this path, so they
+        // ride the return tuple only (no transfer to size).
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Claimed,
+            from,
+            escrow.state() as u8,
+            settled.payout,
+            settled.fee,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Declare the multi-recipient payout-split table (AV-108; mirrors
     /// `Escrow::with_payout_split`). `Uninitialized` only, like
     /// `initialize_interest`: the distribution is fixed before funds
@@ -17270,6 +17371,34 @@ pub struct ClaimInterestWithSettlementRate<'info> {
     pub taker: Signer<'info>,
     /// CHECK: Solana clock sysvar, read for the lazy interest
     /// settlement and the quote's expiry (never an instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `ClaimInterest`). The
+    /// real build funds the yield transfer from the vault's holdings;
+    /// unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-534: accounts for `claim_interest_with_settlement_rate_oracle` —
+/// the oracle-rated settled interest harvest. Mirrors
+/// `ClaimInterestWithSettlementRate` exactly (vault / taker / clock /
+/// vault_token_account): only the taker may harvest the yield, and
+/// the state machine rejects anyone else with `Unauthorized`. No
+/// attestation is signed here, so no initializer account is needed —
+/// the rate comes from the oracle account, which travels as the first
+/// remaining account (the `read_oracle_quote` convention, decoded by
+/// `read_oracle_settlement_rate`), never as a named account. No
+/// instruction params ride on this instruction (see the handler):
+/// the harvest is priced by the lazy interest clock inside
+/// `claim_interest`.
+#[derive(Accounts)]
+pub struct ClaimInterestWithSettlementRateOracle<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the taker may harvest the yield; the state machine
+    /// rejects anyone else with `Unauthorized`.
+    pub taker: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the lazy interest
+    /// settlement and the quote's freshness (never an instruction param).
     pub clock: AccountInfo<'info>,
     /// CHECK: the vault's SPL token account (see `ClaimInterest`). The
     /// real build funds the yield transfer from the vault's holdings;
