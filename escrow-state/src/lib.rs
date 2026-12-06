@@ -21578,6 +21578,124 @@ let fee = self.charge_protocol_fee(claimable)?;
         Ok(paid)
     }
 
+    /// Claim the accrued yield in the settlement mint at a dual-signed
+    /// rate (AV-531): the interest-harvest-side symmetric counterpart
+    /// of AV-529's [`Escrow::claim_with_settlement_rate`] — the same
+    /// settlement conversion, with the taker pulling the accrued
+    /// yield instead of the vested principal. A taker whose deal
+    /// settles in the settlement mint had no settle-unit path for the
+    /// yield and could only harvest in funded units and convert off
+    /// chain. This closes that gap: the yield gates run in front of
+    /// the exact [`Escrow::claim_interest`] settlement, so a settled
+    /// interest harvest is an interest harvest, never a bypass. Check
+    /// order: the taker check ([`EscrowError::Unauthorized`] — the
+    /// taker key must sign) and the AV-107/AV-117 yield gates FIRST
+    /// — no rate configured is [`EscrowError::InterestNotEnabled`]
+    /// (a configured-but-unearned escrow still settles `Ok(0)`,
+    /// exactly like `claim_interest`), a compound-interest escrow is
+    /// [`EscrowError::CompoundInterestActive`] (its yield folds into
+    /// the principal at claim/settlement instead of paying out
+    /// separately) — and only then the AV-525 rate gate, in AV-529's
+    /// order: the settlement mint must be bound
+    /// ([`EscrowError::SettlementMintNotBound`] first inside the
+    /// gate — before the allowlist, the rate verification,
+    /// pause/authority/state), then the live allowlist gates the
+    /// attestation's mint
+    /// ([`EscrowError::SettlementMintNotAllowlisted`]), then the
+    /// rate verification ([`verify_settlement_rate`]: expiry
+    /// first — [`EscrowError::SettlementRateExpired`], exactly
+    /// at `expires_at` still valid, the AV-206 deadline
+    /// convention — then the mint binding and the zero
+    /// denominator, then both signatures last, all
+    /// [`EscrowError::SettlementRateInvalid`]), then the shared
+    /// settlement — the exact [`Escrow::claim_interest`] guard chain
+    /// (pause, reentrancy, taker authority, `Funded` state, the
+    /// AV-105 swap-link refusal, the yield gates again,
+    /// idempotently) still runs inside `claim_interest`, so a paused
+    /// escrow, a linked escrow, or a non-`Funded` escrow still
+    /// refuses from the shared settlement even though the taker and
+    /// the yield gates were already judged. A failed rate settles
+    /// nothing and charges no fee, because every check above runs
+    /// before `claim_interest` touches any balance.
+    ///
+    /// Returns [`SettledRelease`]: the interest payout converted from
+    /// its funded-unit value at the verified rate with floor
+    /// rounding (see [`SettlementRate::convert`]). The fee and
+    /// penalty legs are always zero on this path — `claim_interest`
+    /// charges no protocol fee (the yield leg rides fee-free, AV-107)
+    /// and prices no late-delivery penalty leg, so there is nothing
+    /// to convert — and the funded counters stay funded-unit
+    /// (`interest_paid` accumulates the funded-unit harvest,
+    /// `released` is untouched by a yield harvest): funded-unit
+    /// conservation remains the audited identity, and the settle-unit
+    /// payout is the transfer sizing. The quote is reusable within
+    /// its validity window (a rate quote, not a one-time voucher) and
+    /// is re-verified on every call. The AV-113 price gate is not
+    /// evaluated on this path — the gate is a program-layer routing
+    /// check (the handler routes through `claim_price_gated` only
+    /// for plain `claim`), and the dual-signed rate here IS the
+    /// price input, so no separate gate applies (the AV-528
+    /// precedent).
+    pub fn claim_interest_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        attestation: &SettlementRateAttestation,
+    ) -> Result<SettledRelease, EscrowError> {
+        // The taker check and the AV-107/AV-117 yield gates first —
+        // before any rate verification or conversion pricing runs: a
+        // stranger's harvest reports the taker refusal, an
+        // unconfigured rate reports InterestNotEnabled, and a
+        // compound escrow reports CompoundInterestActive — not a
+        // quote problem. (The state gate and the swap-link refusal
+        // still run inside `claim_interest`, in the shared
+        // settlement below — exactly like AV-530's dead-man's gates
+        // leaving pause/state to `claim_deadman`.)
+        if authority != self.taker {
+            return Err(EscrowError::Unauthorized);
+        }
+        if self.interest_rate_bps == 0 {
+            return Err(EscrowError::InterestNotEnabled);
+        }
+        if self.compound_interest {
+            return Err(EscrowError::CompoundInterestActive);
+        }
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        // AV-218: the settlement-mint allowlist gates the
+        // attestation's mint before any rate verification or
+        // conversion pricing runs — a non-allowlisted mint is a
+        // policy refusal, not a quote problem, so it fails
+        // before signatures are checked.
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &attestation.settle_mint,
+        )?;
+        let rate = verify_settlement_rate(
+            settle_mint,
+            self.initializer,
+            self.taker,
+            attestation,
+            now,
+        )?;
+        // The shared settlement: the exact `claim_interest` guard
+        // chain (pause, reentrancy, taker authority, `Funded`
+        // state, the swap-link refusal, the yield gates) settles
+        // the lazy clock and harvests the accrued yield in funded
+        // units; the settled path converts the harvest below.
+        // `claim_interest` charges no protocol fee and prices no
+        // late-delivery penalty leg, so the settled fee and penalty
+        // are zero by construction.
+        let paid = self.claim_interest(authority, now)?;
+        Ok(SettledRelease {
+            payout: rate.convert(paid),
+            fee: 0,
+            penalty: 0,
+            settle_mint,
+        })
+    }
+
     /// Attach a multi-mint basket leg table (AV-95). Builder-style: only
     /// valid on an `Uninitialized` escrow, so the leg table is fixed
     /// before any funds move — mirroring [`Escrow::with_mint`],
@@ -42588,6 +42706,54 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "no params; authority <- accounts.taker (signer) — taker-only (a stranger or the initializer is Unauthorized, checked before state validity); a paused escrow fails fast (Paused); Funded only (InvalidStateTransition otherwise); a live swap link refuses the single-side harvest (SwapLinkActive, AV-105); no rate configured is InterestNotEnabled (code 166); AV-117: a compound-interest escrow refuses the standalone harvest (CompoundInterestActive, code 178) — the yield compounds into the principal at claim/settlement instead; now <- clock sysvar (NOT an instruction param) settles the lazy clock first, so the harvest is exact to the second; returns the interest paid and accumulates interest_paid — never released; emits no new event kind (interest harvests are counter/snapshot-observable)",
         },
         InstructionSpec {
+            // AV-531: the settlement-mint interest harvest — the
+            // program-level entry point for the AV-107 pure-logic
+            // `claim_interest_with_settlement_rate` (the AV-529 rate
+            // gate behind the AV-107/AV-117 yield gates, in front of
+            // the AV-107 interest settlement). IDL:
+            // discriminator =
+            // sha256("global:claim_interest_with_settlement_rate")[..8]
+            // = [159, 26, 136, 228, 90, 23, 160, 91] — the Anchor
+            // instruction discriminator for the
+            // claim_interest_with_settlement_rate handler (pinned by
+            // the discriminator test below).
+            name: "claim_interest_with_settlement_rate",
+            params: &[
+                (
+                    "settle_mint",
+                    "Pubkey",
+                    "instruction param; the settlement mint this quote prices — must equal the escrow's bound settlement mint (SettlementRateInvalid, code 347, otherwise, checked by verify_settlement_rate against the live binding)",
+                ),
+                (
+                    "numerator",
+                    "u64",
+                    "instruction param; the rate numerator (settle units per `denominator` funded units)",
+                ),
+                (
+                    "denominator",
+                    "u64",
+                    "instruction param; the rate denominator — zero is SettlementRateInvalid (code 347), a quote that divides by zero prices nothing",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the quote's own deadline — a harvest at now > expires_at is SettlementRateExpired (code 348); exactly at expires_at is still valid, the AV-206 deadline convention",
+                ),
+                (
+                    "initializer_signature",
+                    "[u8; 64]",
+                    "instruction param; the initializer's 64-byte Ed25519 signature over the quote's canonical message (settlement_rate_message: domain || settle_mint || numerator || denominator || expires_at)",
+                ),
+                (
+                    "taker_signature",
+                    "[u8; 64]",
+                    "instruction param; the taker's 64-byte Ed25519 signature over the same canonical message — either signature failing is SettlementRateInvalid (code 347), so a prober learns nothing about which party's signature failed",
+                ),
+            ],
+            method: "Escrow::claim_interest_with_settlement_rate",
+            input_mapping: "the attestation's six fields <- params (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature — the attestation travels as discrete instruction params, never as one struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — the harvest is priced by the lazy interest clock inside claim_interest, exactly like plain claim_interest; authority <- accounts.taker (signer) — the taker only, along the claim_interest taker-as-authority shape (the initializer keeps the release push path, not the harvest path; the yield always routes to the taker, so the AV-49 allowlist has nothing to pin); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the taker cannot fast-forward the quote's expiry or the yield clock); the pure-logic check order runs — the taker check and the AV-107/AV-117 yield gates FIRST, before the rate gate: a stranger's harvest is Unauthorized (code 100, before any rate verification — a stranger with a stale quote is Unauthorized, not SettlementRateExpired), no rate configured is InterestNotEnabled (code 166, before any rate verification — a rate-less escrow with a stale quote is InterestNotEnabled), a compound-interest escrow is CompoundInterestActive (code 178, before any rate verification — its yield folds into the principal at claim/settlement instead of paying out separately) -> the unbound settlement mint is SettlementMintNotBound (code 346) FIRST inside the rate gate, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, taker authority, Funded state — a terminal escrow is InvalidStateTransition — the live swap-link refusal, the yield gates again, the lazy clock settlement and the harvest all still run inside claim_interest); the TWAP/price-gated claim wrappers do not apply here — the dual-signed rate IS the price input, so no separate gate runs (the AV-528 precedent); returns (interest_payout, fee, penalty) — the settle-unit yield payout plus fee and penalty legs that are always zero on this path (claim_interest charges no protocol fee — the yield leg rides fee-free — and prices no late-delivery penalty leg), converted from the funded-unit harvest at the verified rate with floor rounding (see SettlementRate::convert); the funded counters stay funded-unit (interest_paid accumulates the funded-unit harvest, released is untouched by a yield harvest), so funded-unit conservation remains the audited identity and the settle-unit payout is the transfer sizing; the quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call; emits the Claimed indexer event (the AV-18/AV-31 settlement shape, from == to == Funded, the settle-unit interest payout in amounts.payout; no new event kind — the fold books a Claimed payout as released, so an indexer must treat a Funded -> Funded Claimed with a zero fee leg as a yield harvest, not a principal pull); the event payout saturates rather than wraps on a pathological rate (the payout leg saturates at u64::MAX in convert, so the event saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored)",
+        },
+        InstructionSpec {
             // AV-117: opt in to compound-interest mode at setup time.
             // IDL: discriminator =
             // sha256("global:initialize_compound_interest")[..8].
@@ -45145,6 +45311,11 @@ pub(crate) mod anchor_idl_tests {
             // touching the principal.
             "Escrow::with_interest",
             "Escrow::claim_interest",
+            // AV-531: the settlement-mint interest harvest (the
+            // AV-529 rate gate behind the AV-107/AV-117 yield gates,
+            // in front of the AV-107 interest settlement,
+            // program-wired here).
+            "Escrow::claim_interest_with_settlement_rate",
             // AV-117: compound-interest mode — opt in pre-fund, then
             // the yield compounds into the principal at
             // claim/settlement instead of being harvested separately.
@@ -45842,6 +46013,19 @@ pub(crate) mod anchor_idl_tests {
                 // AV-107: the interest opt-in carries the annual rate
                 // (bps); the harvest is param-less.
                 &"initialize_interest",
+                // AV-531: the interest harvest's attestation fields
+                // are consumed at call time and never persisted — the
+                // settle mint is checked at call time against the
+                // bound settlement mint, the rate is checked at call
+                // time against the dual signatures, the expiry is
+                // checked at call time against the clock sysvar, and
+                // the signatures are verified at call time against
+                // the live parties (the AV-529 precedent: the
+                // funded-unit harvest is preserved for audit in
+                // `interest_paid` — via claim_interest, not via a
+                // param, so there is no PARAM_FIELD_MAP entry for
+                // this instruction).
+                &"claim_interest_with_settlement_rate",
                 // AV-108: the split-table declaration carries the
                 // (recipient, amount) share table; the split release
                 // itself is param-less (the table pins everything).
@@ -52474,6 +52658,471 @@ pub(crate) mod anchor_idl_tests {
         );
         assert_eq!(EscrowError::InvalidDeadmanConfig.code(), 168);
         assert_eq!(plain.state(), EscrowState::Funded);
+    }
+
+    // AV-531: the settled-interest test escrow — the AV-525
+    // settlement_rate_escrow shape plus the AV-107 interest opt-in,
+    // built from signing keys so the tests can sign quotes. Funded
+    // at SETTLED_INTEREST_FUND_AT; at SETTLED_INTEREST_CLAIM_AT
+    // (exactly one year later) 50_000 has accrued on the 1_000_000
+    // lockup at 500 bps, so a 3/2 quote settles 75_000 to the taker.
+    const SETTLED_INTEREST_FUND_AT: u64 = 1_700_000_000;
+    const SETTLED_INTEREST_YEAR: u64 = 31_536_000;
+    const SETTLED_INTEREST_CLAIM_AT: u64 = 1_731_536_000;
+
+    fn settlement_rate_interest_escrow() -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let mut e = Escrow::initialize(
+            init_key.public_key(),
+            taker_key.public_key(),
+            1_000_000,
+            EXPIRES_AT,
+        )
+        .unwrap()
+        .with_interest(500)
+        .unwrap()
+        .with_settlement_mint(SETTLE_MINT)
+        .unwrap();
+        e.fund(init_key.public_key(), SETTLED_INTEREST_FUND_AT)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.settlement_mint(), Some(SETTLE_MINT));
+        assert_eq!(e.interest_rate_bps(), 500);
+        (e, init_key, taker_key)
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_instruction_spec_pinned() {
+        // AV-531: the INSTRUCTIONS table carries the program-level
+        // entry point for the settled interest harvest — the
+        // attestation's six fields as discrete params (the
+        // attestation struct itself never travels as one param,
+        // which has no AnchorSerialize derive), the taker-as-
+        // authority mapping, the clock sysvar, and the measured
+        // check order (the taker check and the AV-107/AV-117 yield
+        // gates first, then the unbound mint, then the allowlist,
+        // then the rate verification, then the interest settlement).
+        // There is no amount param: the harvest is priced by the
+        // lazy interest clock inside claim_interest.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_interest_with_settlement_rate")
+            .expect("INSTRUCTIONS carries claim_interest_with_settlement_rate");
+        assert_eq!(spec.method, "Escrow::claim_interest_with_settlement_rate");
+        assert_eq!(spec.params.len(), 6);
+        assert_eq!(spec.params[0].0, "settle_mint");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        assert_eq!(spec.params[1].0, "numerator");
+        assert_eq!(spec.params[1].1, "u64");
+        assert_eq!(spec.params[2].0, "denominator");
+        assert_eq!(spec.params[2].1, "u64");
+        assert_eq!(spec.params[3].0, "expires_at");
+        assert_eq!(spec.params[3].1, "u64");
+        assert_eq!(spec.params[4].0, "initializer_signature");
+        assert_eq!(spec.params[4].1, "[u8; 64]");
+        assert_eq!(spec.params[5].0, "taker_signature");
+        assert_eq!(spec.params[5].1, "[u8; 64]");
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateExpired",
+            "SettlementRateInvalid",
+            "InterestNotEnabled",
+            "CompoundInterestActive",
+            "Claimed",
+            "clock sysvar",
+            "taker",
+            "no amount param",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the taker check and the yield gates run before the rate
+        // gate, and the unbound-mint refusal runs first inside it.
+        assert!(
+            spec.input_mapping.contains("FIRST, before the rate gate"),
+            "input_mapping pins the yield-gates-first order"
+        );
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_checked_in_idl_carries_instruction() {
+        // AV-531: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the six args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"claim_interest_with_settlement_rate\""),
+            "checked-in IDL carries claim_interest_with_settlement_rate"
+        );
+        assert!(
+            idl.contains("[159, 26, 136, 228, 90, 23, 160, 91]"),
+            "checked-in IDL pins the AV-531 discriminator"
+        );
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_handler_settles_and_emits_claimed() {
+        // AV-531: the program handler mirrors
+        // `IndexedEscrow::claim_interest_with_settlement_rate` — the
+        // taker signs, `now` comes from the clock, and a valid
+        // dual-signed quote settles the accrued yield at the verified
+        // rate and emits `Claimed` (no new event kind) with the
+        // settle-unit interest payout. The funded counters stay
+        // funded-unit: `interest_paid` accumulates the funded-unit
+        // harvest and `released` never moves. A stranger's pull is
+        // Unauthorized and moves nothing; a second harvest at the
+        // same instant finds nothing accrued.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = SETTLED_INTEREST_CLAIM_AT;
+        let (e, init_key, taker_key) = settlement_rate_interest_escrow();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        assert_eq!(
+            indexed.claim_interest_with_settlement_rate(MALLORY, NOW, &quote, NOW),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(EscrowError::Unauthorized.code(), 100);
+        assert_eq!(indexed.inner().interest_paid(), 0);
+        let before = indexed.event_count();
+        let settled = indexed
+            .claim_interest_with_settlement_rate(tak, NOW, &quote, NOW)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (75_000, 0, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::Claimed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 75_000);
+        assert_eq!(ev.amounts.fee, 0);
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        assert_eq!(indexed.inner().interest_paid(), 50_000);
+        assert_eq!(indexed.inner().released_amount(), 0);
+        // A second harvest at the same instant finds nothing
+        // accrued — Ok(0), not an error.
+        let again = indexed
+            .claim_interest_with_settlement_rate(tak, NOW, &quote, NOW)
+            .unwrap();
+        assert_eq!((again.payout, again.fee, again.penalty), (0, 0, 0));
+        assert_eq!(indexed.inner().interest_paid(), 50_000);
+        // Another year accrues another 50_000 and settles the same
+        // way under the same quote shape.
+        let later = indexed
+            .claim_interest_with_settlement_rate(
+                tak,
+                NOW + SETTLED_INTEREST_YEAR,
+                &quote,
+                NOW + SETTLED_INTEREST_YEAR,
+            )
+            .unwrap();
+        assert_eq!((later.payout, later.fee, later.penalty), (75_000, 0, 0));
+        assert_eq!(indexed.inner().interest_paid(), 100_000);
+        assert_eq!(indexed.inner().released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_expired_quote_refuses_and_gate_still_settles() {
+        // AV-531: an expired quote settles nothing and the gate
+        // stays bound — the same quote shape with a live expiry
+        // then settles in full. Expiry is checked before the
+        // bindings, so a stale quote is stale whatever it says.
+        // Exactly at expires_at is still valid (the AV-206
+        // deadline convention).
+        const NOW: u64 = SETTLED_INTEREST_CLAIM_AT;
+        let (mut e, init_key, taker_key) = settlement_rate_interest_escrow();
+        let tak = taker_key.public_key();
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(tak, NOW, &stale),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(EscrowError::SettlementRateExpired.code(), 348);
+        assert_eq!(e.interest_paid(), 0, "a refused harvest moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.settlement_mint(),
+            Some(SETTLE_MINT),
+            "a refused harvest leaves the mint bound"
+        );
+        let edge =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW);
+        let settled = e
+            .claim_interest_with_settlement_rate(tak, NOW, &edge)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (75_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.interest_paid(), 50_000);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_unbound_escrow_refuses() {
+        // AV-531: the settled path on an escrow with no settlement
+        // mint bound refuses fail-closed — there is no denomination
+        // to settle in. The taker check and the yield gates run
+        // before the rate gate, so a stranger's call reports
+        // Unauthorized and a rate-less escrow reports
+        // InterestNotEnabled, while the taker on a rated-but-
+        // unbound escrow reports SettlementMintNotBound.
+        const NOW: u64 = SETTLED_INTEREST_CLAIM_AT;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_interest(500)
+            .unwrap();
+        e.fund(init, SETTLED_INTEREST_FUND_AT).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(tak, NOW, &quote),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(MALLORY, NOW, &quote),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.interest_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // No rate configured: the yield gate reports
+        // InterestNotEnabled before the unbound-mint refusal.
+        let mut plain = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT).unwrap();
+        plain.fund(init, SETTLED_INTEREST_FUND_AT).unwrap();
+        assert_eq!(
+            plain.claim_interest_with_settlement_rate(tak, NOW, &quote),
+            Err(EscrowError::InterestNotEnabled)
+        );
+        assert_eq!(EscrowError::InterestNotEnabled.code(), 166);
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_non_allowlisted_mint_refuses() {
+        // AV-531: a quote for a non-allowlisted mint is a policy
+        // refusal, not a quote problem — it fails before signatures
+        // are checked, even when perfectly signed, and the gate
+        // still settles a quote for the allowlisted mint.
+        const NOW: u64 = SETTLED_INTEREST_CLAIM_AT;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_interest(500)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[SETTLE_MINT])
+            .unwrap();
+        e.fund(init, SETTLED_INTEREST_FUND_AT).unwrap();
+        let foreign =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(tak, NOW, &foreign),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.interest_paid(), 0, "a refused harvest moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_interest_with_settlement_rate(tak, NOW, &good)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (75_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.interest_paid(), 50_000);
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_wrong_mint_zero_denominator_and_bad_signature_refuse() {
+        // AV-531: a quote for another mint — even perfectly signed
+        // — is not a quote for this escrow, a zero denominator
+        // prices nothing, and a signature over the wrong terms (or
+        // by the wrong key) proves nothing; all three are
+        // SettlementRateInvalid, and a good quote still settles
+        // afterwards.
+        const NOW: u64 = SETTLED_INTEREST_CLAIM_AT;
+        let (mut e, init_key, taker_key) = settlement_rate_interest_escrow();
+        let tak = taker_key.public_key();
+        let wrong =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(tak, NOW, &wrong),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        let zero =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 0, 2_000_000_000);
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(tak, NOW, &zero),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let mut tampered =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        tampered.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(tak, NOW, &tampered),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(e.interest_paid(), 0, "a refused harvest moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_interest_with_settlement_rate(tak, NOW, &good)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (75_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.interest_paid(), 50_000);
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_yield_gates_still_enforced() {
+        // AV-531: the settled path inherits the interest harvest's
+        // own gates in front of the rate gate — neither party may
+        // harvest unless they are the taker, a rate must be
+        // configured, and a compound escrow folds its yield instead
+        // of paying it out. The gates run before the rate
+        // verification, so a stranger with a stale quote is
+        // Unauthorized (not SettlementRateExpired) and a rate-less
+        // or compound escrow with a stale quote reports its yield
+        // refusal. The state gate still runs inside the shared
+        // settlement (an unfunded escrow is InvalidStateTransition),
+        // and the pause gate runs there too — a stale quote on a
+        // paused escrow is SettlementRateExpired, a live quote is
+        // Paused.
+        const NOW: u64 = SETTLED_INTEREST_CLAIM_AT;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        // Neither party may harvest unless they are the taker.
+        for caller in [init, MALLORY] {
+            let (mut e, _, _) = settlement_rate_interest_escrow();
+            assert_eq!(
+                e.claim_interest_with_settlement_rate(caller, NOW, &quote),
+                Err(EscrowError::Unauthorized),
+                "caller {caller:?}"
+            );
+            assert_eq!(e.state(), EscrowState::Funded);
+            assert_eq!(e.interest_paid(), 0);
+        }
+        // The taker check runs before the rate verification.
+        let (mut e, _, _) = settlement_rate_interest_escrow();
+        assert_eq!(
+            e.claim_interest_with_settlement_rate(MALLORY, NOW, &stale),
+            Err(EscrowError::Unauthorized)
+        );
+        // No rate configured: InterestNotEnabled, even under a
+        // stale quote.
+        let mut plain = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        plain.fund(init, SETTLED_INTEREST_FUND_AT).unwrap();
+        assert_eq!(
+            plain.claim_interest_with_settlement_rate(tak, NOW, &stale),
+            Err(EscrowError::InterestNotEnabled)
+        );
+        // Compound mode: the yield folds into the principal, so the
+        // standalone harvest is refused.
+        let mut compound = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_interest(500)
+            .unwrap()
+            .with_compound_interest()
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        compound.fund(init, SETTLED_INTEREST_FUND_AT).unwrap();
+        assert_eq!(
+            compound.claim_interest_with_settlement_rate(tak, NOW, &stale),
+            Err(EscrowError::CompoundInterestActive)
+        );
+        assert_eq!(EscrowError::CompoundInterestActive.code(), 178);
+        assert_eq!(compound.interest_paid(), 0);
+        // Unfunded: the shared settlement reports the state.
+        let unfunded = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_interest(500)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        let mut unfunded = unfunded;
+        assert_eq!(
+            unfunded.claim_interest_with_settlement_rate(tak, NOW, &quote),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+        // Paused: the rate gate runs first (a stale quote is
+        // SettlementRateExpired), then the shared settlement
+        // reports the pause.
+        let mut paused = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_interest(500)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_pause_authority(init)
+            .unwrap();
+        paused.fund(init, SETTLED_INTEREST_FUND_AT).unwrap();
+        paused.pause(init, None).unwrap();
+        assert_eq!(
+            paused.claim_interest_with_settlement_rate(tak, NOW, &stale),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(
+            paused.claim_interest_with_settlement_rate(tak, NOW, &quote),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(EscrowError::Paused.code(), 124);
+        assert_eq!(paused.interest_paid(), 0);
+    }
+
+    #[test]
+    fn claim_interest_with_settlement_rate_keeps_funded_counters_funded_unit() {
+        // AV-531: the settled harvest books the funded-unit
+        // harvest into `interest_paid` and leaves `released`
+        // untouched, so a later plain `claim_interest` prices the
+        // next year's yield in funded units against the same
+        // funded-unit counters — the settled path never restates
+        // the audited identity.
+        const NOW: u64 = SETTLED_INTEREST_CLAIM_AT;
+        let (mut e, init_key, taker_key) = settlement_rate_interest_escrow();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_interest_with_settlement_rate(tak, NOW, &quote)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (75_000, 0, 0));
+        assert_eq!(e.interest_paid(), 50_000);
+        assert_eq!(e.interest_accrued(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The next year's yield harvests in funded units through
+        // the plain path, against the same counters.
+        let paid = e.claim_interest(tak, NOW + SETTLED_INTEREST_YEAR).unwrap();
+        assert_eq!(paid, 50_000);
+        assert_eq!(e.interest_paid(), 100_000);
+        assert_eq!(e.interest_accrued(), 0);
+        assert_eq!(e.released_amount(), 0);
     }
 
     #[test]
@@ -77559,7 +78208,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 264, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 265, "no new IDL instruction");
     }
 
     #[test]
@@ -86077,6 +86726,23 @@ pub(crate) mod anchor_idl_tests {
         ("claim_with_settlement_rate", "expires_at"),
         ("claim_with_settlement_rate", "initializer_signature"),
         ("claim_with_settlement_rate", "taker_signature"),
+        // AV-531: the interest harvest's attestation fields are
+        // consumed at call time and never persisted — the settle
+        // mint is checked at call time against the bound
+        // settlement mint, the rate is checked at call time
+        // against the dual signatures, the expiry is checked at
+        // call time against the clock sysvar, and the signatures
+        // are verified at call time against the live parties (the
+        // AV-529 precedent: the funded-unit harvest is preserved
+        // for audit in `interest_paid` — via claim_interest, not
+        // via a param, so there is no PARAM_FIELD_MAP entry for
+        // this instruction).
+        ("claim_interest_with_settlement_rate", "settle_mint"),
+        ("claim_interest_with_settlement_rate", "numerator"),
+        ("claim_interest_with_settlement_rate", "denominator"),
+        ("claim_interest_with_settlement_rate", "expires_at"),
+        ("claim_interest_with_settlement_rate", "initializer_signature"),
+        ("claim_interest_with_settlement_rate", "taker_signature"),
         // AV-530: the deadman claim's attestation fields are consumed
         // at call time and never persisted — the settle mint is
         // checked at call time against the bound settlement mint,

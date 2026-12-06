@@ -1113,6 +1113,19 @@
       "args": []
     },
     {
+      "name": "claim_interest_with_settlement_rate",
+      "discriminator": [159, 26, 136, 228, 90, 23, 160, 91],
+      "accounts": [],
+      "args": [
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "initialize_compound_interest",
       "discriminator": [178, 122, 174, 98, 7, 63, 5, 238],
       "accounts": [],

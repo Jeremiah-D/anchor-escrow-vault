@@ -2312,6 +2312,95 @@ pub mod escrow_vault {
         Ok(paid)
     }
 
+    /// Claim the accrued yield in the settlement mint at a dual-signed
+    /// rate (AV-531 — the program side of the
+    /// `Escrow::claim_interest_with_settlement_rate` pure logic: the
+    /// AV-107/AV-117 yield gates in front of the AV-525 rate gate, in
+    /// front of the AV-107 interest settlement). Only the taker may
+    /// call this; the taker signs the transaction (the initializer
+    /// does not — the "dual" signing lives in the attestation
+    /// itself, one Ed25519 signature from each party over the
+    /// canonical quote message (`settlement_rate_message`), verified
+    /// by the state machine against the escrow's live parties). The
+    /// attestation's six fields ride as discrete instruction params
+    /// (`settle_mint`, `numerator`, `denominator`, `expires_at`,
+    /// `initializer_signature`, `taker_signature` — the
+    /// attestation's fields as discrete params, since
+    /// `SettlementRateAttestation` carries no AnchorSerialize
+    /// derive, the release_with_credential precedent). `now`
+    /// reads the clock sysvar (AV-27), so the taker cannot
+    /// fast-forward the quote's expiry or the yield clock. The yield
+    /// always routes to the taker — there is no destination param to
+    /// redirect, so the AV-49 allowlist has nothing to pin (unlike
+    /// `claim`, whose `payout_to` is caller-chosen). The TWAP/price-
+    /// gated claim wrappers do not apply here — the dual-signed rate
+    /// IS the price input, so no separate gate runs (the AV-528
+    /// precedent). Returns `(interest_payout, fee, penalty)` — the
+    /// settle-unit yield payout plus fee and penalty legs that are
+    /// always zero on this path (`claim_interest` charges no protocol
+    /// fee — the yield leg rides fee-free — and prices no
+    /// late-delivery penalty leg). Emits `Claimed` (no new event
+    /// kind) with the settle-unit interest payout in `payout`
+    /// (`from == to == Funded` — a harvest never leaves `Funded`).
+    pub fn claim_interest_with_settlement_rate(
+        ctx: Context<ClaimInterestWithSettlementRate>,
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let from = escrow.state() as u8;
+        // AV-531: the attestation's six fields ride as discrete
+        // instruction params (the release_with_credential precedent:
+        // SettlementRateAttestation carries no AnchorSerialize
+        // derive, so the whole struct is never a param). The
+        // signatures are verified by the state machine against the
+        // escrow's live initializer and taker — a quote signed by
+        // anyone else settles nothing.
+        let attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        let settled = escrow
+            .claim_interest_with_settlement_rate(
+                ctx.accounts.taker.key().to_bytes(),
+                now,
+                &attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-18: `settled.payout` is the settle-unit interest payout
+        // (`from == to == Funded` — a harvest never leaves `Funded`);
+        // `now` doubles as the event's `at`, mirroring
+        // `IndexedEscrow::claim_interest_with_settlement_rate`. The
+        // fee and penalty legs are always zero on this path, so they
+        // ride the return tuple only (no transfer to size).
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Claimed,
+            from,
+            escrow.state() as u8,
+            settled.payout,
+            settled.fee,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Declare the multi-recipient payout-split table (AV-108; mirrors
     /// `Escrow::with_payout_split`). `Uninitialized` only, like
     /// `initialize_interest`: the distribution is fixed before funds
@@ -16960,6 +17049,32 @@ pub struct ClaimInterest<'info> {
     pub clock: AccountInfo<'info>,
     /// CHECK: the vault's SPL token account (see `Claim`). The real
     /// build funds the yield transfer from the vault's holdings;
+    /// unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-531: accounts for `claim_interest_with_settlement_rate` — the
+/// settled interest harvest. Mirrors `ClaimInterest` exactly (vault /
+/// taker / clock / vault_token_account): only the taker may harvest
+/// the yield, and the state machine rejects anyone else with
+/// `Unauthorized`. The initializer itself is deliberately *not* an
+/// account — the rate attestation's two Ed25519 signatures
+/// (initializer + taker over the canonical quote message) are its
+/// authorization, so the initializer never signs the transaction; the
+/// attestation's six fields ride as discrete instruction params (see
+/// the handler).
+#[derive(Accounts)]
+pub struct ClaimInterestWithSettlementRate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the taker may harvest the yield; the state machine
+    /// rejects anyone else with `Unauthorized`.
+    pub taker: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the lazy interest
+    /// settlement and the quote's expiry (never an instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `ClaimInterest`). The
+    /// real build funds the yield transfer from the vault's holdings;
     /// unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
 }

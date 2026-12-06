@@ -244,6 +244,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `withdraw_appeal(taker)` (AV-341) | `Funded` | `Funded` (appeal → `Upheld`, terminal) | taker **only** (`Unauthorized` otherwise — the initializer cannot concede for the taker, checked before state validity); the taker concedes the slash before the panel decides it (an out-of-court settlement) — requires a `Filed` appeal (`InvalidAppealWindow` when never filed or already resolved); **no deadline gate** — the window gates the filing, not the concession, so a `Filed` appeal may still be withdrawn after the deadline, racing the permissionless `expire_appeal` sweep (whichever lands first wins); the slash stands (like an upheld appeal), the locked appeal bond — if any — is forfeited to the initializer (or credited to the insurance pool when opted in, AV-106), and the ballot stays as the audit trail of votes cast before the withdrawal; returns the forfeited bond (`0` when none) so the transfer can be sized; `now` <- clock sysvar; emits `AppealWithdrawn` (`penalty` = the forfeited bond) |
 | `initialize_interest(rate_bps)` (AV-107) | `Uninitialized` | `Uninitialized` | initializer (once, before funding; the annual interest rate in basis points on the locked principal — `rate_bps` in 0–10000, `InvalidInterestRate` code 165 above; `0` disables the yield, backward compatible; the 26-byte tail region is always reserved so the rate writes in place) |
 | `claim_interest()` (AV-107) | `Funded` | `Funded` (no state change) | taker **only** (`Unauthorized` otherwise, checked before state validity); `now` <- clock sysvar settles the lazy interest clock first, so the harvest is exact to the second; no rate configured is `InterestNotEnabled` (code 166) — a configured-but-unearned escrow returns `Ok(0)`; returns the interest paid and accumulates `interest_paid` (never `released`); emits no event (counter/snapshot-observable) |
+| `claim_interest_with_settlement_rate(authority, now, settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature)` (AV-531) | `Funded` | `Funded` (no state change) | taker only — the interest-harvest-side symmetric counterpart of AV-529's `claim_with_settlement_rate`: the taker harvests the accrued yield in the settlement mint at a dual-signed rate instead of funded units; the taker check and the AV-107/AV-117 yield gates run first (a stranger is `Unauthorized`, no rate configured is `InterestNotEnabled`, code 166, a compound escrow is `CompoundInterestActive`, code 178), then the settlement mint must be bound (`SettlementMintNotBound`, code 346, checked first inside the rate gate), the attestation's mint must be allowlisted when a list is configured (`SettlementMintNotAllowlisted`, code 350), expiry (`SettlementRateExpired`, code 348), mint binding, zero denominator and either signature failing (`SettlementRateInvalid`, code 347); the pause gate and the AV-105 swap-link refusal apply inside the shared `claim_interest` settlement; the quote is reusable within its validity window and re-verified on every call; returns the settle-unit interest payout plus fee and penalty legs that are always zero on this path (`claim_interest` charges no protocol fee — the yield leg rides fee-free — and prices no late-delivery penalty leg) while `interest_paid` accumulates the funded-unit harvest and `released` stays untouched; AV-531 adds the program-level `claim_interest_with_settlement_rate(settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature)` instruction (discriminator [159, 26, 136, 228, 90, 23, 160, 91]) — the taker signs, `now` reads the clock sysvar, the initializer does not sign the transaction (the 'dual' signing is the attestation's two Ed25519 signatures), and it settles exactly like `claim_interest` and emits `Claimed` with the settle-unit interest payout in `amounts.payout` (`from == to == Funded`; no new event kind — an indexer must treat a `Funded -> Funded` `Claimed` with a zero fee leg as a yield harvest, not a principal pull, since the fold books a `Claimed` payout as `released`) |
 | `initialize_payout_split(shares)` (AV-108) | `Uninitialized` | `Uninitialized` | initializer (once, before funding; the fixed 1–8 `(recipient, amount)` distribution table — empty / over-8 / zero-address / duplicate-recipient / zero-share / Σ != amount is `InvalidPayoutSplit` code 167; the 321-byte tail region is always reserved so the table writes in place; once configured the table owns the release destination) |
 | `release_payout_split()` (AV-108) | `Funded` | `Released` | initializer, taker, **or** their RELEASE-scoped operator (AV-104); `now` <- clock sysvar (never a param); reuses the exact `release` gate order (pause → reentrancy → scoped authority → Funded → swap-link → mint → per-recipient payout-policy pin → milestones/subscription → quorum → timelock); no table configured is `InvalidPayoutSplit` (code 167); the protocol fee is charged once on the gross, then the net is prorated per leg (`floor(share_i * net / amount)`, dust to the first leg); `released` accumulates the gross; returns the per-recipient `(recipient, net_payout)` legs; emits `ReleasedSplit` (reused event) |
 | `initialize_deadman_switch(inactivity_secs, heir)` (AV-109) | `Uninitialized` | `Uninitialized` | initializer (once, before funding; the inactivity threshold in seconds and the heir — the only key `claim_deadman` accepts; `inactivity_secs == 0` or the zero address is `InvalidDeadmanConfig`, code 168; the 49-byte tail region is always reserved so the config writes in place — no realloc; emits no event, pre-fund configuration) |
@@ -6398,6 +6399,34 @@ Account layout grows by the 26-byte interest tail (2-byte rate +
 accrual base + accrued claim + paid counter): body 4673 → **4699**,
 `VAULT_SPACE` 4681 → **4707**, `VAULT_SPACE_NO_QUORUM` 4191 →
 **4217**, rent-exempt 33,470,640 → **33,651,600** lamports.
+
+AV-531 adds the settlement-mint interest harvest
+`claim_interest_with_settlement_rate(authority, now, settle_mint,
+numerator, denominator, expires_at, initializer_signature,
+taker_signature)` (discriminator [159, 26, 136, 228, 90, 23, 160,
+91]) — the interest-harvest-side symmetric counterpart of AV-529:
+when the deal settles in the settlement mint, the taker harvests
+the accrued yield in settle units at a dual-signed rate instead of
+funded units. The taker check and the AV-107/AV-117 yield gates run
+first (a stranger is `Unauthorized`, no rate configured is
+`InterestNotEnabled`, a compound escrow is `CompoundInterestActive`),
+then the AV-525 rate gate in AV-529's order (unbound mint
+`SettlementMintNotBound` first, then the allowlist
+`SettlementMintNotAllowlisted`, then expiry `SettlementRateExpired`
+— exactly at `expires_at` still valid — then mint binding, zero
+denominator and either signature `SettlementRateInvalid`), then the
+exact `claim_interest` settlement (pause, reentrancy, `Funded`
+state, the AV-105 swap-link refusal, the lazy clock settlement).
+The returned legs are settle units (interest payout, plus fee and
+penalty legs that are always zero — the yield leg rides fee-free, so
+there is no fee to convert) while `interest_paid` accumulates the
+funded-unit harvest and `released` stays untouched. It emits
+`Claimed` with the settle-unit interest payout in `amounts.payout`
+(`from == to == Funded`; no new event kind). Boundary: the fold
+books a `Claimed` payout as `released`, so an indexer must treat a
+`Funded -> Funded` `Claimed` with a zero fee leg as a yield harvest,
+not a principal pull; the oracle-rated interest-harvest variant is
+follow-up work — no such path is claimed.
 
 ## Multi-recipient payout split (AV-108)
 
