@@ -58,6 +58,14 @@
       ]
     },
     {
+      "name": "claim_share_with_settlement_rate_oracle",
+      "discriminator": [25, 82, 198, 170, 171, 65, 224, 73],
+      "accounts": [],
+      "args": [
+        {"name": "claimant", "type": {"array": ["u8", 32]}}
+      ]
+    },
+    {
       "name": "pause_vesting",
       "discriminator": [236, 70, 50, 112, 203, 144, 171, 1],
       "accounts": [],

@@ -2270,6 +2270,90 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
+    /// Pull one claimant's share of the locked funds in the
+    /// settlement mint at a live on-chain oracle price (AV-535;
+    /// mirrors
+    /// `Escrow::claim_share_with_settlement_rate_oracle`). Only the
+    /// claimant may call this, and only for their own leg —
+    /// `authority` must equal `claimant` (`Unauthorized`
+    /// otherwise), so one claimant cannot pull another's share.
+    /// `Funded` only (`InvalidStateTransition` otherwise); the
+    /// claimant must be on the roster (`ClaimantNotInRoster`,
+    /// code 209) and the leg unpulled (`ClaimantAlreadyClaimed`,
+    /// code 210). The settlement mint must be bound
+    /// (`SettlementMintNotBound`, code 346, checked first inside
+    /// the rate gate), the bound mint must be allowlisted when a
+    /// list is configured (`SettlementMintNotAllowlisted`, code
+    /// 350), and a zero oracle price or zero denominator is
+    /// `SettlementRateInvalid` (code 347). The oracle account
+    /// travels as the first remaining account and is decoded by
+    /// `read_oracle_settlement_rate` (a Pyth price account, or the
+    /// keeper 16-byte quote layout) — a missing or short account
+    /// is `InvalidOracleAccount` (code 279), a stale quote is
+    /// `OraclePriceStale` (code 280), a zero price or over-wide
+    /// confidence is `OraclePriceUnreliable` (code 281); the decode
+    /// fails closed before any settlement runs. No attestation is
+    /// signed here at all — the rate comes from the oracle
+    /// account. `now` comes from the Solana clock sysvar (never
+    /// an instruction param). Returns `(claimant_payout, fee,
+    /// penalty)` — the settle-unit leg plus the converted protocol
+    /// fee and a penalty leg that is always zero on this path
+    /// (`claim_share` prices no late-delivery penalty leg). The
+    /// leg's gross is its share of the current locked remainder;
+    /// the last unclaimed leg takes the whole remainder
+    /// (dust-absorbing), so the final pull moves the escrow
+    /// `Funded` -> `Released`. Emits `ShareClaimed` (no new event
+    /// kind) with the settle-unit leg gross in `amounts.payout`.
+    pub fn claim_share_with_settlement_rate_oracle(
+        ctx: Context<ClaimShareWithSettlementRateOracle>,
+        claimant: [u8; 32],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let from = escrow.state() as u8;
+        // AV-535: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let settled = escrow
+            .claim_share_with_settlement_rate_oracle(
+                ctx.accounts.claimant.key().to_bytes(),
+                claimant,
+                now,
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` — see `claim_share`:
+        // the payout leg goes to the claimant, the fee leg to the
+        // protocol fee account. `settled.payout + settled.fee` is
+        // the leg's settle-unit gross. The penalty leg is always
+        // zero on this path, so it rides the return tuple only (no
+        // transfer to size).
+        // AV-18: `now` doubles as the event's `at`, mirroring
+        // `IndexedEscrow::claim_share_with_settlement_rate_oracle`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::ShareClaimed,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Freeze the vesting unlock clock (AV-150; mirrors
     /// `Escrow::pause_vesting`). The initializer (signer) halts a
     /// streaming-payments schedule mid-flight; `now` comes from the
@@ -17493,6 +17577,35 @@ pub struct ClaimShareWithSettlementRate<'info> {
     pub claimant: Signer<'info>,
     /// CHECK: Solana clock sysvar, read for the deadman clock touch
     /// and the quote's expiry (never an instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `ClaimShare`). The
+    /// real build funds the claimant's transfer from the vault's
+    /// holdings; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-535: accounts for `claim_share_with_settlement_rate_oracle` —
+/// the oracle-rated settled roster pull. Mirrors
+/// `ClaimShareWithSettlementRate` exactly (vault / claimant /
+/// clock / vault_token_account): only the claiming claimant may
+/// pull their own leg, and the state machine rejects anyone else
+/// with `Unauthorized`. No attestation is signed here, so no
+/// initializer or taker account is needed — the rate comes from
+/// the oracle account, which travels as the first remaining
+/// account (the `read_oracle_quote` convention, decoded by
+/// `read_oracle_settlement_rate`), never as a named account.
+/// Only the claimant's own key rides as an instruction param
+/// (see the handler): each leg is priced by the roster's
+/// share_bps inside `claim_share`.
+#[derive(Accounts)]
+pub struct ClaimShareWithSettlementRateOracle<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// The claiming claimant — must match the `claimant` instruction
+    /// param (the state machine's authority check).
+    pub claimant: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the deadman clock touch
+    /// and the quote's freshness (never an instruction param).
     pub clock: AccountInfo<'info>,
     /// CHECK: the vault's SPL token account (see `ClaimShare`). The
     /// real build funds the claimant's transfer from the vault's
