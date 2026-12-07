@@ -25099,6 +25099,142 @@ let fee = self.charge_protocol_fee(claimable)?;
         })
     }
 
+    /// Claim the remaining locked funds via the dead-man's switch in
+    /// the settlement mint at a live on-chain oracle rate (AV-536):
+    /// the dead-man's-side symmetric counterpart of AV-533's
+    /// [`Escrow::claim_with_settlement_rate_oracle`] — the same
+    /// settlement conversion, with the heir pulling the inactivity
+    /// reclaim at an oracle price instead of the taker pulling the
+    /// vested stream. An heir who reclaims on their own had no
+    /// settle-unit path and could only claim in funded units and
+    /// convert off chain. This closes that gap: the dead-man's
+    /// gates run in front of the exact
+    /// [`Escrow::claim_deadman`] settlement, so a settled deadman
+    /// claim is a deadman claim, never a bypass. `rate` is the
+    /// oracle price already decoded and validated by the Anchor
+    /// handler (see `read_oracle_settlement_rate` in
+    /// `programs/escrow-vault/src/program.rs`): the numerator is
+    /// the oracle price — settle-mint units per funded-mint unit
+    /// at [`ORACLE_QUOTE_DECIMALS`] decimals — and the
+    /// denominator is `10^ORACLE_QUOTE_DECIMALS`, so one funded
+    /// unit settles as `price / 10^8` settle units. Check order:
+    /// the dead-man's gates FIRST — the switch configuration
+    /// ([`EscrowError::InvalidDeadmanConfig`] when never configured
+    /// — checked before the caller so a misconfigured switch reports
+    /// the config error, not an auth error, exactly like
+    /// `claim_deadman`), then the heir check
+    /// ([`EscrowError::Unauthorized`] — the heir key must sign; it
+    /// need not be either party), then the inactivity gate
+    /// (`now - deadman_last_activity >= inactivity_secs`,
+    /// saturating — exactly equal counts as elapsed;
+    /// [`EscrowError::DeadmanNotElapsed`] otherwise) — and only
+    /// then the AV-533 rate gate, in AV-533's order: the settlement
+    /// mint must be bound
+    /// ([`EscrowError::SettlementMintNotBound`] first inside the
+    /// gate — before the allowlist, the rate sanity,
+    /// pause/authority/state), then the live allowlist gates the
+    /// bound mint itself
+    /// ([`EscrowError::SettlementMintNotAllowlisted`] — there is
+    /// no attestation mint here, the rate is decoded from the
+    /// oracle account for the bound mint by construction), then
+    /// the rate sanity (a zero numerator or denominator is
+    /// [`EscrowError::SettlementRateInvalid`] — a zero price
+    /// prices nothing, and a zero denominator divides by
+    /// nothing), then the shared settlement — the exact
+    /// [`Escrow::claim_deadman`] guard chain (pause, reentrancy,
+    /// config, heir, `Funded` state, the AV-105 swap-link
+    /// refusal, the inactivity gate again, idempotently) still
+    /// runs inside `claim_deadman`, so a paused escrow, a linked
+    /// escrow, or a non-`Funded` escrow still refuses from the
+    /// shared settlement even though the heir and the inactivity
+    /// window were already judged. There is no attestation expiry
+    /// to check — the oracle quote's freshness is the decode
+    /// layer's job (a stale or unreliable feed refuses at the
+    /// handler before this method ever sees it, the AV-528
+    /// precedent). A failed rate settles nothing and charges no
+    /// fee, because every check above runs before `claim_deadman`
+    /// touches any balance.
+    ///
+    /// Returns [`SettledRelease`]: the heir payout converted from
+    /// its funded-unit value at the oracle rate with floor
+    /// rounding (see [`SettlementRate::convert`]). The fee and
+    /// penalty legs are always zero on this path — `claim_deadman`
+    /// charges no protocol fee and prices no late-delivery penalty
+    /// leg, so there is nothing to convert — and the funded
+    /// counters stay funded-unit (`released` is untouched by the
+    /// refund-family unwind, exactly like plain `claim_deadman`):
+    /// funded-unit conservation remains the audited identity, and
+    /// the settle-unit payout is the transfer sizing. The oracle
+    /// price is re-read and re-validated on every call (a live
+    /// quote, not a stored rate). The AV-113 price gate is not
+    /// evaluated on this path — the gate is a program-layer routing
+    /// check (the handler routes through `claim_price_gated` only
+    /// for plain `claim`), and the oracle rate here IS the price
+    /// input, so no separate gate applies (the AV-528 precedent).
+    pub fn claim_deadman_with_settlement_rate_oracle(
+        &mut self,
+        heir: [u8; 32],
+        now: u64,
+        rate: SettlementRate,
+    ) -> Result<SettledRelease, EscrowError> {
+        // The dead-man's gates first — before any rate sanity or
+        // conversion pricing runs: a stranger's pull reports the
+        // heir refusal and a premature pull reports the inactivity
+        // refusal, not a quote problem. (Config first, exactly like
+        // `claim_deadman`: an unconfigured switch reports the config
+        // error regardless of who calls.)
+        let configured_heir = self
+            .deadman_heir
+            .ok_or(EscrowError::InvalidDeadmanConfig)?;
+        if self.deadman_inactivity_secs == 0 {
+            return Err(EscrowError::InvalidDeadmanConfig);
+        }
+        if heir != configured_heir {
+            return Err(EscrowError::Unauthorized);
+        }
+        if now.saturating_sub(self.deadman_last_activity) < self.deadman_inactivity_secs {
+            return Err(EscrowError::DeadmanNotElapsed);
+        }
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        // AV-218: the settlement-mint allowlist gates the bound
+        // mint before any rate sanity or conversion pricing runs
+        // — a non-allowlisted mint is a policy refusal, not a
+        // rate problem, so it fails before the rate is trusted.
+        // There is no attestation mint here (the rate is decoded
+        // from the oracle account for the bound mint by
+        // construction), so the bound mint itself is what the
+        // list gates (the AV-528 precedent).
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &settle_mint,
+        )?;
+        // The oracle rate sanity: a zero price prices nothing,
+        // and a zero denominator divides by nothing — both are
+        // SettlementRateInvalid. (The handler's decode already
+        // refuses a zero Pyth/keeper price as OraclePriceUnreliable
+        // and a short account as InvalidOracleAccount; this is the
+        // fail-closed floor for direct pure-logic callers.)
+        if rate.numerator == 0 || rate.denominator == 0 {
+            return Err(EscrowError::SettlementRateInvalid);
+        }
+        // The shared settlement: the exact `claim_deadman` guard
+        // chain (pause, reentrancy, config, heir, `Funded` state,
+        // the swap-link refusal, the inactivity gate) unwinds the
+        // remaining locked amount in funded units; the settled path
+        // converts the heir's payout below. `claim_deadman` charges
+        // no protocol fee and prices no late-delivery penalty leg,
+        // so the settled fee and penalty are zero by construction.
+        let remaining = self.claim_deadman(heir, now)?;
+        Ok(SettledRelease {
+            payout: rate.convert(remaining),
+            fee: 0,
+            penalty: 0,
+            settle_mint,
+        })
+    }
+
     // ----- AV-110: permissionless rent top-up -----
 
     /// Top up the vault account's lamport balance so it stays
@@ -43535,6 +43671,25 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "the attestation's six fields <- params (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature — the attestation travels as discrete instruction params, never as one struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — the heir's payout is the remaining locked amount, priced by the deadman settlement inside claim_deadman, exactly like plain claim_deadman; authority <- accounts.heir (signer) — the configured heir only, along the claim_deadman heir-as-authority shape (the heir is not required to be either party — the orthogonality point with `cancel_expired`); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the heir cannot fast-forward the quote's expiry or the inactivity window); the pure-logic check order runs — the dead-man's gates FIRST, before the rate gate: an unconfigured switch is InvalidDeadmanConfig (code 168, checked before the caller so a misconfigured switch reports the config error, not an auth error) -> the heir check (Unauthorized, code 100, before any rate verification — a stranger with a stale quote is Unauthorized, not SettlementRateExpired) -> the inactivity gate (DeadmanNotElapsed, code 169, exactly-equal counts as elapsed, before any rate verification — a premature heir with a stale quote is DeadmanNotElapsed) -> the unbound settlement mint is SettlementMintNotBound (code 346) FIRST inside the rate gate, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, config, heir, Funded state — a terminal escrow is InvalidStateTransition — the live swap-link refusal, the inactivity gate again, the unsettled interest claim voided like `cancel`, all still run inside claim_deadman); the TWAP/price-gated claim wrappers do not apply here — the dual-signed rate IS the price input, so no separate gate runs (the AV-528 precedent); returns (heir_payout, fee, penalty) — the settle-unit heir payout (the AV-191 referral share does not apply here — the deadman path charges no protocol fee) plus fee and penalty legs that are always zero on this path (claim_deadman charges no fee and prices no late-delivery penalty leg), converted from the funded-unit remainder at the verified rate with floor rounding (see SettlementRate::convert); the funded counters stay funded-unit (`released` is untouched by the refund-family unwind), so funded-unit conservation remains the audited identity and the settle-unit payout is the transfer sizing; the quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call; emits the DeadmanClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Cancelled, the settle-unit payout in amounts.refund — the Cancelled shape, exactly like plain claim_deadman; no new event kind); the event refund saturates rather than wraps on a pathological rate (the payout leg saturates at u64::MAX in convert, so the refund saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored)",
         },
         InstructionSpec {
+            // AV-536: the oracle-rated settlement-mint dead-man's
+            // claim — the program-level entry point for the AV-109
+            // pure-logic
+            // `claim_deadman_with_settlement_rate_oracle` (the
+            // AV-533 rate gate behind the AV-109 dead-man's gates,
+            // in front of the AV-109 deadman settlement, at a live
+            // on-chain oracle price instead of a dual-signed quote).
+            // IDL: discriminator =
+            // sha256("global:claim_deadman_with_settlement_rate_oracle")[..8]
+            // = [154, 189, 187, 101, 58, 194, 8, 239] — the Anchor
+            // instruction discriminator for the
+            // claim_deadman_with_settlement_rate_oracle handler
+            // (pinned by the discriminator test below).
+            name: "claim_deadman_with_settlement_rate_oracle",
+            params: &[],
+            method: "Escrow::claim_deadman_with_settlement_rate_oracle",
+            input_mapping: "no params — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; there is no amount param — the heir's payout is the remaining locked amount, priced by the deadman settlement inside claim_deadman, exactly like plain claim_deadman; authority <- accounts.heir (signer) — the configured heir only, along the claim_deadman heir-as-authority shape (the heir is not required to be either party — the orthogonality point with `cancel_expired`); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the heir cannot fast-forward the quote's freshness or the inactivity window); the pure-logic check order runs — the dead-man's gates FIRST, before the rate gate: an unconfigured switch is InvalidDeadmanConfig (code 168, checked before the caller so a misconfigured switch reports the config error, not an auth error) -> the heir check (Unauthorized, code 100, before any rate sanity — a stranger with a zero rate is Unauthorized, not SettlementRateInvalid) -> the inactivity gate (DeadmanNotElapsed, code 169, exactly-equal counts as elapsed, before any rate sanity — a premature heir with a zero rate is DeadmanNotElapsed) -> the unbound settlement mint is SettlementMintNotBound (code 346) FIRST inside the rate gate, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, config, heir, Funded state — a terminal escrow is InvalidStateTransition — the live swap-link refusal, the inactivity gate again, the unsettled interest claim voided like `cancel`, all still run inside claim_deadman); the TWAP/price-gated claim wrappers do not apply here — the oracle rate IS the price input, so no separate gate runs (the AV-528 precedent); returns (heir_payout, fee, penalty) — the settle-unit heir payout (the AV-191 referral share does not apply here — the deadman path charges no protocol fee) plus fee and penalty legs that are always zero on this path (claim_deadman charges no fee and prices no late-delivery penalty leg), converted from the funded-unit remainder at the oracle rate with floor rounding (see SettlementRate::convert); the funded counters stay funded-unit (`released` is untouched by the refund-family unwind), so funded-unit conservation remains the audited identity and the settle-unit payout is the transfer sizing; the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); emits the DeadmanClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Cancelled, the settle-unit payout in amounts.refund — the Cancelled shape, exactly like plain claim_deadman; no new event kind); the event refund saturates rather than wraps on a pathological rate (the payout leg saturates at u64::MAX in convert, so the refund saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored)",
+        },
+        InstructionSpec {
             // AV-380: the dead-man's switch heir rotation — the
             // program-level entry point for the AV-271 pure-logic
             // rotation. IDL: discriminator =
@@ -45928,6 +46083,12 @@ pub(crate) mod anchor_idl_tests {
             // in front of the AV-109 deadman settlement, program-
             // wired here).
             "Escrow::claim_deadman_with_settlement_rate",
+            // AV-536: the oracle-rated settlement-mint dead-man's
+            // claim (the AV-533 rate gate behind the AV-109
+            // dead-man's gates, in front of the AV-109 deadman
+            // settlement, at a live on-chain oracle price instead
+            // of a dual-signed quote, program-wired here).
+            "Escrow::claim_deadman_with_settlement_rate_oracle",
             // AV-380: the program-level heir rotation (the AV-271
             // pure-logic rotation wired to the chain).
             "Escrow::rotate_deadman_heir",
@@ -53251,6 +53412,497 @@ pub(crate) mod anchor_idl_tests {
         );
         assert_eq!(EscrowError::InvalidDeadmanConfig.code(), 168);
         assert_eq!(plain.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_instruction_spec_pinned() {
+        // AV-536: the INSTRUCTIONS table carries the program-level
+        // entry point for the oracle-rated settled dead-man's claim
+        // — no params ride the instruction (the heir signs, the
+        // rate comes from the oracle account, the first remaining
+        // account, decoded by the handler — never an attestation
+        // struct, never a param), the heir-as-authority mapping,
+        // the clock sysvar, and the measured check order (the
+        // dead-man's gates first, then the unbound mint, the
+        // allowlist, the rate sanity, then the deadman settlement).
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_deadman_with_settlement_rate_oracle")
+            .expect("INSTRUCTIONS carries claim_deadman_with_settlement_rate_oracle");
+        assert_eq!(
+            spec.method,
+            "Escrow::claim_deadman_with_settlement_rate_oracle"
+        );
+        assert_eq!(spec.params.len(), 0);
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateInvalid",
+            "DeadmanClaimed",
+            "clock sysvar",
+            "heir",
+            "no amount param",
+            "remaining account",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the dead-man's gates run first — before the rate gate —
+        // and the unbound-mint refusal runs first inside the rate
+        // gate, before the allowlist and the rate sanity.
+        assert!(
+            spec.input_mapping.contains("FIRST, before the rate gate"),
+            "input_mapping pins the deadman-gates-first order"
+        );
+        assert!(
+            spec.input_mapping.contains("FIRST inside the rate gate"),
+            "input_mapping pins the unbound-mint-first order"
+        );
+        // No params ride the instruction, so there is no
+        // PARAM_FIELD_MAP entry for this instruction (the AV-530
+        // precedent: the funded-unit remainder is preserved for
+        // audit via claim_deadman, not via a param).
+        assert!(
+            !PARAM_FIELD_MAP
+                .iter()
+                .any(|(name, _, _)| *name == "claim_deadman_with_settlement_rate_oracle"),
+            "no PARAM_FIELD_MAP entry for a param-less instruction"
+        );
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_checked_in_idl_carries_instruction() {
+        // AV-536: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and no args (the generator
+        // in idl_json.rs derives them from the INSTRUCTIONS table
+        // above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"claim_deadman_with_settlement_rate_oracle\""),
+            "checked-in IDL carries claim_deadman_with_settlement_rate_oracle"
+        );
+        assert!(
+            idl.contains("[154, 189, 187, 101, 58, 194, 8, 239]"),
+            "checked-in IDL pins the AV-536 discriminator"
+        );
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_handler_settles_and_emits_deadman_claimed() {
+        // AV-536: the program handler mirrors
+        // `IndexedEscrow::claim_deadman_with_settlement_rate_oracle`
+        // — the heir signs, `now` comes from the clock, and a live
+        // oracle rate settles the remaining locked amount at that
+        // rate and emits `DeadmanClaimed` (no new event kind) with
+        // the settle-unit payout in the refund leg — the Cancelled
+        // shape, exactly like plain `claim_deadman`. The funded
+        // counters are untouched (`released` stays 0: a deadman
+        // reclaim is refund-family, not a taker payout). A
+        // stranger's pull is Unauthorized, a premature pull is
+        // DeadmanNotElapsed, and a second claim after the unwind
+        // finds a terminal escrow.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        let (e, _init_key, _taker_key) = settlement_rate_deadman_escrow();
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        assert_eq!(
+            indexed.claim_deadman_with_settlement_rate_oracle(MALLORY, NOW, rate, NOW),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(EscrowError::Unauthorized.code(), 100);
+        assert_eq!(
+            indexed.claim_deadman_with_settlement_rate_oracle(
+                SETTLED_DEADMAN_HEIR,
+                NOW - 1,
+                rate,
+                NOW - 1
+            ),
+            Err(EscrowError::DeadmanNotElapsed)
+        );
+        assert_eq!(EscrowError::DeadmanNotElapsed.code(), 169);
+        assert_eq!(indexed.inner().released_amount(), 0);
+        let before = indexed.event_count();
+        let settled = indexed
+            .claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, rate, NOW)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::DeadmanClaimed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Cancelled));
+        assert_eq!(ev.amounts.refund, 1_500_000);
+        assert_eq!(ev.amounts.payout, 0);
+        assert_eq!(ev.amounts.fee, 0);
+        assert_eq!(indexed.inner().state(), EscrowState::Cancelled);
+        assert_eq!(indexed.inner().released_amount(), 0);
+        // A second claim after the unwind finds a terminal escrow —
+        // the activity clock was stamped at the settlement, so the
+        // inactivity gate is satisfied again by the time the
+        // window lapses, and the shared settlement reports the
+        // terminal state.
+        assert_eq!(
+            indexed.claim_deadman_with_settlement_rate_oracle(
+                SETTLED_DEADMAN_HEIR,
+                NOW + SETTLED_DEADMAN_INACTIVITY,
+                rate,
+                NOW + SETTLED_DEADMAN_INACTIVITY
+            ),
+            Err(EscrowError::InvalidStateTransition)
+        );
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_unbound_escrow_refuses() {
+        // AV-536: the oracle-rated settled path on an escrow with
+        // no settlement mint bound refuses fail-closed — there is
+        // no denomination to settle in. The unbound check runs
+        // first inside the rate gate, before the allowlist, the
+        // rate sanity, pause/authority/state — but the dead-man's
+        // own gates run before the rate gate, so a stranger's call
+        // on the same unbound escrow reports Unauthorized (the
+        // heir check), while the heir reports
+        // SettlementMintNotBound.
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_deadman_switch(SETTLED_DEADMAN_INACTIVITY, SETTLED_DEADMAN_HEIR)
+            .unwrap();
+        e.fund(init, SETTLED_DEADMAN_FUND_AT).unwrap();
+        let rate = oracle_rate(150_000_000);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, rate),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle(MALLORY, NOW, rate),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_non_allowlisted_mint_refuses() {
+        // AV-536: the oracle-rated path gates the *bound* mint
+        // against the live allowlist — there is no attestation
+        // mint here, the rate is decoded for the bound mint by
+        // construction, so a list excluding the bound mint is a
+        // policy refusal (SettlementMintNotAllowlisted, code 350)
+        // before any rate sanity runs, and the gate still settles
+        // once the list admits the bound mint.
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_deadman_switch(SETTLED_DEADMAN_INACTIVITY, SETTLED_DEADMAN_HEIR)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[OTHER_MINT])
+            .unwrap();
+        e.fund(init, SETTLED_DEADMAN_FUND_AT).unwrap();
+        let rate = oracle_rate(150_000_000);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, rate),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.released_amount(), 0, "a refused claim moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        // A list admitting the bound mint settles at the oracle rate.
+        let mut e2 = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_deadman_switch(SETTLED_DEADMAN_INACTIVITY, SETTLED_DEADMAN_HEIR)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[SETTLE_MINT])
+            .unwrap();
+        e2.fund(init, SETTLED_DEADMAN_FUND_AT).unwrap();
+        let settled = e2
+            .claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, rate)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(e2.state(), EscrowState::Cancelled);
+        assert_eq!(e2.released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_zero_rate_refuses() {
+        // AV-536: a zero oracle price prices nothing and a zero
+        // denominator divides by nothing — both are
+        // SettlementRateInvalid (code 347) at the pure-logic
+        // floor, and a sane oracle rate still settles afterwards.
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        let (mut e, _init_key, _taker_key) = settlement_rate_deadman_escrow();
+        let zero_price = SettlementRate {
+            numerator: 0,
+            denominator: 10u64.pow(ORACLE_QUOTE_DECIMALS),
+        };
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, zero_price),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        let zero_denom = SettlementRate {
+            numerator: 150_000_000,
+            denominator: 0,
+        };
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, zero_denom),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(e.released_amount(), 0, "a refused claim moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good = oracle_rate(150_000_000);
+        let settled = e
+            .claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, good)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_stale_pyth_quote_refuses() {
+        // AV-536: the handler's decode refuses a stale Pyth quote
+        // with OraclePriceStale (code 280) before any settlement
+        // runs — a quote older than the 120s window is stale
+        // whatever it says — while a fresh quote from the same
+        // feed settles the deadman reclaim in full.
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        let stale = oracle_pyth_account(
+            -8,
+            150_000_000,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 121,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&stale, NOW, oracle_params()).unwrap_err(),
+            EscrowError::OraclePriceStale
+        );
+        assert_eq!(EscrowError::OraclePriceStale.code(), 280);
+        let (mut e, _init_key, _taker_key) = settlement_rate_deadman_escrow();
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let settled = e
+            .claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, rate)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_unreliable_pyth_quote_refuses() {
+        // AV-536: a Pyth quote whose confidence interval is wider
+        // than 2% of the price, and a zero-price Pyth quote, are
+        // both OraclePriceUnreliable (code 281) at decode time —
+        // the oracle itself says the quote is too uncertain (or
+        // prices nothing) to act on, so the handler never builds
+        // a rate from either.
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        let wide = oracle_pyth_account(
+            -8,
+            150_000_000,
+            10_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&wide, NOW, oracle_params()).unwrap_err(),
+            EscrowError::OraclePriceUnreliable
+        );
+        let zero = oracle_pyth_account(
+            -8,
+            0,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&zero, NOW, oracle_params()).unwrap_err(),
+            EscrowError::OraclePriceUnreliable
+        );
+        assert_eq!(EscrowError::OraclePriceUnreliable.code(), 281);
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_short_account_refuses() {
+        // AV-536: a missing or short oracle account refuses with
+        // InvalidOracleAccount (code 279) — a dark oracle fails
+        // the decode, never passes silently. Both decode paths
+        // share this refusal: the Pyth path (shorter than
+        // PYTH_MIN_ACCOUNT_LEN) and the keeper path (fewer than
+        // 16 bytes for the price/observed_at layout).
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        assert_eq!(
+            PythPriceFeed::from_account_data(&[0u8; 15], NOW, oracle_params()).unwrap_err(),
+            EscrowError::InvalidOracleAccount
+        );
+        let short_pyth = oracle_pyth_account(
+            -8,
+            150_000_000,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        assert_eq!(
+            PythPriceFeed::from_account_data(&short_pyth[..239], NOW, oracle_params())
+                .unwrap_err(),
+            EscrowError::InvalidOracleAccount
+        );
+        let mut bad_magic = oracle_pyth_account(
+            -8,
+            150_000_000,
+            1_000_000,
+            PYTH_STATUS_TRADING,
+            NOW as i64 - 10,
+        );
+        bad_magic[0..4].copy_from_slice(&0xdeadbeefu32.to_le_bytes());
+        assert_eq!(
+            PythPriceFeed::from_account_data(&bad_magic, NOW, oracle_params()).unwrap_err(),
+            EscrowError::InvalidOracleAccount
+        );
+        assert_eq!(EscrowError::InvalidOracleAccount.code(), 279);
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_deadman_gates_still_enforced() {
+        // AV-536: the settled path inherits the dead-man's own
+        // gates in front of the rate gate — neither party may claim
+        // unless they are the configured heir, the window must
+        // have lapsed, and an unconfigured switch reports the
+        // config error. The gates run before the rate sanity, so a
+        // stranger with a zero rate is Unauthorized (not
+        // SettlementRateInvalid) and a premature heir with a zero
+        // rate is DeadmanNotElapsed. The shared settlement still
+        // refuses a paused escrow (Paused) and a Disputed escrow
+        // (InvalidStateTransition — arbitration in flight
+        // adjudicates the heir's claim).
+        const NOW: u64 = SETTLED_DEADMAN_CLAIM_AT;
+        const ARBITER: [u8; 32] = [0xA8; 32];
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = oracle_rate(150_000_000);
+        let zero = SettlementRate {
+            numerator: 0,
+            denominator: 10u64.pow(ORACLE_QUOTE_DECIMALS),
+        };
+        // The dead-man's gates run before the rate sanity.
+        let (mut e, _, _) = settlement_rate_deadman_escrow();
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle(MALLORY, NOW, zero),
+            Err(EscrowError::Unauthorized)
+        );
+        // Neither party may claim unless they are the heir.
+        for caller in [init, tak, MALLORY] {
+            let (mut e, _, _) = settlement_rate_deadman_escrow();
+            assert_eq!(
+                e.claim_deadman_with_settlement_rate_oracle(caller, NOW, rate),
+                Err(EscrowError::Unauthorized),
+                "caller {caller:?}"
+            );
+            assert_eq!(e.state(), EscrowState::Funded);
+            assert_eq!(e.released_amount(), 0);
+        }
+        // One second early is DeadmanNotElapsed — even under a
+        // zero rate, because the inactivity gate runs before the
+        // rate sanity.
+        let (mut e, _, _) = settlement_rate_deadman_escrow();
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW - 1, zero),
+            Err(EscrowError::DeadmanNotElapsed)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        // Exactly at the threshold counts as elapsed (the AV-109
+        // convention) and settles in full.
+        let (mut e, _, _) = settlement_rate_deadman_escrow();
+        let settled = e
+            .claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, rate)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        // An unconfigured switch is a config error, not an auth
+        // error — checked before the caller, exactly like
+        // `claim_deadman`.
+        let mut plain = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        plain.fund(init, SETTLED_DEADMAN_FUND_AT).unwrap();
+        assert_eq!(
+            plain.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, zero),
+            Err(EscrowError::InvalidDeadmanConfig)
+        );
+        assert_eq!(EscrowError::InvalidDeadmanConfig.code(), 168);
+        assert_eq!(plain.state(), EscrowState::Funded);
+        // Paused: the rate gate runs first (a zero rate is
+        // SettlementRateInvalid), then the shared settlement
+        // reports the pause.
+        let mut paused = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_pause_authority(init)
+            .unwrap()
+            .with_deadman_switch(SETTLED_DEADMAN_INACTIVITY, SETTLED_DEADMAN_HEIR)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        paused.fund(init, SETTLED_DEADMAN_FUND_AT).unwrap();
+        paused.pause(init, None).unwrap();
+        assert_eq!(
+            paused.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, zero),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(
+            paused.claim_deadman_with_settlement_rate_oracle(SETTLED_DEADMAN_HEIR, NOW, rate),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(EscrowError::Paused.code(), 124);
+        assert_eq!(paused.released_amount(), 0);
+        // Disputed: arbitration in flight adjudicates the heir's
+        // claim — the shared settlement reports the state. The
+        // escalation stamps the activity clock, so the claim runs
+        // one inactivity window after the escalation, when the
+        // gate has lapsed again.
+        let mut disputed = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_arbiter(ARBITER)
+            .unwrap()
+            .with_deadman_switch(SETTLED_DEADMAN_INACTIVITY, SETTLED_DEADMAN_HEIR)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        disputed.fund(init, SETTLED_DEADMAN_FUND_AT).unwrap();
+        disputed
+            .escalate(init, NOW, disputed.remaining_amount(), None, None, 0)
+            .unwrap();
+        assert_eq!(disputed.state(), EscrowState::Disputed);
+        assert_eq!(
+            disputed.claim_deadman_with_settlement_rate_oracle(
+                SETTLED_DEADMAN_HEIR,
+                NOW + SETTLED_DEADMAN_INACTIVITY,
+                rate
+            ),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+        assert_eq!(disputed.released_amount(), 0);
     }
 
     // AV-531: the settled-interest test escrow — the AV-525
@@ -80878,7 +81530,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 269, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 270, "no new IDL instruction");
     }
 
     #[test]
@@ -120991,6 +121643,24 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"claim_deadman_with_settlement_rate"));
+    }
+
+    #[test]
+    fn claim_deadman_with_settlement_rate_oracle_instruction_discriminator_is_pinned() {
+        // AV-536. IDL:
+        // sha256("global:claim_deadman_with_settlement_rate_oracle")[..8] —
+        // the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("claim_deadman_with_settlement_rate_oracle"),
+            [154, 189, 187, 101, 58, 194, 8, 239]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"claim_deadman_with_settlement_rate_oracle"));
     }
 
     #[test]

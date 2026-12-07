@@ -1251,6 +1251,12 @@
       ]
     },
     {
+      "name": "claim_deadman_with_settlement_rate_oracle",
+      "discriminator": [154, 189, 187, 101, 58, 194, 8, 239],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "rotate_deadman_heir",
       "discriminator": [4, 156, 195, 195, 58, 126, 14, 94],
       "accounts": [],

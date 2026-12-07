@@ -3040,6 +3040,83 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
+    /// Claim the remaining locked funds via the dead-man's switch in
+    /// the settlement mint at a live on-chain oracle rate (AV-536 —
+    /// the program side of the
+    /// `Escrow::claim_deadman_with_settlement_rate_oracle` pure logic:
+    /// the AV-109 dead-man's gates in front of the AV-533 rate gate,
+    /// in front of the AV-109 deadman settlement). Only the configured
+    /// heir may call this; the heir signs the transaction (the heir
+    /// is not required to be either party — the orthogonality point
+    /// with `cancel_expired`). No attestation is signed here at all
+    /// — the rate comes from the oracle account, which travels as
+    /// the first remaining account and is decoded by
+    /// `read_oracle_settlement_rate` (a Pyth price account, or the
+    /// keeper 16-byte quote layout) — a missing or short account
+    /// is `InvalidOracleAccount` (code 279), a stale quote is
+    /// `OraclePriceStale` (code 280), a zero price or over-wide
+    /// confidence is `OraclePriceUnreliable` (code 281); the decode
+    /// fails closed before any settlement runs. `now` reads the clock
+    /// sysvar (AV-27), so the heir cannot fast-forward the quote's
+    /// freshness or the inactivity window. The dead-man's gates run
+    /// before the rate gate (a stranger's pull is `Unauthorized` and
+    /// a premature pull is `DeadmanNotElapsed`, whatever the oracle
+    /// says); the unbound settlement mint is
+    /// `SettlementMintNotBound` first inside the rate gate. The
+    /// TWAP/price-gated claim wrappers do not apply here — the
+    /// oracle rate IS the price input, so no separate gate runs (the
+    /// AV-528 precedent). Returns `(heir_payout, fee, penalty)` —
+    /// the settle-unit heir payout plus fee and penalty legs that
+    /// are always zero on this path (`claim_deadman` charges no
+    /// protocol fee and prices no late-delivery penalty leg). Emits
+    /// `DeadmanClaimed` (no new event kind) with the settle-unit
+    /// payout in the refund leg — the Cancelled shape, exactly like
+    /// `claim_deadman`.
+    pub fn claim_deadman_with_settlement_rate_oracle(
+        ctx: Context<ClaimDeadmanWithSettlementRateOracle>,
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let from = escrow.state() as u8;
+        // AV-536: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let settled = escrow
+            .claim_deadman_with_settlement_rate_oracle(
+                ctx.accounts.heir.key().to_bytes(),
+                now,
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-18: `now` doubles as the event's `at`; `refund`
+        // carries the settle-unit heir payout (the Cancelled shape
+        // — the heir is the refund sink here, not the initializer);
+        // `caller` is the heir. The fee and penalty legs are always
+        // zero on this path, so they ride the return tuple only (no
+        // transfer to size).
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::DeadmanClaimed,
+            from,
+            escrow.state() as u8,
+            0,
+            0,
+            settled.payout,
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(ctx.accounts.heir.key()),
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Rotate the dead-man's switch heir by dual-signed governance
     /// (AV-380; mirrors `Escrow::rotate_deadman_heir`). Both the
     /// initializer and the taker must sign — the heir itself does not
@@ -17702,6 +17779,36 @@ pub struct ClaimDeadmanWithSettlementRate<'info> {
     pub heir: Signer<'info>,
     /// CHECK: Solana clock sysvar, read for the inactivity gate and
     /// the quote's expiry (never an instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build funds the heir's transfer from the vault's holdings;
+    /// unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-536: accounts for `claim_deadman_with_settlement_rate_oracle` —
+/// the oracle-rated settled dead-man's claim. Mirrors
+/// `ClaimDeadman` exactly (vault / heir / clock /
+/// vault_token_account): only the configured heir may pull the
+/// inactivity reclaim, and the state machine rejects anyone else
+/// with `Unauthorized`. No attestation is signed here, so no
+/// initializer or taker account is needed — the rate comes from
+/// the oracle account, which travels as the first remaining
+/// account (the `read_oracle_quote` convention, decoded by
+/// `read_oracle_settlement_rate`), never as a named account.
+/// Only the heir signs; `now` comes from the clock sysvar.
+#[derive(Accounts)]
+pub struct ClaimDeadmanWithSettlementRateOracle<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// The configured heir — the only key
+    /// `claim_deadman_with_settlement_rate_oracle` accepts
+    /// (`Unauthorized` otherwise); the state machine pins it against
+    /// the vault's declared heir. The heir is not required to be
+    /// either party.
+    pub heir: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the inactivity gate and
+    /// the quote's freshness (never an instruction param).
     pub clock: AccountInfo<'info>,
     /// CHECK: the vault's SPL token account (see `Release`). The real
     /// build funds the heir's transfer from the vault's holdings;

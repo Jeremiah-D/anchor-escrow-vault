@@ -10105,6 +10105,82 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Claim the remaining locked funds via the dead-man's switch in
+    /// the settlement mint at a live on-chain oracle rate (mirrors
+    /// [`Escrow::claim_deadman_with_settlement_rate_oracle`], AV-536
+    /// — the program side of the oracle-rated settled deadman claim:
+    /// the AV-109 dead-man's gates in front of the AV-533 rate gate,
+    /// in front of the AV-109 deadman settlement). Emits
+    /// `DeadmanClaimed` with the settle-unit heir payout in
+    /// `amounts.refund` — the Cancelled shape, exactly like plain
+    /// `claim_deadman` — so the settled deadman claim is a deadman
+    /// claim, not a new accounting path: the funded counters stay
+    /// funded-unit (`released` is untouched by the refund-family
+    /// unwind), and the fee and penalty legs are always zero on
+    /// this path (claim_deadman charges no fee and prices no
+    /// late-delivery penalty leg). Returns the [`SettledRelease`]
+    /// — the heir payout in settlement-mint units. `at` is both
+    /// the event timestamp and the state machine's `now` (AV-27
+    /// timelock gate); `rate` is the oracle price already decoded
+    /// and validated by the handler (`SettlementRate { numerator:
+    /// oracle_price, denominator: 10^8 }` — the price quotes
+    /// settle-mint units per funded-mint unit at 8 decimals). A
+    /// failed rate emits nothing and moves nothing.
+    pub fn claim_deadman_with_settlement_rate_oracle(
+        &mut self,
+        heir: [u8; 32],
+        now: u64,
+        rate: crate::SettlementRate,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .claim_deadman_with_settlement_rate_oracle(heir, at, rate);
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit heir payout rides the `DeadmanClaimed`
+        // event's refund leg exactly like the funded-unit remainder
+        // rides plain `claim_deadman`'s (the program layer's
+        // `emit_transition` shape). It saturates rather than wraps:
+        // the payout leg is a floored conversion that saturates at
+        // u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the refund saturates
+        // with it.
+        self.push_event(
+            EscrowEventKind::DeadmanClaimed,
+            from,
+            self.inner.state(),
+            EventAmounts::refund(settled.payout),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(heir),
+        );
+        // AV-182: the memo note pins the heir's payout — in settle
+        // units here, like the event above. The deadman path is a
+        // refund-family unwind, so the note rides the Cancel
+        // transition (there is no Deadman memo variant); the
+        // funded-unit remainder is preserved for audit like
+        // `cancel`'s.
+        self.stamp_memo(MemoTransition::Cancel, settled.payout);
+        Ok(settled)
+    }
+
     /// Pull one claimant's share of the locked funds in the
     /// settlement mint at a dual-signed rate (mirrors
     /// [`Escrow::claim_share_with_settlement_rate`], AV-532 —
