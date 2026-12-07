@@ -825,6 +825,105 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
+    /// Release a slice of a milestone's tranche to the taker in the
+    /// settlement mint at a live on-chain oracle price (AV-538 — the
+    /// program side of the
+    /// `Escrow::release_milestone_partial_with_settlement_rate_oracle`
+    /// pure logic: the AV-537 oracle-rated settled milestone release
+    /// sliced by the AV-229 partial rule). The initializer signs (or
+    /// their RELEASE-scoped operator, AV-104); no attestation is
+    /// signed — the rate comes from the oracle account, which travels
+    /// as the first remaining account (the `read_oracle_quote`
+    /// convention) and is decoded by `read_oracle_settlement_rate`
+    /// (a Pyth price account, or the keeper 16-byte quote layout for
+    /// Switchboard/keeper-fed quotes). The oracle price is
+    /// interpreted as settle-mint units per funded-mint unit at
+    /// 8-decimal fixed point (`ORACLE_QUOTE_DECIMALS`), so the rate
+    /// is `SettlementRate { numerator: oracle_price, denominator:
+    /// 10^8 }`. `now` reads the clock sysvar (AV-27), so the
+    /// initializer cannot fast-forward the quote's freshness; the slot
+    /// timelock reads the clock sysvar's slot exactly like
+    /// `release_milestone` (AV-116). `amount` is the slice's
+    /// funded-unit gross — `> 0` and `<=` the tranche's unclaimed
+    /// remainder (`ReleaseExceedsLocked` otherwise, judged inside
+    /// the shared settlement). The slice settles exactly like
+    /// `release_milestone_partial` and the legs convert exactly like
+    /// `release_milestone_with_settlement_rate_oracle`. Returns
+    /// `(taker_payout, fee, penalty)` — the three settle-unit legs
+    /// (the AV-191 referral share rides inside the fee leg; the
+    /// penalty leg carries the AV-206 late penalty plus the AV-216
+    /// delivery penalty priced on this slice's amount only). Emits
+    /// `MilestonePartiallyClaimed` (no new event kind — the partial
+    /// family keeps its partial event, the AV-229 precedent; a slice
+    /// is not a tranche release, so it never emits
+    /// `MilestoneReleased`) with the settle-unit gross in
+    /// `payout + fee`.
+    pub fn release_milestone_partial_with_settlement_rate_oracle(
+        ctx: Context<ReleaseMilestonePartialWithSettlementRateOracle>,
+        index: u8,
+        amount: u64,
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar — never
+        // an instruction param, so the initializer cannot fast-forward
+        // the quote's freshness (and the slot lock with it).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as `release_milestone`.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-538: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let settled = escrow
+            .release_milestone_partial_with_settlement_rate_oracle(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                index,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
+        // AV-18: `settled.payout + settled.fee` is the settle-unit gross;
+        // the tranche stays unsettled until the slices sum to it. The
+        // gross saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological rate
+        // (see `SettlementRate::convert`), so the event gross saturates
+        // with it. The penalty leg rides the return tuple (and the
+        // funded-unit `penalty_paid` counter) — the
+        // `MilestonePartiallyClaimed` event carries the gross + fee
+        // shape like `release_milestone_partial`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::MilestonePartiallyClaimed,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Gasless release via the initializer's off-chain Ed25519 intent
     /// (AV-123 — the Solana meta-transaction pattern, payment fintech:
     /// the paymaster model). The relayer (`ctx.accounts.relayer`,
@@ -16791,6 +16890,36 @@ pub struct ReleaseMilestoneWithSettlementRateOracle<'info> {
     /// Only the initializer drives oracle-rated milestone releases (or
     /// their RELEASE-scoped operator, AV-104); the state machine
     /// enforces the scoped-authority gate.
+    pub initializer: Signer<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-538: accounts for
+/// `release_milestone_partial_with_settlement_rate_oracle` — the
+/// oracle-rated settled milestone partial release. Mirrors
+/// `ReleaseMilestoneWithSettlementRateOracle` plus the slice amount:
+/// no attestation is signed here, so no taker account is needed —
+/// the rate comes from the oracle account, which travels as the
+/// first remaining account (the `read_oracle_quote` convention,
+/// decoded by `read_oracle_settlement_rate`), never as a named
+/// account. `index` and `amount` ride as instruction params (see
+/// the handler).
+#[derive(Accounts)]
+pub struct ReleaseMilestonePartialWithSettlementRateOracle<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives oracle-rated milestone partial
+    /// releases (or their RELEASE-scoped operator, AV-104); the
+    /// state machine enforces the scoped-authority gate.
     pub initializer: Signer<'info>,
     /// CHECK: explicit payout destination (AV-49; see `Release`). The
     /// state machine enforces the payout policy on it.

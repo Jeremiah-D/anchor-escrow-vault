@@ -146,6 +146,15 @@
       ]
     },
     {
+      "name": "release_milestone_partial_with_settlement_rate_oracle",
+      "discriminator": [35, 80, 214, 103, 154, 110, 6, 228],
+      "accounts": [],
+      "args": [
+        {"name": "index", "type": "u8"},
+        {"name": "amount", "type": "u64"}
+      ]
+    },
+    {
       "name": "release_via_intent",
       "discriminator": [158, 25, 49, 55, 26, 145, 15, 117],
       "accounts": [],
