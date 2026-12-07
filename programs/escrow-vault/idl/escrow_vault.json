@@ -138,6 +138,14 @@
       ]
     },
     {
+      "name": "release_milestone_with_settlement_rate_oracle",
+      "discriminator": [170, 252, 31, 88, 185, 2, 237, 222],
+      "accounts": [],
+      "args": [
+        {"name": "index", "type": "u8"}
+      ]
+    },
+    {
       "name": "release_via_intent",
       "discriminator": [158, 25, 49, 55, 26, 145, 15, 117],
       "accounts": [],
