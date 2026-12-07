@@ -6887,6 +6887,135 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Release a slice of a milestone's tranche in the settlement
+    /// mint at a dual-signed rate (mirrors
+    /// [`Escrow::release_milestone_partial_with_settlement_rate`],
+    /// AV-539 — the program side of the attested settled milestone
+    /// partial release). Emits `MilestonePartiallyClaimed` with the
+    /// settle-unit gross (`payout + fee`) in `amounts.payout` — the
+    /// partial event, not the `MilestoneReleased` of AV-537's
+    /// whole-tranche oracle release and not the `Released` of
+    /// AV-527's whole-tranche attested release (a slice is not a
+    /// tranche release, so it never emits either; the AV-538
+    /// precedent — the partial family keeps its partial event in
+    /// all three rate variants, and the plain `release_milestone_partial`
+    /// emits the same event in funded units). The funded counters
+    /// (`released`, `penalty_paid`) still move in funded units,
+    /// the per-tranche ledger records the funded slice, and the
+    /// penalty leg is observable via the `penalty_paid` counter
+    /// like the plain settled path. Returns the [`SettledRelease`]
+    /// — the taker payout, the protocol fee leg, and the late
+    /// penalty leg, each in settlement-mint units. `at` is both the
+    /// event timestamp and the state machine's `now` (AV-27
+    /// timelock gate); `vault` is the vault account key the
+    /// milestone attestation was minted for (the handler asserts it
+    /// equals the wrapped vault's key — the cross-vault replay
+    /// binding). A failed attestation emits nothing and moves
+    /// nothing. AV-225: a slice claimed past its deadline emits
+    /// `MilestoneClaimExpired` instead, mirroring
+    /// [`IndexedEscrow::release_milestone_partial`] — the refund
+    /// carries the tranche's unclaimed remainder (the
+    /// already-claimed slices stay paid).
+    pub fn release_milestone_partial_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        vault: [u8; 32],
+        milestone_attestation: &crate::MilestoneAttestation,
+        rate_attestation: &crate::SettlementRateAttestation,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        // The unclaimed remainder is fixed by the plan and the
+        // ledger; read it before the call so the expiry path can
+        // audit it. A successful slice implies a configured plan
+        // and an in-range index, so the fallback is unreachable
+        // on the event path.
+        let remaining = self
+            .inner
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let result = self.inner.release_milestone_partial_with_settlement_rate(
+            authority,
+            at,
+            index,
+            amount,
+            mint,
+            payout_to,
+            vault,
+            milestone_attestation,
+            rate_attestation,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(EscrowError::MilestoneClaimExpired) => {
+                // AV-225 / AV-229: the inner call already returned
+                // the remainder to refund (skipped bit + `skipped`
+                // counter), so this is a real state move, not a
+                // plain refusal — the auto-recovery stays consumed
+                // like on success, and the expiry is audited
+                // before the error is reported.
+                self.emit_auto_unpause(pause_state, at, auto_unpaused);
+                let state = self.inner.state();
+                self.push_event(
+                    EscrowEventKind::MilestoneClaimExpired,
+                    state,
+                    state,
+                    EventAmounts::refund(remaining),
+                    at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(authority),
+                );
+                if let Some(last) = self.events.last_mut() {
+                    last.milestone_claim_expired = Some(index);
+                }
+                return self.map_reentrant(Err(EscrowError::MilestoneClaimExpired), at);
+            }
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `MilestonePartiallyClaimed`
+        // event exactly like the funded-unit gross rides
+        // `release_milestone_partial`'s. It saturates rather than
+        // wraps: each leg is a floored conversion that saturates at
+        // u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the event gross saturates
+        // with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::MilestonePartiallyClaimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount — in
+        // settle units here, like the event above (the funded-unit
+        // gross is the slice, recorded in `released`).
+        self.stamp_memo(MemoTransition::Release, gross);
+        Ok(settled)
+    }
+
     /// Release `amount` in the settlement mint at a live on-chain
     /// oracle rate (mirrors
     /// [`Escrow::release_with_settlement_rate_oracle`], AV-528 —

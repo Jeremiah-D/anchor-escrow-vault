@@ -924,6 +924,160 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
+    /// Release a slice of a milestone's tranche to the taker in the
+    /// settlement mint at a dual-signed rate (AV-539 — the program
+    /// side of the
+    /// `Escrow::release_milestone_partial_with_settlement_rate` pure
+    /// logic: the AV-527 attested settled milestone release sliced
+    /// by the AV-229 partial rule). The initializer signs (or their
+    /// RELEASE-scoped operator, AV-104); the taker does not sign
+    /// the transaction — the "dual" signing lives in the rate
+    /// attestation itself, one Ed25519 signature from each party
+    /// over the canonical quote message
+    /// (`settlement_rate_message`), verified by the state machine
+    /// against the escrow's live parties — and the verifier does
+    /// not sign either, the milestone attestation signature is its
+    /// authorization. The milestone attestation's five fields
+    /// (`vault`, `milestone_index`, `tranche_hash`,
+    /// `milestone_expires_at`, `signature`) and the rate quote's
+    /// six fields (`settle_mint`, `numerator`, `denominator`,
+    /// `rate_expires_at`, `initializer_signature`,
+    /// `taker_signature`) ride as discrete instruction params
+    /// (neither attestation struct carries an AnchorSerialize
+    /// derive, the release_with_credential precedent; the two
+    /// expiries ride as distinct params so each deadline is
+    /// checked against its own attestation). The attestation's
+    /// `vault` must equal the vault account's own key (the
+    /// cross-vault replay binding). `now` reads the clock sysvar
+    /// (AV-27), so the initializer cannot fast-forward either
+    /// attestation's expiry; the slot timelock reads the clock
+    /// sysvar's slot exactly like `release_milestone` (AV-116).
+    /// `amount` is the slice's funded-unit gross — `> 0` and `<=`
+    /// the tranche's unclaimed remainder (`ReleaseExceedsLocked`
+    /// otherwise, judged inside the shared settlement). The same
+    /// milestone attestation covers every slice of its tranche (the
+    /// tranche hash binds the plan's full amount and the attestation
+    /// verify is stateless — only the released-bit replay check is
+    /// one-shot). The slice settles exactly like
+    /// `release_milestone_partial` and the legs convert exactly like
+    /// `release_milestone_with_settlement_rate`. Returns
+    /// `(taker_payout, fee, penalty)` — the three settle-unit legs
+    /// (the AV-191 referral share rides inside the fee leg; the
+    /// penalty leg carries the AV-206 late penalty plus the AV-216
+    /// delivery penalty priced on this slice's amount only). Emits
+    /// `MilestonePartiallyClaimed` (no new event kind — the partial
+    /// family keeps its partial event, the AV-538 precedent; a slice
+    /// is not a tranche release, so it never emits
+    /// `MilestoneReleased` or `Released`) with the settle-unit
+    /// gross in `payout + fee`.
+    pub fn release_milestone_partial_with_settlement_rate(
+        ctx: Context<ReleaseMilestonePartialWithSettlementRate>,
+        index: u8,
+        amount: u64,
+        vault: Pubkey,
+        milestone_index: u64,
+        tranche_hash: [u8; 32],
+        milestone_expires_at: u64,
+        signature: [u8; 64],
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        rate_expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar — never
+        // an instruction param, so the initializer cannot fast-forward
+        // either attestation's expiry (and the slot lock with it).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as `release_milestone`.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-539: the milestone attestation binds to the vault
+        // account's own key — the pure logic recomputes the tranche
+        // hash from the vault, so an attestation minted for another
+        // vault must never settle this vault's milestone. A
+        // mismatched vault param is MilestoneAttestationInvalid,
+        // the same refusal the pure logic's binding check returns
+        // (the AV-524 handler precedent).
+        let vault_key = ctx.accounts.vault.key();
+        if vault != vault_key {
+            return Err(escrow_error(
+                escrow_state::EscrowError::MilestoneAttestationInvalid,
+            ));
+        }
+        // AV-539: both attestations ride as discrete instruction
+        // params (the release_with_credential precedent: neither
+        // attestation struct carries an AnchorSerialize derive, so
+        // the whole structs are never params). The signatures are
+        // verified by the state machine — the milestone signature
+        // against the bound verifier key, the rate signatures
+        // against the escrow's live initializer and taker — so an
+        // attestation signed by anyone else settles nothing.
+        let milestone_attestation = escrow_state::MilestoneAttestation {
+            vault: vault.to_bytes(),
+            milestone_index,
+            tranche_hash,
+            expires_at: milestone_expires_at,
+            signature,
+        };
+        let rate_attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at: rate_expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        let settled = escrow
+            .release_milestone_partial_with_settlement_rate(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                index,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                vault_key.to_bytes(),
+                &milestone_attestation,
+                &rate_attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
+        // AV-18: `settled.payout + settled.fee` is the settle-unit gross;
+        // the tranche stays unsettled until the slices sum to it. The
+        // gross saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological rate
+        // (see `SettlementRate::convert`), so the event gross saturates
+        // with it. The penalty leg rides the return tuple (and the
+        // funded-unit `penalty_paid` counter) — the
+        // `MilestonePartiallyClaimed` event carries the gross + fee
+        // shape like `release_milestone_partial`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::MilestonePartiallyClaimed,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Gasless release via the initializer's off-chain Ed25519 intent
     /// (AV-123 — the Solana meta-transaction pattern, payment fintech:
     /// the paymaster model). The relayer (`ctx.accounts.relayer`,
@@ -16921,6 +17075,44 @@ pub struct ReleaseMilestonePartialWithSettlementRateOracle<'info> {
     /// releases (or their RELEASE-scoped operator, AV-104); the
     /// state machine enforces the scoped-authority gate.
     pub initializer: Signer<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-539: accounts for
+/// `release_milestone_partial_with_settlement_rate` — the attested
+/// settled milestone partial release. Mirrors
+/// `ReleaseMilestoneWithSettlementRate` plus the slice amount: the
+/// taker itself is deliberately *not* a signer — the rate
+/// attestation's two Ed25519 signatures (initializer + taker over
+/// the canonical quote message) are its authorization, and the
+/// verifier itself is deliberately *not* an account — the milestone
+/// attestation's Ed25519 signature is its authorization, so a
+/// verifier service that cannot sign on chain never blocks the
+/// release; both attestations' fields ride as discrete instruction
+/// params (see the handler). `index` and `amount` ride as
+/// instruction params alongside the two attestations' fields.
+#[derive(Accounts)]
+pub struct ReleaseMilestonePartialWithSettlementRate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives attested settled milestone partial
+    /// releases (or their RELEASE-scoped operator, AV-104); the
+    /// state machine enforces the scoped-authority gate.
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the tranche; receives the funds. The
+    /// rate attestation's taker signature must verify against the
+    /// escrow's taker (checked by the state machine,
+    /// `SettlementRateInvalid` otherwise).
+    pub taker: AccountInfo<'info>,
     /// CHECK: explicit payout destination (AV-49; see `Release`). The
     /// state machine enforces the payout policy on it.
     pub payout_to: AccountInfo<'info>,
