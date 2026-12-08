@@ -213,6 +213,16 @@
       ]
     },
     {
+      "name": "release_split_with_settlement_rate_oracle",
+      "discriminator": [74, 209, 219, 230, 4, 50, 98, 96],
+      "accounts": [],
+      "args": [
+        {"name": "amount", "type": "u64"},
+        {"name": "recipients", "type": {"vec": "publicKey"}},
+        {"name": "bps", "type": {"vec": "u16"}}
+      ]
+    },
+    {
       "name": "release_via_cpi",
       "discriminator": [25, 119, 163, 178, 107, 93, 139, 68],
       "accounts": [],
