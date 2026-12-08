@@ -168,6 +168,34 @@ pub struct SettledRelease {
     pub settle_mint: [u8; 32],
 }
 
+/// The settled split release's sizing (AV-540): the multi-recipient
+/// counterpart of [`SettledRelease`] — every leg in settlement-mint
+/// units, converted from the funded-unit settlement the
+/// `release_split` guard chain produced. `legs` are the per-recipient
+/// net shares in table order (each converted from its funded-unit
+/// net leg at the verified rate with floor rounding, see
+/// [`SettlementRate::convert`]), `fee` the protocol fee leg (charged
+/// once on the gross, AV-17, converted like the rest), `penalty`
+/// the late-delivery penalty leg. `release_split` prices no
+/// late-delivery penalty (unlike `release`, whose `release_impl`
+/// banks it into `penalty_paid`), so the penalty leg is the
+/// `penalty_paid` delta across the shared settlement — zero on this
+/// path, carried for shape parity with [`SettledRelease`] so the
+/// three-leg return stays uniform across the settled family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledSplitRelease {
+    /// The per-recipient net shares, in settlement-mint units, in
+    /// table order.
+    pub legs: Vec<([u8; 32], u64)>,
+    /// The protocol fee leg, in settlement-mint units.
+    pub fee: u64,
+    /// The late-delivery penalty leg, in settlement-mint units
+    /// (zero on the split path — see above).
+    pub penalty: u64,
+    /// The settlement mint these legs are denominated in.
+    pub settle_mint: [u8; 32],
+}
+
 /// Verify one settlement-rate attestation (AV-217) against the
 /// escrow's live bindings. `settlement_mint` is the mint the
 /// escrow bound via `with_settlement_mint`, `initializer` /

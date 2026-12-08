@@ -197,6 +197,22 @@
       ]
     },
     {
+      "name": "release_split_with_settlement_rate",
+      "discriminator": [116, 233, 127, 45, 207, 130, 166, 171],
+      "accounts": [],
+      "args": [
+        {"name": "amount", "type": "u64"},
+        {"name": "recipients", "type": {"vec": "publicKey"}},
+        {"name": "bps", "type": {"vec": "u16"}},
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "release_via_cpi",
       "discriminator": [25, 119, 163, 178, 107, 93, 139, 68],
       "accounts": [],

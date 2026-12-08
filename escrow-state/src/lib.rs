@@ -331,7 +331,8 @@ pub use delivery_deadline::{
 mod settlement_mint;
 pub use settlement_mint::{
     settlement_rate_message, verify_settlement_rate, SettledRelease,
-    SettlementRate, SettlementRateAttestation, SETTLEMENT_RATE_DOMAIN,
+    SettledSplitRelease, SettlementRate, SettlementRateAttestation,
+    SETTLEMENT_RATE_DOMAIN,
 };
 
 // AV-218: settlement-mint allowlist — the opt-in list of
@@ -16818,6 +16819,116 @@ let fee = self.charge_protocol_fee(amount)?;
         }
         self.touch_deadman_clock(now);
         Ok((legs, fee))
+    }
+
+    /// Release `amount` split across several recipients by basis-point
+    /// weights, in the settlement mint at a dual-signed rate (AV-540
+    /// — Solana / payment fintech: the AV-93 multi-party payout —
+    /// a revenue share, a creator royalty split, a payroll run —
+    /// settled in the settlement mint at the parties' agreed quote
+    /// instead of the funded mint, so the split table and the payout
+    /// currency stay in one transition).
+    ///
+    /// The check order is the AV-525 / AV-539 rate gate in front of
+    /// the shared [`Escrow::release_split`] settlement: the settlement
+    /// mint must be bound ([`EscrowError::SettlementMintNotBound`],
+    /// code 346, checked first — an unbound escrow has no
+    /// denomination to settle in, so there is nothing to quote), then
+    /// the live allowlist gates the attestation's mint
+    /// ([`EscrowError::SettlementMintNotAllowlisted`], code 350, a
+    /// policy refusal before any rate verification, even when the
+    /// quote is perfectly signed), then [`verify_settlement_rate`]
+    /// (expiry first — [`EscrowError::SettlementRateExpired`], code
+    /// 348 — then the mint binding and the zero denominator, then
+    /// both signatures — [`EscrowError::SettlementRateInvalid`], code
+    /// 347), then the shared settlement (pause, reentrancy,
+    /// initializer authority, `Funded` state, the AV-105 swap-link
+    /// refusal, the AV-16 funded-mint binding, the share-table shape
+    /// — empty / oversized / zero address / zero weight / weight sum
+    /// != 10_000 is [`EscrowError::InvalidReleaseSplit`], code 150 —
+    /// the per-recipient AV-49 payout policy, the milestone /
+    /// subscription / quorum / timelock gates, then the amount math).
+    /// A failed rate settles nothing and charges no fee, because
+    /// every check above runs before `release_split` touches any
+    /// balance.
+    ///
+    /// Returns [`SettledSplitRelease`]: the per-recipient net legs,
+    /// each converted from its funded-unit net leg at the verified
+    /// rate with floor rounding (see [`SettlementRate::convert`]) —
+    /// the bps-floor dust already landed on the first recipient in
+    /// funded units before conversion, so the settle-unit legs keep
+    /// the funded-unit table order — the protocol fee leg (charged
+    /// once on the gross, AV-17, converted like the rest; the AV-191
+    /// referral share rides inside it), and the late-delivery penalty
+    /// leg. The penalty leg is read off the `penalty_paid` counter
+    /// across the call (the AV-527 / AV-539 precedent): `release_split`
+    /// prices no late-delivery penalty — unlike `release`, whose
+    /// `release_impl` banks it — so the delta is zero on this path
+    /// and the leg is carried for shape parity with
+    /// [`SettledRelease`]. The funded counters (`released`,
+    /// `penalty_paid`) still move in funded units: `released`
+    /// accumulates the funded-unit gross, so funded-unit conservation
+    /// remains the audited identity and the settle-unit legs are
+    /// transfer sizings. The rate quote is reusable within its
+    /// validity window and is re-verified on every call.
+    ///
+    /// Orthogonal to [`Escrow::release_split`] (that settles the same
+    /// split in funded units; this one redenominates it), to
+    /// [`Escrow::release_with_settlement_rate`] (that settles a
+    /// single-recipient release at the same rate source), and to the
+    /// oracle variant (AV-541, the same split at a live on-chain
+    /// oracle price instead of a dual-signed quote).
+    pub fn release_split_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        shares: &[([u8; 32], u16)],
+        attestation: &SettlementRateAttestation,
+    ) -> Result<SettledSplitRelease, EscrowError> {
+        // AV-525 first: the settlement-mint gate runs before any rate
+        // verification or conversion pricing — an unbound escrow has
+        // no denomination to settle in, so there is nothing to quote,
+        // and a non-allowlisted mint is a policy refusal, not a quote
+        // problem, so it fails before signatures are checked.
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &attestation.settle_mint,
+        )?;
+        let rate = verify_settlement_rate(
+            settle_mint,
+            self.initializer,
+            self.taker,
+            attestation,
+            now,
+        )?;
+        // The shared settlement: the split settles exactly like
+        // `release_split`, in funded units. The penalty leg is read
+        // off the `penalty_paid` counter across the call (the AV-527
+        // / AV-539 precedent): `release_split` prices no
+        // late-delivery penalty — it never calls
+        // `late_delivery_penalty` and never writes `penalty_paid`,
+        // unlike `release_impl` — so the delta is zero on this path
+        // and the leg is carried for shape parity; the counter can
+        // only ever grow across the call, so the subtraction cannot
+        // underflow.
+        let penalty_paid_before = self.penalty_paid;
+        let (legs_funded, fee_funded) =
+            self.release_split(authority, now, amount, mint, shares)?;
+        let penalty_funded = self.penalty_paid - penalty_paid_before;
+        Ok(SettledSplitRelease {
+            legs: legs_funded
+                .into_iter()
+                .map(|(recipient, leg)| (recipient, rate.convert(leg)))
+                .collect(),
+            fee: rate.convert(fee_funded),
+            penalty: rate.convert(penalty_funded),
+            settle_mint,
+        })
     }
 
     /// Release the full lockup across the initializer-declared
@@ -40974,6 +41085,70 @@ pub(crate) mod anchor_idl_tests {
                             ride the event's release_split field)",
         },
         InstructionSpec {
+            // AV-540: the attested settled split release — the
+            // program-level entry point for the
+            // `release_split_with_settlement_rate` pure logic (the
+            // AV-93 multi-recipient split settled in the settlement
+            // mint at a dual-signed quote, the AV-525 rate gate in
+            // front of the AV-93 shared settlement).
+            // IDL: discriminator =
+            // sha256("global:release_split_with_settlement_rate")[..8]
+            // = [116, 233, 127, 45, 207, 130, 166, 171] — the Anchor
+            // instruction discriminator for the
+            // release_split_with_settlement_rate handler (pinned by
+            // the discriminator test below).
+            name: "release_split_with_settlement_rate",
+            params: &[
+                (
+                    "amount",
+                    "u64",
+                    "instruction param; the split's funded-unit gross — the fee is charged on this gross first (AV-17), then the net splits",
+                ),
+                (
+                    "recipients",
+                    "Vec<Pubkey>",
+                    "instruction param; the split recipients in payout order — non-empty, at most 8 entries (MAX_RELEASE_SPLIT_RECIPIENTS), no zero address; the first entry receives the bps-floor dust remainder (InvalidReleaseSplit, code 150, otherwise)",
+                ),
+                (
+                    "bps",
+                    "Vec<u16>",
+                    "instruction param; per-recipient basis-point weights in recipients order — same length as recipients, no zero weight, and the sum must equal exactly 10_000 (100%); under and over both rejected (InvalidReleaseSplit, code 150)",
+                ),
+                (
+                    "settle_mint",
+                    "Pubkey",
+                    "instruction param; the settlement mint this quote prices — must equal the escrow's bound settlement mint (SettlementRateInvalid, code 347, otherwise, checked by verify_settlement_rate against the live binding)",
+                ),
+                (
+                    "numerator",
+                    "u64",
+                    "instruction param; the rate numerator (settle units per `denominator` funded units)",
+                ),
+                (
+                    "denominator",
+                    "u64",
+                    "instruction param; the rate denominator — zero is SettlementRateInvalid (code 347), a quote that divides by zero prices nothing",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the quote's own deadline — a release at now > expires_at is SettlementRateExpired (code 348); exactly at expires_at is still valid, the AV-206 deadline convention",
+                ),
+                (
+                    "initializer_signature",
+                    "[u8; 64]",
+                    "instruction param; the initializer's 64-byte Ed25519 signature over the quote's canonical message (settlement_rate_message: domain || settle_mint || numerator || denominator || expires_at)",
+                ),
+                (
+                    "taker_signature",
+                    "[u8; 64]",
+                    "instruction param; the taker's 64-byte Ed25519 signature over the same canonical message — either signature failing is SettlementRateInvalid (code 347), so a prober learns nothing about which party's signature failed",
+                ),
+            ],
+            method: "Escrow::release_split_with_settlement_rate",
+            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_split initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); amount + recipients + bps + the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's expiry); mint <- the vault token account's mint, pinned exactly like release_split; the legs travel as remaining_accounts in recipients order — the handler asserts the account keys match the validated params (a swapped recipient account fails closed with InvalidReleaseSplit); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, the share-table shape — empty / oversized / zero address / zero weight / weight sum != 10_000 is InvalidReleaseSplit, code 150 — every recipient pinned against the AV-49 payout policy, the milestone / subscription / quorum / timelock gates, then the amount math — 0 is AmountMismatch; cumulative releases above the locked remainder are ReleaseExceedsLocked; the AV-205 per-call cap binds the gross split total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release`), then the net (amount - fee) is split — each leg is floor(net * bps / 10_000) and the dust lands on the first recipient, so the legs sum to the net exactly — and each funded-unit leg and the fee are then converted at the verified rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the funded-unit table order; `released` accumulates the funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-539 precedent) — zero on this path, because `release_split` prices no late-delivery penalty; partial splits carry from == to == Funded, the closing one to == Released; the real build transfers leg i to accounts.remaining_accounts[i] (must key-match the params' recipients order); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored)",
+        },
+        InstructionSpec {
             name: "release_via_cpi",
             params: &[
                 ("amount", "u64", "instruction param"),
@@ -46433,6 +46608,10 @@ pub(crate) mod anchor_idl_tests {
             // AV-123: gasless release via a signed Ed25519 intent.
             "Escrow::release_via_intent",
             "Escrow::release_split",
+            // AV-540: the attested settled split release (the AV-525
+            // rate gate in front of the AV-93 shared settlement,
+            // program-wired here).
+            "Escrow::release_split_with_settlement_rate",
             "Escrow::release_via_cpi",
             "Escrow::cancel",
             "Escrow::cancel_expired",
@@ -47261,6 +47440,16 @@ pub(crate) mod anchor_idl_tests {
                 // signature, not a signer account.
                 &"release_via_intent",
                 &"release_split",
+                // AV-540: the split's funded-unit gross plus the
+                // recipients / bps table plus the attestation's six
+                // fields ride as instruction params (amount,
+                // recipients, bps, settle_mint, numerator,
+                // denominator, expires_at, initializer_signature,
+                // taker_signature); authority <-
+                // accounts.initializer, now <- clock sysvar, the
+                // legs travel as remaining_accounts in recipients
+                // order.
+                &"release_split_with_settlement_rate",
                 &"release_via_cpi",
                 &"cancel_partial",
                 // AV-127: the audited partial-refund tranche rides as
@@ -54984,6 +55173,647 @@ pub(crate) mod anchor_idl_tests {
         assert_eq!(ev.kind, EscrowEventKind::MilestoneClaimExpired);
         assert_eq!(ev.amounts.refund, 300_000);
         assert_eq!(ev.milestone_claim_expired, Some(0));
+    }
+
+    // AV-540: the settled-split test escrow — a funded escrow bound
+    // to the settlement mint with a 2.5% protocol fee and a payout
+    // allowlist covering the split recipients, built from signing
+    // keys so the tests can sign quotes. The extra recipients are
+    // raw addresses (only the initializer/taker sign quotes).
+    const SPLIT_CAROL: [u8; 32] = [0xC0; 32];
+    const SPLIT_DAVE: [u8; 32] = [0xD0; 32];
+
+    fn settlement_rate_split_escrow() -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_payout_allowlist(&[tak, SPLIT_CAROL, SPLIT_DAVE])
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, init_key, taker_key)
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_instruction_spec_pinned() {
+        // AV-540: the INSTRUCTIONS table carries the program-level
+        // entry point for the attested settled split release — the
+        // split's gross amount plus the recipients / bps table plus
+        // the attestation's six fields as discrete params (the
+        // attestation struct itself never travels as one param),
+        // the initializer-as-authority mapping, the clock sysvar,
+        // and the measured check order (unbound mint first, then
+        // the allowlist, then the rate verification, then the
+        // shared split settlement).
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_split_with_settlement_rate")
+            .expect("INSTRUCTIONS carries release_split_with_settlement_rate");
+        assert_eq!(spec.method, "Escrow::release_split_with_settlement_rate");
+        assert_eq!(spec.params.len(), 9);
+        assert_eq!(spec.params[0].0, "amount");
+        assert_eq!(spec.params[0].1, "u64");
+        assert_eq!(spec.params[1].0, "recipients");
+        assert_eq!(spec.params[1].1, "Vec<Pubkey>");
+        assert_eq!(spec.params[2].0, "bps");
+        assert_eq!(spec.params[2].1, "Vec<u16>");
+        assert_eq!(spec.params[3].0, "settle_mint");
+        assert_eq!(spec.params[3].1, "Pubkey");
+        assert_eq!(spec.params[4].0, "numerator");
+        assert_eq!(spec.params[4].1, "u64");
+        assert_eq!(spec.params[5].0, "denominator");
+        assert_eq!(spec.params[5].1, "u64");
+        assert_eq!(spec.params[6].0, "expires_at");
+        assert_eq!(spec.params[6].1, "u64");
+        assert_eq!(spec.params[7].0, "initializer_signature");
+        assert_eq!(spec.params[7].1, "[u8; 64]");
+        assert_eq!(spec.params[8].0, "taker_signature");
+        assert_eq!(spec.params[8].1, "[u8; 64]");
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateExpired",
+            "SettlementRateInvalid",
+            "InvalidReleaseSplit",
+            "ReleasedSplit",
+            "clock sysvar",
+            "initializer",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the unbound-mint refusal runs before the allowlist, the
+        // rate verification, pause/authority/state — and the
+        // authority is the initializer alone (the taker never signs
+        // the transaction; the 'dual' signing is the attestation).
+        assert!(
+            spec.input_mapping.contains("FIRST, before the allowlist"),
+            "input_mapping pins the unbound-mint-first order"
+        );
+        assert!(
+            spec.input_mapping.contains("NOT dual-signed"),
+            "input_mapping pins the initializer-only authority"
+        );
+        // The split's funded-unit gross accumulates into `released`
+        // (the AV-93 `amount` precedent) and the attestation's six
+        // fields plus the recipients / bps table are consumed at
+        // call time and never persisted.
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "release_split_with_settlement_rate",
+                "amount",
+                "released"
+            )),
+            "PARAM_FIELD_MAP carries the amount mapping"
+        );
+        for param in [
+            "recipients",
+            "bps",
+            "settle_mint",
+            "numerator",
+            "denominator",
+            "expires_at",
+            "initializer_signature",
+            "taker_signature",
+        ] {
+            assert!(
+                TRANSIENT_PARAMS.contains(&("release_split_with_settlement_rate", param)),
+                "TRANSIENT_PARAMS carries the {param} param"
+            );
+        }
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_checked_in_idl_carries_instruction() {
+        // AV-540: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the nine args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"release_split_with_settlement_rate\""),
+            "checked-in IDL carries release_split_with_settlement_rate"
+        );
+        assert!(
+            idl.contains("[116, 233, 127, 45, 207, 130, 166, 171]"),
+            "checked-in IDL pins the AV-540 discriminator"
+        );
+        for arg in [
+            r#"{"name": "amount", "type": "u64"}"#,
+            r#"{"name": "recipients", "type": {"vec": "publicKey"}}"#,
+            r#"{"name": "bps", "type": {"vec": "u16"}}"#,
+            r#"{"name": "settle_mint", "type": "publicKey"}"#,
+            r#"{"name": "numerator", "type": "u64"}"#,
+            r#"{"name": "denominator", "type": "u64"}"#,
+            r#"{"name": "expires_at", "type": "u64"}"#,
+            r#"{"name": "initializer_signature", "type": {"array": ["u8", 64]}}"#,
+            r#"{"name": "taker_signature", "type": {"array": ["u8", 64]}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_settles_each_leg_at_the_quote() {
+        // AV-540: the happy path — the AV-17 fee is charged once on
+        // the funded-unit gross, the net splits per bps, and each
+        // funded-unit leg and the fee convert at the verified rate.
+        // With an exact rate the settle-unit identity is exact: Σ
+        // settle legs + settle fee == the converted gross.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = settlement_rate_split_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &quote,
+            )
+            .unwrap();
+        // Funded units: fee floor(400_000 * 250 / 10_000) = 10_000,
+        // net 390_000 splits 195_000 / 195_000. Settle units at 3/2:
+        // legs 292_500 / 292_500, fee 15_000, penalty 0.
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        let legs_total: u64 = settled.legs.iter().map(|(_, leg)| leg).sum();
+        assert_eq!(legs_total + settled.fee, 600_000, "Σ legs + fee == converted gross");
+        // The funded counters still move in funded units: `released`
+        // keeps the gross, `fees_paid` the funded fee — the fee is
+        // charged once, on the gross, not once per leg.
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.penalty_paid(), 0);
+        assert_eq!(e.remaining_amount(), 600_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_unbound_mint_refuses_first() {
+        // AV-540: the settled split path on an escrow with no
+        // settlement mint bound refuses fail-closed — there is no
+        // denomination to settle in. The unbound check runs before
+        // the allowlist, the rate verification, and the shared
+        // settlement: a bad weight table on the same unbound escrow
+        // still reports SettlementMintNotBound, not
+        // InvalidReleaseSplit, and a stranger's call reports the
+        // same (the rate gate precedes pause/authority/state).
+        const NOW: u64 = 1_750_000_000;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_payout_allowlist(&[tak, SPLIT_CAROL])
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &quote
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 9999)],
+                &quote
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                MALLORY,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &quote
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_non_allowlisted_mint_refuses() {
+        // AV-540: a quote for a non-allowlisted mint is a policy
+        // refusal, not a quote problem — it fails before signatures
+        // are checked, even when perfectly signed, and the gates
+        // still settle a quote for the allowlisted mint.
+        const NOW: u64 = 1_750_000_000;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[SETTLE_MINT])
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_payout_allowlist(&[tak, SPLIT_CAROL])
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let foreign =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &foreign
+            ),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &good,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_expired_quote_refuses_and_gate_still_settles() {
+        // AV-540: an expired rate quote settles nothing and the
+        // mint stays bound — the same quote shape with a live
+        // expiry then settles the split in full.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = settlement_rate_split_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &stale
+            ),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(EscrowError::SettlementRateExpired.code(), 348);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(
+            e.settlement_mint(),
+            Some(SETTLE_MINT),
+            "a refused release leaves the mint bound"
+        );
+        let live =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &live,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_wrong_mint_zero_denominator_and_bad_signature_refuse() {
+        // AV-540: the AV-525 refusal trio on the split path — a
+        // quote for the wrong mint (the allowlist is unset, so the
+        // gate passes and the binding check refuses), a zero
+        // denominator (a quote that divides by zero prices nothing),
+        // and a bad taker signature all share SettlementRateInvalid
+        // (code 347), and a good quote still settles afterwards.
+        // Note the AV-525 precedent: only the denominator is
+        // refused — a zero numerator is not a gate failure, it
+        // converts every leg to zero.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = settlement_rate_split_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let wrong_mint =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &wrong_mint
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        let zero_denom =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 0, 2_000_000_000);
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &zero_denom
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let mut bad_sig =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        bad_sig.taker_signature = [0u8; 64];
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &bad_sig
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &good,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_weight_table_gate_still_refuses() {
+        // AV-540: the settled path does not bypass the AV-93
+        // share-table gate — a live quote plus a weight table that
+        // does not sum to 10_000 bps is InvalidReleaseSplit (code
+        // 150) and settles nothing, and the gate order is rate
+        // first: the same bad table under an expired quote reports
+        // the stale quote (SettlementRateExpired), not the table.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = settlement_rate_split_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let live =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        for shares in [
+            &[(tak, 5000), (SPLIT_CAROL, 4999)][..],
+            &[(tak, 5000), (SPLIT_CAROL, 5001)][..],
+            &[][..],
+            &[(tak, 10_000), (SPLIT_CAROL, 0)][..],
+        ] {
+            assert_eq!(
+                e.release_split_with_settlement_rate(init, NOW, 400_000, None, shares, &live),
+                Err(EscrowError::InvalidReleaseSplit),
+                "shares {shares:?}"
+            );
+        }
+        assert_eq!(EscrowError::InvalidReleaseSplit.code(), 150);
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        assert_eq!(
+            e.release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 4999)],
+                &stale
+            ),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_floors_each_leg_independently() {
+        // AV-540: each settle-unit leg floors on its own — the
+        // bps-floor dust already landed on the first recipient in
+        // funded units, and the per-leg conversion floors again, so
+        // Σ settle legs + settle fee can sit one settle unit under
+        // the converted gross: the dust stays with the vault (the
+        // AV-217 rounding rule, fixed, never improvised).
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = settlement_rate_split_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_split_with_settlement_rate(
+                init,
+                NOW,
+                1_000,
+                None,
+                &[(tak, 3333), (SPLIT_CAROL, 3333), (SPLIT_DAVE, 3334)],
+                &quote,
+            )
+            .unwrap();
+        // Funded units: fee floor(1_000 * 250 / 10_000) = 25, net
+        // 975; legs floor(975 * 3333 / 10_000) = 324, 324,
+        // floor(975 * 3334 / 10_000) = 325; the 2-lamport dust lands
+        // on the first recipient: [326, 324, 325]. Settle units at
+        // 3/2: [489, 486, 487] (325 * 3 / 2 floors), fee
+        // floor(25 * 3 / 2) = 37.
+        assert_eq!(
+            settled.legs,
+            vec![(tak, 489), (SPLIT_CAROL, 486), (SPLIT_DAVE, 487)]
+        );
+        assert_eq!(settled.fee, 37);
+        assert_eq!(settled.penalty, 0);
+        let legs_total: u64 = settled.legs.iter().map(|(_, leg)| leg).sum();
+        assert_eq!(legs_total + settled.fee, 1_499, "one settle unit of floor dust");
+        assert_eq!(e.released_amount(), 1_000);
+        assert_eq!(e.fees_paid(), 25);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_penalty_leg_is_zero_on_a_late_escrow() {
+        // AV-540: the penalty-leg measurement, verified — `release_split`
+        // prices no late-delivery penalty (it never calls
+        // `late_delivery_penalty` and never writes `penalty_paid`,
+        // unlike `release_impl`), so the AV-527 `penalty_paid`
+        // delta across the shared settlement is zero even on an
+        // escrow the taker confirmed late with a 5% penalty rate
+        // configured (a plain `release` of the same gross would
+        // price floor(400_000 * 500 / 10_000) = 20_000). The leg
+        // is carried for shape parity with `SettledRelease`.
+        const NOW: u64 = 1_750_000_000;
+        const DEADLINE: u64 = 1_750_000_000;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_payout_allowlist(&[tak, SPLIT_CAROL])
+            .unwrap()
+            .with_delivery_confirmation()
+            .unwrap()
+            .with_delivery_deadline(DEADLINE)
+            .unwrap()
+            .with_late_delivery_penalty_bps(500)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        e.confirm_delivery_at(tak, DEADLINE + 1).unwrap();
+        assert!(e.delivery_late());
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_split_with_settlement_rate(
+                init,
+                NOW,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &quote,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(e.penalty_paid(), 0);
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_handler_settles_and_emits_released_split() {
+        // AV-540: the program handler mirrors
+        // `IndexedEscrow::release_split_with_settlement_rate` — the
+        // initializer signs, `now` comes from the clock, and a valid
+        // dual-signed quote settles the split at that rate and emits
+        // `ReleasedSplit` with the settle-unit gross and the
+        // settle-unit legs stamped on the event's `release_split`
+        // field (no new event kind — the split family keeps its
+        // split event). The funded counters still move in funded
+        // units while the returned legs are settle units. A closing
+        // split then carries the escrow to `Released`.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = 1_750_000_000;
+        let (e, init_key, taker_key) = settlement_rate_split_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        let settled = indexed
+            .release_split_with_settlement_rate(
+                init,
+                400_000,
+                None,
+                &[(tak, 5000), (SPLIT_CAROL, 5000)],
+                &quote,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!((settled.fee, settled.penalty), (15_000, 0));
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 600_000);
+        assert_eq!(ev.amounts.fee, 15_000);
+        let (roster, count) = ev.release_split.as_ref().unwrap();
+        assert_eq!(*count, 2);
+        assert_eq!(roster[0].recipient, tak);
+        assert_eq!(roster[0].net_share, 292_500);
+        assert_eq!(roster[1].recipient, SPLIT_CAROL);
+        assert_eq!(roster[1].net_share, 292_500);
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        assert_eq!(indexed.inner().released_amount(), 400_000);
+        // The closing split settles the remainder at the same quote
+        // and carries the escrow to `Released`.
+        let rest = indexed
+            .release_split_with_settlement_rate(
+                init,
+                600_000,
+                None,
+                &[(tak, 7000), (SPLIT_CAROL, 3000)],
+                &quote,
+                NOW,
+            )
+            .unwrap();
+        // Funded units: fee floor(600_000 * 250 / 10_000) = 15_000,
+        // net 585_000 splits 409_500 / 175_500. Settle units at 3/2:
+        // legs 614_250 / 263_250, fee 22_500.
+        assert_eq!(rest.legs, vec![(tak, 614_250), (SPLIT_CAROL, 263_250)]);
+        assert_eq!((rest.fee, rest.penalty), (22_500, 0));
+        let ev2 = indexed.events().last().unwrap();
+        assert_eq!(ev2.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!((ev2.from, ev2.to), (EscrowState::Funded, EscrowState::Released));
+        assert_eq!(ev2.amounts.payout, 900_000);
+        assert_eq!(ev2.amounts.fee, 22_500);
+        assert_eq!(indexed.inner().state(), EscrowState::Released);
+        assert_eq!(indexed.inner().released_amount(), 1_000_000);
+        assert_eq!(indexed.inner().fees_paid(), 25_000);
     }
 
     // AV-528: the oracle-rate test helpers — a synthetic Pyth v2
@@ -84353,7 +85183,7 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        assert_eq!(INSTRUCTIONS.len(), 273, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 274, "no new IDL instruction");
     }
 
     #[test]
@@ -92771,6 +93601,25 @@ pub(crate) mod anchor_idl_tests {
         // params birth child vaults, these legs ride an event).
         ("release_split", "recipients"),
         ("release_split", "bps"),
+        // AV-540: the split legs and the attestation's six fields
+        // are consumed at call time and never persisted — the
+        // `(recipient, net_share)` roster rides the `ReleasedSplit`
+        // event (the AV-93 precedent: only the funded-unit gross
+        // persists, into `released` — see PARAM_FIELD_MAP), the
+        // settle mint is checked at call time against the bound
+        // settlement mint, the rate is checked at call time
+        // against the dual signatures, the expiry is checked at
+        // call time against the clock sysvar, and the signatures
+        // are verified at call time against the live parties (the
+        // AV-525 precedent).
+        ("release_split_with_settlement_rate", "recipients"),
+        ("release_split_with_settlement_rate", "bps"),
+        ("release_split_with_settlement_rate", "settle_mint"),
+        ("release_split_with_settlement_rate", "numerator"),
+        ("release_split_with_settlement_rate", "denominator"),
+        ("release_split_with_settlement_rate", "expires_at"),
+        ("release_split_with_settlement_rate", "initializer_signature"),
+        ("release_split_with_settlement_rate", "taker_signature"),
         // AV-95c: the atomic basket settlement's single destination is
         // consumed at call time and never persisted — the per-leg
         // `(mint, recipient, net_amount)` roster rides the returned
@@ -93069,6 +93918,12 @@ pub(crate) mod anchor_idl_tests {
         // same `released` counter — like `release`, the split is gross
         // accounting, so the conservation invariant is untouched.
         ("release_split", "amount", "released"),
+        // AV-540: the settled split release's funded-unit gross amount
+        // accumulates into the same `released` counter — the settled
+        // split is a split, not a new accounting path (the AV-93 +
+        // AV-525 precedents); the settle-unit legs are transfer
+        // sizings, not a second ledger.
+        ("release_split_with_settlement_rate", "amount", "released"),
         // AV-123: the gasless intent's gross amount accumulates into
         // the same `released` counter — the intent-driven release
         // delegates to `release`, so the accounting is identical.
@@ -124557,6 +125412,24 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"release_milestone_partial_with_settlement_rate"));
+    }
+
+    #[test]
+    fn release_split_with_settlement_rate_instruction_discriminator_is_pinned() {
+        // AV-540. IDL:
+        // sha256("global:release_split_with_settlement_rate")[..8] —
+        // the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("release_split_with_settlement_rate"),
+            [116, 233, 127, 45, 207, 130, 166, 171]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"release_split_with_settlement_rate"));
     }
 
     #[test]
