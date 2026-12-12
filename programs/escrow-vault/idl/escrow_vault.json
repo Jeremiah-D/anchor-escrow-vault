@@ -1243,6 +1243,19 @@
       "args": []
     },
     {
+      "name": "release_payout_split_with_settlement_rate",
+      "discriminator": [58, 76, 245, 25, 66, 117, 54, 13],
+      "accounts": [],
+      "args": [
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "amend_payout_split_shares",
       "discriminator": [30, 128, 170, 82, 221, 33, 136, 211],
       "accounts": [],

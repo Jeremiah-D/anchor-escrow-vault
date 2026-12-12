@@ -3495,6 +3495,132 @@ pub mod escrow_vault {
         Ok(legs)
     }
 
+    /// Release the full lockup across the declared split
+    /// recipients, in the settlement mint at a dual-signed rate
+    /// (AV-542 — the program side of the
+    /// `Escrow::release_payout_split_with_settlement_rate` pure
+    /// logic: the AV-108 fixed-amount table settled at the
+    /// parties' agreed quote instead of the funded mint). The
+    /// initializer signs, or their RELEASE-scoped operator
+    /// (AV-104) — the grant authorizes the action and the table
+    /// pins the destinations, so an operator cannot redirect a
+    /// leg; the taker does not sign the transaction — the "dual"
+    /// signing lives in the rate attestation itself, one Ed25519
+    /// signature from each party over the canonical quote message
+    /// (`settlement_rate_message`), verified by the state machine
+    /// against the escrow's live parties. The rate quote's six
+    /// fields (`settle_mint`, `numerator`, `denominator`,
+    /// `expires_at`, `initializer_signature`, `taker_signature`)
+    /// ride as discrete instruction params (the attestation
+    /// struct carries no AnchorSerialize derive, the
+    /// release_with_credential precedent). There is deliberately
+    /// no `amount`, no recipients and no bps param: the
+    /// pre-declared table is the destination set and the release
+    /// total is always the full locked amount. `now` reads the
+    /// clock sysvar (AV-27), so the caller cannot fast-forward
+    /// the quote's expiry. The per-leg transfers ride
+    /// `remaining_accounts` in table order; the handler asserts
+    /// each account key-matches the declared `payout_split()`
+    /// table leg for leg (a swapped, missing or extra recipient
+    /// account fails closed with `InvalidPayoutSplit` before any
+    /// settlement runs). Returns `(legs, fee, penalty)`: the
+    /// per-recipient `(recipient, net_share)` settle-unit legs in
+    /// table order so the real build can size each transfer, plus
+    /// the settle-unit protocol fee and penalty legs. Emits
+    /// `ReleasedSplit` with the settle-unit gross and fee; the
+    /// real build stamps the settle-unit legs on the event
+    /// (mirroring
+    /// `IndexedEscrow::release_payout_split_with_settlement_rate`'s
+    /// roster stamp), so indexers read the exact transfer sizes
+    /// from the log.
+    pub fn release_payout_split_with_settlement_rate(
+        ctx: Context<ReleasePayoutSplitWithSettlementRate>,
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(Vec<([u8; 32], u64)>, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar —
+        // never an instruction param.
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // The legs travel as remaining_accounts in table order —
+        // the real build's transfer sizing; pin the wiring against
+        // the declared table (a swapped recipient account fails
+        // closed). The table is read before settlement: it is
+        // immutable destinations, and the settled legs keep its
+        // order.
+        let table = escrow.payout_split().as_slice();
+        require!(
+            ctx.remaining_accounts.len() == table.len(),
+            ErrorCode::InvalidPayoutSplit
+        );
+        for (account, (recipient, _)) in ctx.remaining_accounts.iter().zip(table.iter()) {
+            require_keys_eq!(
+                account.key(),
+                Pubkey::new_from_array(*recipient),
+                ErrorCode::InvalidPayoutSplit
+            );
+        }
+        // AV-542: the rate attestation rides as discrete
+        // instruction params (the release_with_credential
+        // precedent: the attestation struct carries no
+        // AnchorSerialize derive, so the whole struct is never a
+        // param). The signatures are verified by the state machine
+        // against the escrow's live initializer and taker — an
+        // attestation signed by anyone else settles nothing.
+        let rate_attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        let settled = escrow
+            .release_payout_split_with_settlement_rate(
+                ctx.accounts.authority.key().to_bytes(),
+                now,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                &rate_attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-18: the settle-unit gross (Σ settle legs + settle
+        // fee) rides the `ReleasedSplit` event exactly like the
+        // funded-unit gross rides `release_payout_split`'s; the
+        // table settles the full lockup, so from == Funded and
+        // to == Released. The gross saturates rather than wraps:
+        // each leg is a floored conversion that saturates at
+        // u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the event gross saturates
+        // with it.
+        let gross = settled
+            .legs
+            .iter()
+            .fold(0u64, |acc, (_, leg)| acc.saturating_add(*leg))
+            .saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::ReleasedSplit,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.legs, settled.fee, settled.penalty))
+    }
+
     /// Claim the remaining locked funds via the dead-man's switch
     /// (AV-109; mirrors `Escrow::claim_deadman`). The configured heir
     /// — and only the heir — calls with the clock sysvar; `now` is
@@ -18362,6 +18488,42 @@ pub struct ReleasePayoutSplit<'info> {
     /// build funds the per-leg transfers from the vault's holdings;
     /// unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-542: accounts for `release_payout_split_with_settlement_rate`
+/// — the attested settled fixed-table split release. Mirrors
+/// `ReleasePayoutSplit` plus the rate attestation's six fields as
+/// instruction params: the taker itself is deliberately *not* a
+/// signer — the rate attestation's two Ed25519 signatures
+/// (initializer + taker over the canonical quote message) are its
+/// authorization. The legs travel as `remaining_accounts` in
+/// `payout_split()` table order, exactly like
+/// `release_payout_split` (the handler asserts the account keys
+/// match the declared table leg for leg).
+#[derive(Accounts)]
+pub struct ReleasePayoutSplitWithSettlementRate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// The initializer, or their RELEASE-scoped operator (AV-104);
+    /// the state machine enforces the scope (`Unauthorized`
+    /// otherwise). The split table pins the destinations, so an
+    /// operator cannot redirect a leg.
+    pub authority: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the timelock/quorum
+    /// gates and the quote expiry (never an instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The
+    /// real build funds the per-leg transfers from the vault's
+    /// holdings; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+    // The per-recipient payout destinations travel as
+    // `remaining_accounts` in `payout_split()` table order: leg `i`
+    // transfers to `remaining_accounts[i]`. The handler asserts the
+    // account keys match the declared table (a swapped recipient
+    // account fails closed with `InvalidPayoutSplit`), and the
+    // state machine pins every recipient against the payout policy
+    // — the AV-96 denylist first, then the AV-49 allowlist when
+    // one is configured (`PayoutDenied` / `PayoutNotAllowlisted`).
 }
 
 /// AV-149: accounts for `initialize_claimants` — same shape as
