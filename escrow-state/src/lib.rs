@@ -34530,6 +34530,133 @@ let fee = self.charge_protocol_fee(taker_amount)?;
         }
     }
 
+    /// Release the full remaining lockup to the taker in the
+    /// settlement mint at a dual-signed rate and close the vault
+    /// account in the same atomic instruction (AV-546 — Solana /
+    /// payment fintech: the AV-50 atomic release-and-close settled
+    /// in the settlement mint at the parties' agreed quote instead
+    /// of the funded mint, so a settlement-mint-bound escrow's
+    /// terminal step is one signature — payout, fee, penalty and
+    /// rent reclaim together — instead of an AV-525 settled
+    /// release followed by a separate `close_vault`). The atomic
+    /// close was the one terminal leg the settlement family had
+    /// not covered: every payout tranche settles at a quote, but
+    /// the combined close could only redenominate by splitting
+    /// into two instructions.
+    ///
+    /// The check order is the AV-525 rate gate in front of the
+    /// shared [`Escrow::release_and_close`] settlement: the
+    /// settlement mint must be bound
+    /// ([`EscrowError::SettlementMintNotBound`], code 346, checked
+    /// first — an unbound escrow has no denomination to settle in,
+    /// so there is nothing to quote), then the live allowlist
+    /// gates the attestation's mint
+    /// ([`EscrowError::SettlementMintNotAllowlisted`], code 350, a
+    /// policy refusal before any rate verification — a quote for
+    /// a non-allowlisted mint fails before signatures are
+    /// checked, even when perfectly signed), then
+    /// [`verify_settlement_rate`] (expiry first —
+    /// [`EscrowError::SettlementRateExpired`], code 348 — then the
+    /// mint binding and the zero denominator, then both
+    /// signatures — [`EscrowError::SettlementRateInvalid`], code
+    /// 347), then the shared `release_and_close` settlement (the
+    /// exact [`Escrow::release`] gates for the full remainder —
+    /// authority, state, mint binding, payout policy, milestone
+    /// plan, quorum, timelock, amount math — then
+    /// [`Escrow::close_vault`]'s initializer-only terminal-state
+    /// gate, with the AV-50 snapshot rollback if the close leg
+    /// fails). A failed attestation settles nothing and closes
+    /// nothing, because every rate check runs before
+    /// `release_and_close` touches any balance: the vault stays
+    /// `Funded`, `released` / `fees_paid` / `penalty_paid` are
+    /// untouched, and the same terminal step can still settle
+    /// under a later quote — the attestation is a rate quote, not
+    /// a one-time voucher.
+    ///
+    /// Returns `(`[`SettledRelease`]`, rent_reclaimed)`: the taker
+    /// payout leg, the fee leg and the AV-216 late-delivery
+    /// penalty leg, each converted from its funded-unit value at
+    /// the verified rate with floor rounding (see
+    /// [`SettlementRate::convert`]) — the penalty leg is priced in
+    /// funded units on the full remainder before settlement (the
+    /// AV-525 pre-read; the shared release prices it again
+    /// internally off the same recorded late flag, so they agree
+    /// by construction). The rent leg is deliberately *not*
+    /// converted: `rent_reclaimed` is native lamports
+    /// ([`vault_close_rent_reclaimed`]) returned to the
+    /// initializer by the account close, not a settlement-mint
+    /// transfer sizing, so it rides back exactly as
+    /// `release_and_close` returns it whatever the rate. The
+    /// funded counters (`released`, `fees_paid`, `penalty_paid`)
+    /// still move in funded units: funded-unit conservation
+    /// remains the audited identity and the settle-unit legs are
+    /// transfer sizings. Like `release_and_close` there is no
+    /// amount argument — the release always covers the entire
+    /// remaining lockup, the only amount that leaves the vault in
+    /// a closeable terminal state; a partial release beforehand
+    /// simply shrinks the remainder this call settles and closes.
+    ///
+    /// Orthogonal to [`Escrow::release_and_close`] (that settles
+    /// the same atomic close in funded units; this one
+    /// redenominates the payout legs), to
+    /// [`Escrow::release_with_settlement_rate`] (AV-525, the
+    /// settled release without the close — the vault stays open
+    /// for a separate `close_vault`), and to the period settled
+    /// legs (AV-544, clock-driven tranches rather than the
+    /// terminal step).
+    pub fn release_and_close_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &SettlementRateAttestation,
+    ) -> Result<(SettledRelease, u64), EscrowError> {
+        // AV-525 first: the settlement-mint gate runs before any
+        // rate verification or conversion pricing — an unbound
+        // escrow has no denomination to settle in, so there is
+        // nothing to quote, and a non-allowlisted mint is a
+        // policy refusal, not a quote problem, so it fails before
+        // signatures are checked. A failure anywhere in this gate
+        // leaves the vault open and every counter untouched.
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &attestation.settle_mint,
+        )?;
+        let rate = verify_settlement_rate(
+            settle_mint,
+            self.initializer,
+            self.taker,
+            attestation,
+            now,
+        )?;
+        // The AV-216 penalty leg for this call, priced in funded
+        // units on the full remainder before settlement (the
+        // AV-525 pre-read; the shared release prices it again
+        // internally, and both computations read the same
+        // recorded late flag, so they agree by construction).
+        let penalty_funded = self.late_delivery_penalty(self.remaining_amount());
+        // The shared atomic settlement: the full remainder
+        // releases and the vault closes exactly like
+        // `release_and_close`, in funded units, snapshot rollback
+        // and all. The rent leg comes back in native lamports and
+        // is never converted at the rate.
+        let (payout_funded, fee_funded, rent_reclaimed) =
+            self.release_and_close(authority, now, mint, payout_to)?;
+        Ok((
+            SettledRelease {
+                payout: rate.convert(payout_funded),
+                fee: rate.convert(fee_funded),
+                penalty: rate.convert(penalty_funded),
+                settle_mint,
+            },
+            rent_reclaimed,
+        ))
+    }
+
     /// Split a funded escrow into N child escrows by dual-signed
     /// governance (AV-81 — Solana/支付分期结算): the initializer and
     /// the taker jointly re-home the parent's remaining locked funds —
@@ -43221,6 +43348,55 @@ pub(crate) mod anchor_idl_tests {
                             unclosable)",
         },
         InstructionSpec {
+            // AV-546: the attested settled atomic release-and-close
+            // — the program-level entry point for the
+            // `release_and_close_with_settlement_rate` pure logic
+            // (the AV-50 atomic close settled in the settlement
+            // mint at a dual-signed quote, the AV-525 rate gate in
+            // front of the shared release_and_close settlement).
+            // IDL: discriminator
+            // = sha256("global:release_and_close_with_settlement_rate")[..8]
+            // = [39, 251, 188, 101, 73, 59, 81, 69] — the Anchor
+            // instruction discriminator for the
+            // release_and_close_with_settlement_rate handler
+            // (pinned by the discriminator test below).
+            name: "release_and_close_with_settlement_rate",
+            params: &[
+                (
+                    "settle_mint",
+                    "Pubkey",
+                    "instruction param; the settlement mint this quote prices — must equal the escrow's bound settlement mint (SettlementRateInvalid, code 347, otherwise, checked by verify_settlement_rate against the live binding)",
+                ),
+                (
+                    "numerator",
+                    "u64",
+                    "instruction param; the rate numerator (settle units per `denominator` funded units)",
+                ),
+                (
+                    "denominator",
+                    "u64",
+                    "instruction param; the rate denominator — zero is SettlementRateInvalid (code 347), a quote that divides by zero prices nothing",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the quote's own deadline — a release at now > expires_at is SettlementRateExpired (code 348); exactly at expires_at is still valid, the AV-206 deadline convention",
+                ),
+                (
+                    "initializer_signature",
+                    "[u8; 64]",
+                    "instruction param; the initializer's 64-byte Ed25519 signature over the quote's canonical message (settlement_rate_message: domain || settle_mint || numerator || denominator || expires_at)",
+                ),
+                (
+                    "taker_signature",
+                    "[u8; 64]",
+                    "instruction param; the taker's 64-byte Ed25519 signature over the same canonical message — either signature failing is SettlementRateInvalid (code 347), so a prober learns nothing about which party's signature failed",
+                ),
+            ],
+            method: "Escrow::release_and_close_with_settlement_rate",
+            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_and_close push shape (NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — the release always covers the full remaining lockup, the only amount that leaves the vault in a closeable terminal state; now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's expiry or the timelock); mint <- the vault token account's mint, pinned exactly like release_and_close; payout_to <- accounts.payout_to; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared release_and_close settlement (pause, reentrancy, the initializer-only authority, Funded-only, the funded-mint binding, the AV-49 payout policy, the milestone plan, quorum and timelock gates, the amount math, then close_vault's initializer-only terminal-state gate, with the AV-50 snapshot rollback if the close leg fails); a failed rate settles nothing and closes nothing — the vault stays Funded and released / fees_paid / penalty_paid are untouched, so the same terminal step can still settle under a later quote; the AV-216 late-delivery penalty prices on the full remainder in funded units before settlement and the AV-17 protocol fee slices the post-penalty net, and each funded-unit leg (payout, fee, penalty) is then converted at the verified rate with floor rounding (see SettlementRate::convert); released and fees_paid accumulate in funded units, so the conservation invariant is untouched and the settle-unit legs are transfer sizings; the rent leg is never converted — rent_reclaimed is native lamports (vault_close_rent_reclaimed) returned by the account close, whatever the rate; Funded -> Released -> Closed in one instruction, exactly like release_and_close; returns (taker_payout, fee, penalty, rent_reclaimed) — the three settle-unit legs plus the lamport rent; emits the Released then VaultClosed indexer events in fixed order (Released from == Funded, to == Released, payout = the settle-unit gross (payout + fee), fee = the settle-unit fee, refund = 0; VaultClosed from == Released, to == Closed, rent_reclaimed in lamports; no new event kind — the atomic close keeps its AV-50 event pair; the fold books a Released gross as released, so an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit remainder); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored)",
+        },
+        InstructionSpec {
             // AV-46: emergency-pause authority opt-in.
             name: "initialize_pause_authority",
             params: &[(
@@ -47585,6 +47761,10 @@ pub(crate) mod anchor_idl_tests {
             "Escrow::emergency_unlock",
             "Escrow::close_vault",
             "Escrow::release_and_close",
+            // AV-546: the attested settled atomic release-and-close
+            // (the AV-525 rate gate in front of the AV-50 shared
+            // release_and_close settlement, program-wired here).
+            "Escrow::release_and_close_with_settlement_rate",
             "Escrow::with_pause_authority",
             "Escrow::pause",
             "Escrow::unpause",
@@ -48434,6 +48614,14 @@ pub(crate) mod anchor_idl_tests {
                 &"initialize_timelock",
                 &"initialize_decimals",
                 &"initialize_fee_recipient",
+                // AV-546: the attestation's six fields ride as
+                // instruction params (settle_mint, numerator,
+                // denominator, expires_at, initializer_signature,
+                // taker_signature); there is no amount param — the
+                // release always covers the full remainder;
+                // authority <- accounts.initializer, now <- clock
+                // sysvar, payout_to <- accounts.payout_to.
+                &"release_and_close_with_settlement_rate",
                 &"initialize_pause_authority",
                 // AV-133: the scheduled auto-recovery timestamp
                 // (Option<u64>, None = manual unpause only).
@@ -58480,6 +58668,634 @@ pub(crate) mod anchor_idl_tests {
         assert_eq!(indexed.inner().subscription_next_period(), 1);
         assert_eq!(indexed.inner().released_amount(), 250_000);
         assert_eq!(indexed.inner().fees_paid(), 6_250);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_instruction_spec_pinned() {
+        // AV-546: the INSTRUCTIONS table carries the program-level
+        // entry point for the attested settled atomic
+        // release-and-close — the attestation's six fields as
+        // discrete params (no amount param: the release always
+        // covers the full remainder), the initializer-as-authority
+        // mapping, the clock sysvar, and the measured check order
+        // (unbound mint first, then the allowlist, then the rate
+        // verification, then the shared release_and_close).
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_and_close_with_settlement_rate")
+            .expect("INSTRUCTIONS carries release_and_close_with_settlement_rate");
+        assert_eq!(
+            spec.method,
+            "Escrow::release_and_close_with_settlement_rate"
+        );
+        assert_eq!(spec.params.len(), 6);
+        assert_eq!(spec.params[0].0, "settle_mint");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        assert_eq!(spec.params[1].0, "numerator");
+        assert_eq!(spec.params[1].1, "u64");
+        assert_eq!(spec.params[2].0, "denominator");
+        assert_eq!(spec.params[2].1, "u64");
+        assert_eq!(spec.params[3].0, "expires_at");
+        assert_eq!(spec.params[3].1, "u64");
+        assert_eq!(spec.params[4].0, "initializer_signature");
+        assert_eq!(spec.params[4].1, "[u8; 64]");
+        assert_eq!(spec.params[5].0, "taker_signature");
+        assert_eq!(spec.params[5].1, "[u8; 64]");
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateExpired",
+            "SettlementRateInvalid",
+            "Released",
+            "VaultClosed",
+            "rent_reclaimed",
+            "clock sysvar",
+            "initializer",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the unbound-mint refusal runs before the allowlist, the
+        // rate verification, pause/authority/state — and the
+        // authority is the initializer only (the taker never signs
+        // the transaction; the 'dual' signing is the attestation).
+        assert!(
+            spec.input_mapping.contains("FIRST, before the allowlist"),
+            "input_mapping pins the unbound-mint-first order"
+        );
+        assert!(
+            spec.input_mapping.contains("NOT dual-signed"),
+            "input_mapping pins the initializer-only shape"
+        );
+        assert!(
+            spec.input_mapping.contains("never converted"),
+            "input_mapping pins the unconverted rent leg"
+        );
+        // The attestation's six fields are transient and carry no
+        // PARAM_FIELD_MAP entry (there is no amount param to map).
+        for param in [
+            "settle_mint",
+            "numerator",
+            "denominator",
+            "expires_at",
+            "initializer_signature",
+            "taker_signature",
+        ] {
+            assert!(
+                TRANSIENT_PARAMS
+                    .contains(&("release_and_close_with_settlement_rate", param)),
+                "TRANSIENT_PARAMS carries the {param} param"
+            );
+            assert!(
+                !PARAM_FIELD_MAP.iter().any(|(ix, p, _)| {
+                    *ix == "release_and_close_with_settlement_rate" && *p == param
+                }),
+                "PARAM_FIELD_MAP has no {param} entry"
+            );
+        }
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_checked_in_idl_carries_instruction() {
+        // AV-546: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the six attestation
+        // args (the generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains(
+                "\"name\": \"release_and_close_with_settlement_rate\""
+            ),
+            "checked-in IDL carries release_and_close_with_settlement_rate"
+        );
+        assert!(
+            idl.contains("[39, 251, 188, 101, 73, 59, 81, 69]"),
+            "checked-in IDL pins the AV-546 discriminator"
+        );
+        for arg in [
+            r#"{"name": "settle_mint", "type": "publicKey"}"#,
+            r#"{"name": "numerator", "type": "u64"}"#,
+            r#"{"name": "denominator", "type": "u64"}"#,
+            r#"{"name": "expires_at", "type": "u64"}"#,
+            r#"{"name": "initializer_signature", "type": {"array": ["u8", 64]}}"#,
+            r#"{"name": "taker_signature", "type": {"array": ["u8", 64]}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_settles_and_closes_at_the_quote() {
+        // AV-546: the happy path — the AV-17 fee slices the full
+        // remainder in funded units, the payout and fee legs
+        // convert at the verified rate, and the vault closes in
+        // the same call. With an exact rate the settle-unit
+        // identity is exact: payout + fee == the converted
+        // remainder.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let (settled, rent) = e
+            .release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote,
+            )
+            .unwrap();
+        // Funded units: fee floor(1_000_000 * 250 / 10_000) =
+        // 25_000, payout 975_000. Settle units at 3/2: payout
+        // 1_462_500, fee 37_500, penalty 0.
+        assert_eq!(settled.payout, 1_462_500);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(
+            settled.payout + settled.fee,
+            1_500_000,
+            "payout + fee == converted remainder"
+        );
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        // The funded counters still move in funded units, and the
+        // vault is Closed — the terminal step landed atomically.
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.penalty_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_unbound_mint_refuses_first() {
+        // AV-546: the settled atomic close on an escrow with no
+        // settlement mint bound refuses fail-closed — there is no
+        // denomination to settle in. The unbound check runs before
+        // the allowlist, the rate verification, and the shared
+        // settlement: a stranger's call on the same unbound escrow
+        // still reports SettlementMintNotBound, not Unauthorized,
+        // and the vault stays open either way.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(
+            e.release_and_close_with_settlement_rate(
+                [0xEE; 32],
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote
+            ),
+            Err(EscrowError::SettlementMintNotBound),
+            "the unbound gate runs before the authority check"
+        );
+        assert_eq!(e.state(), EscrowState::Funded, "the vault stays open");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_non_allowlisted_mint_refuses() {
+        // AV-546: a configured allowlist that excludes the
+        // attestation's mint refuses before rate verification — a
+        // policy refusal, not a quote problem, even when the quote
+        // is perfectly signed — and the vault does not close.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[OTHER_MINT])
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote
+            ),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.state(), EscrowState::Funded, "the vault stays open");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_expired_quote_refuses() {
+        // AV-546: an expired quote refuses outright — expiry is
+        // checked inside verify_settlement_rate before the shared
+        // settlement, so nothing settles and the vault does not
+        // close; the same terminal step still lands under a live
+        // quote afterwards (exactly at expires_at is still valid).
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let now = EXPIRES_AT - 1_800;
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, now - 1);
+        assert_eq!(
+            e.release_and_close_with_settlement_rate(init, now, None, tak, &stale),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(EscrowError::SettlementRateExpired.code(), 348);
+        assert_eq!(e.state(), EscrowState::Funded, "the vault stays open");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        let live = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, now);
+        let (settled, _) = e
+            .release_and_close_with_settlement_rate(init, now, None, tak, &live)
+            .unwrap();
+        assert_eq!(settled.payout, 1_462_500, "exactly at expires_at is still valid");
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_bad_signature_leaves_vault_open() {
+        // AV-546 (the core assertion): either signature failing is
+        // SettlementRateInvalid, and the failure lands before any
+        // balance moves — the vault does not close, the state does
+        // not move, and every counter is exactly as it was. The
+        // terminal step then lands normally under the intact
+        // quote.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let mut quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        quote.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        assert_eq!(e.state(), EscrowState::Funded, "the vault stays open");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.penalty_paid(), 0);
+        let live =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let (settled, rent) = e
+            .release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &live,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 1_462_500);
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_partial_release_then_close_remainder() {
+        // AV-546: a partial release beforehand shrinks the
+        // remainder the atomic close settles — the conversion of
+        // the odd remainder floors each leg independently at the
+        // verified rate, and the funded counters accumulate the
+        // whole lockup across both calls.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        // Plain partial release of 333_333 funded units: fee
+        // floor(333_333 * 250 / 10_000) = 8_333.
+        e.release(init, EXPIRES_AT - 3_000, 333_333, None, tak).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 5, 3, 2_000_000_000);
+        let (settled, rent) = e
+            .release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote,
+            )
+            .unwrap();
+        // Remainder 666_667 funded units: fee floor(666_667 * 250
+        // / 10_000) = 16_666, payout 650_001. Settle units at 5/3,
+        // floored per leg: payout floor(650_001 * 5 / 3) =
+        // 1_083_335, fee floor(16_666 * 5 / 3) = 27_776.
+        assert_eq!(settled.payout, 1_083_335);
+        assert_eq!(settled.fee, 27_776);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 24_999);
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_penalty_leg_converts() {
+        // AV-546: the AV-216 late-delivery penalty leg prices on
+        // the full remainder in funded units before settlement
+        // (the AV-525 pre-read) and converts at the same rate as
+        // the payout and fee legs; the fee slices the post-penalty
+        // net, and the vault still closes atomically.
+        const DEADLINE: u64 = EXPIRES_AT - 7_200;
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_delivery_confirmation()
+            .unwrap()
+            .with_delivery_deadline(DEADLINE)
+            .unwrap()
+            .with_late_delivery_penalty_bps(500)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 10_800).unwrap();
+        e.confirm_delivery_at(tak, DEADLINE + 1).unwrap();
+        assert!(e.delivery_late());
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let (settled, rent) = e
+            .release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 3_600,
+                None,
+                tak,
+                &quote,
+            )
+            .unwrap();
+        // Funded units: penalty floor(1_000_000 * 500 / 10_000) =
+        // 50_000, net 950_000, fee floor(950_000 * 250 / 10_000) =
+        // 23_750, payout 926_250. Settle units at 3/2: payout
+        // 1_389_375, fee 35_625, penalty 75_000.
+        assert_eq!(settled.payout, 1_389_375);
+        assert_eq!(settled.fee, 35_625);
+        assert_eq!(settled.penalty, 75_000);
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.released_amount(), 950_000);
+        assert_eq!(e.fees_paid(), 23_750);
+        assert_eq!(e.penalty_paid(), 50_000);
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_rent_is_not_converted() {
+        // AV-546: the rent leg is native lamports, never converted
+        // at the settlement rate — the same figure
+        // `release_and_close` returns, whatever the quote says.
+        // A 10x rate scales the payout leg and leaves the rent
+        // exactly at the rent-exempt minimum.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 10, 1, 2_000_000_000);
+        let (settled, rent) = e
+            .release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 9_750_000, "the payout leg scales 10x");
+        assert_eq!(settled.fee, 250_000);
+        assert_eq!(
+            rent,
+            vault_close_rent_reclaimed(),
+            "the rent leg is lamports, unconverted"
+        );
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_close_leg_failure_rolls_back() {
+        // AV-546: if the close leg fails after the release leg
+        // succeeded (here the AV-106 pool guard: a non-empty
+        // neutralized-penalty pool refuses the close), the AV-50
+        // snapshot rollback restores state and counters exactly —
+        // nothing observable changes — and the same quote settles
+        // and closes once the pool is drained.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_insurance_pool()
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        e.pool_paid = 1;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote
+            ),
+            Err(EscrowError::InvalidPoolPayout)
+        );
+        assert_eq!(e.state(), EscrowState::Funded, "the release leg rolled back");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        e.pool_paid = 0;
+        let (settled, rent) = e
+            .release_and_close_with_settlement_rate(
+                init,
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 1_462_500);
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_stranger_refused_vault_stays_open() {
+        // AV-546: the rate gate passing does not widen authority —
+        // a stranger presenting a perfectly valid quote is still
+        // Unauthorized from the shared settlement, and the vault
+        // stays open with every counter untouched.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_and_close_with_settlement_rate(
+                [0xEE; 32],
+                EXPIRES_AT - 1_800,
+                None,
+                tak,
+                &quote
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.state(), EscrowState::Funded, "the vault stays open");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_mirror_emits_released_then_vault_closed() {
+        // AV-546: the events mirror emits the existing AV-50 pair
+        // in fixed order — `Released` with the settle-unit gross
+        // and fee, then `VaultClosed` with the lamport rent (no
+        // new event kind); a failed attestation emits nothing and
+        // closes nothing.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut indexed = IndexedEscrow::initialize(
+            init,
+            tak,
+            1_000_000,
+            EXPIRES_AT,
+            [0xE0; 32],
+            EXPIRES_AT - 500_000,
+        )
+        .unwrap()
+        .with_settlement_mint(SETTLE_MINT)
+        .unwrap()
+        .with_protocol_fee(250)
+        .unwrap();
+        indexed.fund(init, EXPIRES_AT - 400_000).unwrap();
+        let at = EXPIRES_AT - 300_000;
+        let mut bad =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        bad.taker_signature[0] ^= 0xFF;
+        let before = indexed.event_count();
+        assert!(indexed
+            .release_and_close_with_settlement_rate(init, None, tak, &bad, at)
+            .is_err());
+        assert_eq!(indexed.event_count(), before, "a failed attestation emits nothing");
+        assert_eq!(
+            indexed.inner().state(),
+            EscrowState::Funded,
+            "a failed attestation closes nothing"
+        );
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let (settled, rent) = indexed
+            .release_and_close_with_settlement_rate(init, None, tak, &quote, at)
+            .unwrap();
+        assert_eq!(settled.payout, 1_462_500);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(indexed.event_count(), before + 2);
+        let events = indexed.events();
+        let released = &events[events.len() - 2];
+        let closed = &events[events.len() - 1];
+        assert_eq!(released.kind, EscrowEventKind::Released);
+        assert_eq!(
+            (released.from, released.to),
+            (EscrowState::Funded, EscrowState::Released)
+        );
+        assert_eq!(released.amounts.payout, 1_500_000);
+        assert_eq!(released.amounts.fee, 37_500);
+        assert_eq!(closed.kind, EscrowEventKind::VaultClosed);
+        assert_eq!(
+            (closed.from, closed.to),
+            (EscrowState::Released, EscrowState::Closed)
+        );
+        assert_eq!(closed.amounts.rent_reclaimed, vault_close_rent_reclaimed());
+        assert_eq!(indexed.inner().state(), EscrowState::Closed);
+        assert_eq!(indexed.inner().released_amount(), 1_000_000);
+        assert_eq!(indexed.inner().fees_paid(), 25_000);
     }
 
     #[test]
@@ -89050,9 +89866,9 @@ pub(crate) mod anchor_idl_tests {
                 "TRANSIENT_PARAMS carries the {param} param"
             );
         }
-        // AV-545 adds `release_period_with_settlement_rate_oracle`
-        // (279 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 279, "no new IDL instruction");
+        // AV-546 adds `release_and_close_with_settlement_rate`
+        // (280 instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 280, "no new IDL instruction");
     }
 
     #[test]
@@ -97537,6 +98353,29 @@ pub(crate) mod anchor_idl_tests {
             "initializer_signature",
         ),
         ("release_period_with_settlement_rate", "taker_signature"),
+        // AV-546: the attestation's six fields are consumed at
+        // call time and never persisted — the settle mint is
+        // checked at call time against the bound settlement mint,
+        // the rate is checked at call time against the dual
+        // signatures, the expiry is checked at call time against
+        // the clock sysvar, and the signatures are verified at
+        // call time against the live parties (the AV-525 / AV-544
+        // precedent: there is no amount param — the full remainder
+        // accumulates into `released` inside release_and_close,
+        // not via a param, so there is no PARAM_FIELD_MAP entry
+        // for this instruction).
+        ("release_and_close_with_settlement_rate", "settle_mint"),
+        ("release_and_close_with_settlement_rate", "numerator"),
+        ("release_and_close_with_settlement_rate", "denominator"),
+        ("release_and_close_with_settlement_rate", "expires_at"),
+        (
+            "release_and_close_with_settlement_rate",
+            "initializer_signature",
+        ),
+        (
+            "release_and_close_with_settlement_rate",
+            "taker_signature",
+        ),
         // AV-95c: the atomic basket settlement's single destination is
         // consumed at call time and never persisted — the per-leg
         // `(mint, recipient, net_amount)` roster rides the returned
@@ -129464,6 +130303,24 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"release_period_with_settlement_rate_oracle"));
+    }
+
+    #[test]
+    fn release_and_close_with_settlement_rate_instruction_discriminator_is_pinned() {
+        // AV-546. IDL:
+        // sha256("global:release_and_close_with_settlement_rate")[..8]
+        // — the Anchor instruction discriminator, pinned here and
+        // in the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("release_and_close_with_settlement_rate"),
+            [39, 251, 188, 101, 73, 59, 81, 69]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"release_and_close_with_settlement_rate"));
     }
 
     #[test]

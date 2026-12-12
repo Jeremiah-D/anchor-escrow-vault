@@ -658,6 +658,19 @@
       "args": []
     },
     {
+      "name": "release_and_close_with_settlement_rate",
+      "discriminator": [39, 251, 188, 101, 73, 59, 81, 69],
+      "accounts": [],
+      "args": [
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "initialize_pause_authority",
       "discriminator": [138, 78, 3, 35, 190, 65, 44, 196],
       "accounts": [],
