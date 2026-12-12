@@ -16447,6 +16447,95 @@ impl IndexedEscrow {
         );
         Ok((settled, rent))
     }
+
+    /// Release the full remaining lockup to the taker in the
+    /// settlement mint at a live on-chain oracle rate and close
+    /// the vault account in one atomic instruction (mirrors
+    /// [`Escrow::release_and_close_with_settlement_rate_oracle`],
+    /// AV-547 — the program side of the oracle-rated settled
+    /// atomic close). Emits `Released` (`from == Funded`,
+    /// `to == Released`, settle-unit gross payout + fee) and
+    /// then `VaultClosed` (`from == Released`, `to == Closed`,
+    /// `rent_reclaimed` in native lamports, never converted at
+    /// the rate) — the existing AV-50 event pair in the same
+    /// fixed order, payout first, close second (no new event
+    /// kind, no `EventAmounts` change). The funded counters
+    /// (`released`, `fees_paid`, `penalty_paid`) still move in
+    /// funded units; the penalty leg is observable via the
+    /// `penalty_paid` counter like the plain settled path.
+    /// Returns `(`[`SettledRelease`]`, rent_reclaimed)` — the
+    /// three settle-unit legs plus the lamport rent. `at` is
+    /// both the event timestamp and the state machine's `now`
+    /// (so the AV-27 timelock gate sees the same clock the
+    /// event log records; the oracle quote's freshness is the
+    /// handler decode's job, before this mirror runs). A failed
+    /// rate emits nothing, settles nothing and closes nothing —
+    /// the vault stays `Funded` (the AV-36 `ReentryRejected`
+    /// exception aside — see `map_reentrant`).
+    ///
+    /// [`Escrow::release_and_close_with_settlement_rate_oracle`]: super::Escrow::release_and_close_with_settlement_rate_oracle
+    /// [`SettledRelease`]: crate::SettledRelease
+    pub fn release_and_close_with_settlement_rate_oracle(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: crate::SettlementRate,
+        at: u64,
+    ) -> Result<(crate::SettledRelease, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_and_close_with_settlement_rate_oracle(authority, at, mint, payout_to, rate);
+        let (settled, rent) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event
+        // exactly like the funded-unit gross rides
+        // `release_and_close`'s. It saturates rather than wraps:
+        // each leg is a floored conversion that saturates at
+        // u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the event gross saturates
+        // with it. The `VaultClosed` leg carries the rent in
+        // native lamports, unconverted.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            EscrowState::Released,
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.push_event(
+            EscrowEventKind::VaultClosed,
+            EscrowState::Released,
+            EscrowState::Closed,
+            EventAmounts::close(rent),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((settled, rent))
+    }
 }
 
 #[cfg(test)]

@@ -671,6 +671,12 @@
       ]
     },
     {
+      "name": "release_and_close_with_settlement_rate_oracle",
+      "discriminator": [81, 19, 26, 155, 102, 159, 149, 8],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "initialize_pause_authority",
       "discriminator": [138, 78, 3, 35, 190, 65, 44, 196],
       "accounts": [],

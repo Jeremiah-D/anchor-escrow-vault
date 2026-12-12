@@ -14842,6 +14842,129 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty, rent))
     }
 
+
+    /// Release the full remaining lockup to the taker in the
+    /// settlement mint at a live on-chain oracle rate and close
+    /// the vault account in the same atomic instruction (AV-547
+    /// — the program side of the
+    /// `Escrow::release_and_close_with_settlement_rate_oracle`
+    /// pure logic: the AV-50 atomic close settled at the
+    /// oracle's live price instead of the funded mint; the
+    /// oracle counterpart of AV-546's dual-signed quote). One
+    /// signature instead of two — no separate settled release
+    /// then `close_vault` — and the rent-exempt deposit returns
+    /// to the initializer together with the payout. Only the
+    /// initializer signs — like `release_and_close`, the
+    /// terminal step is the initializer's push path; the taker
+    /// does not sign the transaction, and no attestation is
+    /// signed at all: the rate comes from the oracle account,
+    /// which travels as the first remaining account (the
+    /// `read_oracle_quote` convention) and is decoded by
+    /// `read_oracle_settlement_rate` (a Pyth price account, or
+    /// the keeper 16-byte quote layout for Switchboard/keeper-fed
+    /// quotes). The oracle price is interpreted as settle-mint
+    /// units per funded-mint unit at 8-decimal fixed point
+    /// (`ORACLE_QUOTE_DECIMALS`), so the rate is `SettlementRate
+    /// { numerator: oracle_price, denominator: 10^8 }`. There
+    /// are no instruction params at all — the release always
+    /// covers the full remainder, the only amount that leaves
+    /// the vault closeable. `now` comes from the Solana clock
+    /// sysvar — never an instruction param, so the initializer
+    /// cannot fast-forward the quote's freshness or the AV-27
+    /// timelock. The decode fails closed (279/280/281) before
+    /// any settlement runs, so a dark, stale, or unreliable
+    /// oracle settles nothing and closes nothing — the vault
+    /// stays `Funded` with every counter untouched. Returns
+    /// `(taker_payout, fee, penalty, rent_reclaimed)` — the
+    /// three settle-unit legs plus the rent in native lamports,
+    /// deliberately never converted at the rate. `Funded` only;
+    /// the exact `release` gates (authority, mint binding,
+    /// payout policy AV-49, milestone plan, quorum, timelock
+    /// AV-27, amount math) then `close_vault`'s (AV-34) run
+    /// inside the shared settlement, and either leg failing
+    /// rolls the whole call back. Emits `Released` (from ==
+    /// Funded, to == Released, settle-unit gross) then
+    /// `VaultClosed` (from == Released, to == Closed,
+    /// rent_reclaimed) in fixed order — no new event kind.
+    pub fn release_and_close_with_settlement_rate_oracle(
+        ctx: Context<ReleaseAndCloseWithSettlementRateOracle>,
+    ) -> Result<(u64, u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar
+        // (see `release_and_close`) — never an instruction param,
+        // so the initializer cannot fast-forward the quote's
+        // freshness.
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-547: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing and
+        // closes nothing.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let (settled, rent) = escrow
+            .release_and_close_with_settlement_rate_oracle(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`)
+        // for the (payout, fee) legs, in settle units here — then
+        // the `close` constraint on
+        // `ReleaseAndCloseWithSettlementRateOracle` transfers the
+        // account's remaining lamports (the rent-exempt deposit,
+        // `rent` lamports, never converted at the rate) to
+        // `accounts.initializer` and zeroes the account.
+        // AV-18: two events in fixed order — `Released` (from ==
+        // Funded, to == Released, settle-unit gross payout + fee)
+        // then `VaultClosed` (from == Released, to == Closed,
+        // rent_reclaimed) — mirroring
+        // `escrow_state::IndexedEscrow::release_and_close_with_settlement_rate_oracle`.
+        // The gross saturates rather than wraps: each leg is a
+        // floored conversion that saturates at u64::MAX on a
+        // pathological rate (see `SettlementRate::convert`), so
+        // the event gross saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        let at = Clock::get()?.unix_timestamp as u64;
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Released,
+            from,
+            escrow_state::EscrowState::Released as u8,
+            gross,
+            settled.fee,
+            0,
+            at,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::VaultClosed,
+            escrow_state::EscrowState::Released as u8,
+            escrow.state() as u8,
+            0,
+            0,
+            0,
+            at,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty, rent))
+    }
+
     /// Settle one basket leg to the taker (AV-95b; mirrors
     /// `Escrow::release_basket`). The leg is named by its SPL token
     /// account's mint — the real build reads
@@ -22416,6 +22539,60 @@ pub struct ReleaseAndCloseWithSettlementRate<'info> {
     /// (`MintMismatch` otherwise). Unused on the native-SOL path —
     /// the state machine then requires `None`.
     pub vault_token_account: AccountInfo<'info>,
+}
+
+
+/// AV-547: accounts for
+/// `release_and_close_with_settlement_rate_oracle` — the
+/// oracle-rated settled atomic release-and-close. Mirrors
+/// `ReleaseAndClose` with no instruction params at all: the
+/// taker itself is deliberately *not* a signer — no attestation
+/// is signed here, the rate comes from the oracle account,
+/// which travels as `remaining_accounts[0]` (decoded by
+/// `read_oracle_settlement_rate` — a Pyth price account, or the
+/// keeper 16-byte quote layout). The vault closes through
+/// Anchor's `close` constraint in the same instruction that
+/// settles the payout, exactly like `ReleaseAndClose`.
+#[derive(Accounts)]
+pub struct ReleaseAndCloseWithSettlementRateOracle<'info> {
+    /// AV-547: the vault closes through Anchor's `close` constraint
+    /// in the same instruction that settles the payout — the
+    /// runtime transfers the account's lamports, including the
+    /// rent-exempt deposit (`escrow_state::vault_close_rent_reclaimed`,
+    /// in native lamports, never converted at the settlement
+    /// rate), to `initializer` and zeroes the account. `close`
+    /// implies `mut`.
+    #[account(mut, close = initializer)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer releases and closes; the state machine
+    /// checks the rate gate first, then authority before state
+    /// validity (`Unauthorized` otherwise, so strangers learn
+    /// nothing about state). A constraint in the real build
+    /// asserts `initializer.key() == vault.initializer`.
+    #[account(mut)]
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the release; receives the funds.
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49; see
+    /// `ReleaseAndClose`). The state machine requires it to satisfy
+    /// the escrow's payout policy: the taker, or a member of the
+    /// payout allowlist when one is configured
+    /// (`PayoutNotAllowlisted`, code 127, otherwise).
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// and the oracle quote freshness (never an instruction
+    /// param — a caller-supplied timestamp would let the
+    /// initializer fast-forward the lock or the quote).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `ReleaseAndClose`).
+    /// The real build reads this account's `mint` and the state
+    /// machine requires it to equal the bound `vault.mint`
+    /// (`MintMismatch` otherwise). Unused on the native-SOL path —
+    /// the state machine then requires `None`.
+    pub vault_token_account: AccountInfo<'info>,
+    // The oracle account travels as `remaining_accounts[0]`
+    // (decoded by `read_oracle_settlement_rate` — a Pyth price
+    // account, or the keeper 16-byte quote layout).
 }
 
 // --- Helpers (finalized during the real Anchor build) ---

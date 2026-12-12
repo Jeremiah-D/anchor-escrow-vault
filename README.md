@@ -317,6 +317,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `close_vaults(escrows, initializer, taker, filter)` (AV-79) | `Cancelled` / `Released` / `Settled` / `Split` (per vault) | `Closed` (per closed vault) | **off-chain batch** — no new on-chain instruction (each close is one `close_vault` instruction the initializer submits; the Anchor skeleton is unchanged). Every vault must name the same initializer **and** taker (dual-party binding; a mismatch fails that item with `Unauthorized`); `CloseVaultsFilter` selects by state / `expires_at` cutoff / amount range (non-matching vaults are *skipped*, reported — not failed); per-vault failure isolation — one vault's rejection never aborts the batch, and a paused vault fails with `Paused` (AV-46, per-vault gate inherited from `close_vault`); the rent-exempt deposit is summed across the batch via `vault_close_rent_reclaimed()` (never hardcoded); the indexed variant emits one `VaultClosed` per closed vault plus a single `VaultsBatchClosed` summary on the first closed vault's log |
 | `release_and_close(authority, now, payout_to)` (AV-50) | `Funded` | `Closed` (via `Released`) | initializer; releases the **full remaining lockup** to the taker and closes the vault in the **same instruction** — one signature instead of two; the payout policy, quorum, timelock and mint gates all apply as on `release`; either leg failing aborts the whole instruction (state/counters/events roll back); emits `Released` then `VaultClosed` in that order; returns `(taker_payout, fee, rent_reclaimed)` |
 | `release_and_close_with_settlement_rate(attestation)` (AV-546) | `Funded` | `Closed` (via `Released`) | initializer only (the initializer's push path, like `release_and_close`; the taker does not sign the transaction — the 'dual' signing is the rate attestation's two Ed25519 signatures); releases the **full remaining lockup** to the taker in the settlement mint at a dual-signed rate and closes the vault in the **same instruction** — one signature instead of a settled release plus a separate `close_vault`; the check order is the AV-525 rate gate in front of the shared atomic close — the settlement mint must be bound (`SettlementMintNotBound`, code 346, checked first), the rate attestation's mint must be allowlisted when a list is configured (`SettlementMintNotAllowlisted`, code 350), the quote must be live (`SettlementRateExpired`, code 348) and dual-signed over the bound mint with a non-zero denominator (`SettlementRateInvalid`, code 347), then the shared `release_and_close` (initializer-only authority, `Funded`-only, mint, payout policy, quorum / timelock gates, amount math, then the close leg with snapshot rollback); a failed attestation settles nothing and closes nothing (the vault stays `Funded`, every counter untouched); the AV-216 penalty prices on the full remainder and the AV-17 fee slices the post-penalty net, and each funded-unit leg (payout, fee, penalty) converts at the verified rate with floor rounding; the rent leg is **never converted** — `rent_reclaimed` is native lamports; `released` / `fees_paid` accumulate in funded units, so conservation is untouched and the settle-unit legs are transfer sizings; returns `(taker_payout, fee, penalty, rent_reclaimed)`; emits `Released` (settle-unit gross) then `VaultClosed` (lamport rent) in fixed order (no new event kind — an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit remainder) |
+| `release_and_close_with_settlement_rate_oracle()` (AV-547) | `Funded` | `Closed` (via `Released`) | initializer only (the initializer's push path, like `release_and_close`; the taker does not sign the transaction, and no attestation is signed at all — the rate comes from the oracle account, the first remaining account, decoded by `read_oracle_settlement_rate`); releases the **full remaining lockup** to the taker in the settlement mint at the oracle's live price and closes the vault in the **same instruction** — one signature instead of a settled release plus a separate `close_vault`; the decode fails closed before any settlement runs (invalid account 279, stale quote 280, unreliable quote 281), then the check order is the AV-528 rate gate in front of the shared atomic close — the settlement mint must be bound (`SettlementMintNotBound`, code 346, checked first), the bound mint must be allowlisted when a list is configured (`SettlementMintNotAllowlisted`, code 350), the rate must be non-zero (`SettlementRateInvalid`, code 347), then the shared `release_and_close` (initializer-only authority, `Funded`-only, mint, payout policy, quorum / timelock gates, amount math, then the close leg with snapshot rollback); a dark, stale, or unreliable oracle settles nothing and closes nothing (the vault stays `Funded`, every counter untouched); the AV-216 penalty prices on the full remainder and the AV-17 fee slices the post-penalty net, and each funded-unit leg (payout, fee, penalty) converts at the oracle rate with floor rounding; the rent leg is **never converted** — `rent_reclaimed` is native lamports; `released` / `fees_paid` accumulate in funded units, so conservation is untouched and the settle-unit legs are transfer sizings; returns `(taker_payout, fee, penalty, rent_reclaimed)`; emits `Released` (settle-unit gross) then `VaultClosed` (lamport rent) in fixed order (no new event kind — an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit remainder) |
 
 Rules: the initializer drives `fund`/`release`/`cancel`; any other caller
 gets `Unauthorized` (checked before state validity). An escrow that has
@@ -5368,6 +5369,28 @@ the rent leg is never converted: `rent_reclaimed` is native lamports
 returned by the account close. The indexer sees the same fixed
 `Released` → `VaultClosed` event pair, with the settle-unit gross on
 `Released`.
+
+AV-547 adds the program-level
+`release_and_close_with_settlement_rate_oracle()` instruction
+(discriminator [81, 19, 26, 155, 102, 159, 149, 8]) — the
+oracle-rated counterpart of AV-546: a settlement-mint-bound
+escrow's terminal step settles the full remainder at the
+oracle's live price and closes the vault in one instruction,
+instead of an oracle release followed by a separate
+`close_vault`. Only the initializer signs, like
+`release_and_close`; there are no instruction params at all —
+the rate comes from the oracle account (the first remaining
+account, decoded by `read_oracle_settlement_rate`, fail-closed
+279/280/281 before any settlement runs). The rate gate runs
+first (unbound mint 346, allowlist 350, zero rate 347), then
+the shared atomic close; a dark, stale, or unreliable oracle
+settles nothing and closes nothing — the vault stays `Funded`
+with every counter untouched. The payout, fee and penalty legs
+convert at the oracle rate with floor rounding, while the rent
+leg is never converted: `rent_reclaimed` is native lamports
+returned by the account close. The indexer sees the same fixed
+`Released` → `VaultClosed` event pair, with the settle-unit
+gross on `Released`.
 
 ## IDL pipeline (AV-29)
 
