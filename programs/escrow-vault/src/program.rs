@@ -3621,6 +3621,121 @@ pub mod escrow_vault {
         Ok((settled.legs, settled.fee, settled.penalty))
     }
 
+    /// Release the full lockup across the declared split
+    /// recipients, in the settlement mint at a live on-chain
+    /// oracle price (AV-543 — the program side of the
+    /// `Escrow::release_payout_split_with_settlement_rate_oracle`
+    /// pure logic: the AV-108 fixed-amount table settled at the
+    /// oracle's live price instead of the funded mint; the oracle
+    /// counterpart of AV-542's dual-signed quote). The initializer
+    /// signs, or their RELEASE-scoped operator (AV-104) — the
+    /// grant authorizes the action and the table pins the
+    /// destinations, so an operator cannot redirect a leg; no
+    /// attestation is signed — the rate comes from the oracle
+    /// account, which travels as the first remaining account (the
+    /// `read_oracle_quote` convention) and is decoded by
+    /// `read_oracle_settlement_rate` (a Pyth price account, or
+    /// the keeper 16-byte quote layout for Switchboard/keeper-fed
+    /// quotes). The oracle price is interpreted as settle-mint
+    /// units per funded-mint unit at 8-decimal fixed point
+    /// (`ORACLE_QUOTE_DECIMALS`), so the rate is `SettlementRate {
+    /// numerator: oracle_price, denominator: 10^8 }`. There is
+    /// deliberately no `amount`, no recipients and no bps param:
+    /// the pre-declared table is the destination set and the
+    /// release total is always the full locked amount. `now`
+    /// reads the clock sysvar (AV-27), so the caller cannot
+    /// fast-forward the quote's freshness. The per-leg transfers
+    /// ride `remaining_accounts` AFTER the oracle account —
+    /// `remaining_accounts[0]` is the oracle,
+    /// `remaining_accounts[1..]` are the legs in table order; the
+    /// handler asserts each account key-matches the declared
+    /// `payout_split()` table leg for leg (a swapped, missing or
+    /// extra recipient account fails closed with
+    /// `InvalidPayoutSplit` before any settlement runs). Returns
+    /// `(legs, fee, penalty)`: the per-recipient `(recipient,
+    /// net_share)` settle-unit legs in table order so the real
+    /// build can size each transfer, plus the settle-unit
+    /// protocol fee and penalty legs. Emits `ReleasedSplit` with
+    /// the settle-unit gross and fee; the real build stamps the
+    /// settle-unit legs on the event (mirroring
+    /// `IndexedEscrow::release_payout_split_with_settlement_rate_oracle`'s
+    /// roster stamp), so indexers read the exact transfer sizes
+    /// from the log.
+    pub fn release_payout_split_with_settlement_rate_oracle(
+        ctx: Context<ReleasePayoutSplitWithSettlementRateOracle>,
+    ) -> Result<(Vec<([u8; 32], u64)>, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar —
+        // never an instruction param.
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // The oracle account occupies remaining_accounts[0] and
+        // the legs travel as remaining_accounts[1..] in table
+        // order — the real build's transfer sizing; pin the
+        // wiring against the declared table (a swapped recipient
+        // account fails closed). The table is read before
+        // settlement: it is immutable destinations, and the
+        // settled legs keep its order.
+        let table = escrow.payout_split().as_slice();
+        require!(
+            ctx.remaining_accounts.len() == table.len() + 1,
+            ErrorCode::InvalidPayoutSplit
+        );
+        for (account, (recipient, _)) in ctx.remaining_accounts[1..].iter().zip(table.iter()) {
+            require_keys_eq!(
+                account.key(),
+                Pubkey::new_from_array(*recipient),
+                ErrorCode::InvalidPayoutSplit
+            );
+        }
+        // AV-543: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let settled = escrow
+            .release_payout_split_with_settlement_rate_oracle(
+                ctx.accounts.authority.key().to_bytes(),
+                now,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-18: the settle-unit gross (Σ settle legs + settle
+        // fee) rides the `ReleasedSplit` event exactly like the
+        // funded-unit gross rides `release_payout_split`'s; the
+        // table settles the full lockup, so from == Funded and
+        // to == Released. The gross saturates rather than wraps:
+        // each leg is a floored conversion that saturates at
+        // u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the event gross saturates
+        // with it.
+        let gross = settled
+            .legs
+            .iter()
+            .fold(0u64, |acc, (_, leg)| acc.saturating_add(*leg))
+            .saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::ReleasedSplit,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.legs, settled.fee, settled.penalty))
+    }
+
     /// Claim the remaining locked funds via the dead-man's switch
     /// (AV-109; mirrors `Escrow::claim_deadman`). The configured heir
     /// — and only the heir — calls with the clock sysvar; `now` is
@@ -18524,6 +18639,51 @@ pub struct ReleasePayoutSplitWithSettlementRate<'info> {
     // state machine pins every recipient against the payout policy
     // — the AV-96 denylist first, then the AV-49 allowlist when
     // one is configured (`PayoutDenied` / `PayoutNotAllowlisted`).
+}
+
+/// AV-543: accounts for
+/// `release_payout_split_with_settlement_rate_oracle` — the
+/// oracle-rated settled fixed-table split release. Mirrors
+/// `ReleasePayoutSplitWithSettlementRate` minus the attestation
+/// params: no attestation is signed here, so no taker account is
+/// needed — the rate comes from the oracle account, which travels
+/// as the first remaining account (the `read_oracle_quote`
+/// convention, decoded by `read_oracle_settlement_rate`), never as
+/// a named account. The legs travel as `remaining_accounts[1..]`
+/// in `payout_split()` table order —
+/// `remaining_accounts[0]` is the oracle — exactly like
+/// `release_payout_split`'s legs travel as `remaining_accounts`,
+/// shifted by one (the handler asserts the account keys match the
+/// declared table leg for leg).
+#[derive(Accounts)]
+pub struct ReleasePayoutSplitWithSettlementRateOracle<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// The initializer, or their RELEASE-scoped operator (AV-104);
+    /// the state machine enforces the scope (`Unauthorized`
+    /// otherwise). The split table pins the destinations, so an
+    /// operator cannot redirect a leg.
+    pub authority: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the timelock/quorum
+    /// gates and the quote freshness (never an instruction
+    /// param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The
+    /// real build funds the per-leg transfers from the vault's
+    /// holdings; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+    // The oracle account travels as `remaining_accounts[0]`
+    // (decoded by `read_oracle_settlement_rate` — a Pyth price
+    // account, or the keeper 16-byte quote layout). The
+    // per-recipient payout destinations travel as
+    // `remaining_accounts[1..]` in `payout_split()` table order:
+    // leg `i` transfers to `remaining_accounts[i + 1]`. The
+    // handler asserts the account keys match the declared table
+    // (a swapped recipient account fails closed with
+    // `InvalidPayoutSplit`), and the state machine pins every
+    // recipient against the payout policy — the AV-96 denylist
+    // first, then the AV-49 allowlist when one is configured
+    // (`PayoutDenied` / `PayoutNotAllowlisted`).
 }
 
 /// AV-149: accounts for `initialize_claimants` — same shape as

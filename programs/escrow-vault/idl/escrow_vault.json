@@ -1256,6 +1256,12 @@
       ]
     },
     {
+      "name": "release_payout_split_with_settlement_rate_oracle",
+      "discriminator": [211, 100, 25, 209, 2, 202, 110, 109],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "amend_payout_split_shares",
       "discriminator": [30, 128, 170, 82, 221, 33, 136, 211],
       "accounts": [],
