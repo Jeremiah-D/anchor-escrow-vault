@@ -15040,6 +15040,86 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release a subscription period to the taker in the
+    /// settlement mint at a dual-signed rate (mirrors
+    /// [`Escrow::release_period_with_settlement_rate`], AV-544 —
+    /// the program side of the attested settled period gate).
+    /// Emits `SubscriptionPeriodReleased` with the settle-unit
+    /// gross (`payout + fee`) in `amounts.payout` — the existing
+    /// AV-56 event kind is reused (no new event kind, no
+    /// `EventAmounts` change): `from == Funded`, `to == Funded`
+    /// — or `to == Released` on the last period. The funded
+    /// counters (`released`, `fees_paid`) still move in funded
+    /// units — `released` accumulates the full funded-unit
+    /// period tranche — and the penalty leg is observable via
+    /// the `penalty_paid` counter like the plain settled path
+    /// (zero on the period path — `release_period` prices no
+    /// late-delivery penalty). Returns the [`SettledRelease`] —
+    /// the taker payout leg (interest yield bundled in), the
+    /// fee leg (protocol fee with the streaming slice folded
+    /// in), and the late penalty leg, each in settlement-mint
+    /// units. `at` is both the event timestamp and the state
+    /// machine's `now` (due-date + AV-27 timelock gates). A
+    /// failed attestation emits nothing and moves nothing —
+    /// `subscription_next` does not advance.
+    ///
+    /// [`Escrow::release_period_with_settlement_rate`]: super::Escrow::release_period_with_settlement_rate
+    /// [`SettledRelease`]: crate::SettledRelease
+    pub fn release_period_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_period_with_settlement_rate(
+            authority,
+            at,
+            index,
+            mint,
+            payout_to,
+            attestation,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // funded-unit gross rides `release_period`'s. It
+        // saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological
+        // rate (see `SettlementRate::convert`), so the event gross
+        // saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok(settled)
+    }
+
     /// Crank a due subscription period permissionlessly (mirrors
     /// [`Escrow::crank_release_period`], AV-160; the subscription
     /// analogue of `IndexedEscrow::crank_expired`). Emits

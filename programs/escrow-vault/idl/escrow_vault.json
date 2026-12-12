@@ -869,6 +869,20 @@
       ]
     },
     {
+      "name": "release_period_with_settlement_rate",
+      "discriminator": [154, 83, 156, 191, 187, 207, 160, 181],
+      "accounts": [],
+      "args": [
+        {"name": "period_index", "type": "u8"},
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "crank_release_period",
       "discriminator": [14, 189, 219, 96, 0, 192, 234, 95],
       "accounts": [],

@@ -85,6 +85,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `update_panel_threshold(initializer, taker, new_threshold)` (AV-69) | `Uninitialized` | `Uninitialized` | **dual-signed** — the initializer AND the taker must both sign (one party alone, or a stranger pair, is `Unauthorized`); retunes the arbiter panel's M-of-N judgment threshold, 1 ≤ M ≤ N (`InvalidArbiterPanel`, code 136, for 0, above N, or no panel configured); a panel must be configured — there is no threshold to retune on a single-arbiter escrow; `Uninitialized` only — the threshold must be settled before the dispute starts, so an in-flight arbitration tallies under stable rules; the retune rewrites only the threshold — cast votes and the `voted` bitmask survive, counting continues under the new M; retuning to the current threshold is an idempotent no-op; emits `PanelThresholdChanged` only on an actual change |
 | `initialize_subscription(period_secs, periods, per_period)` (AV-56) | `Uninitialized` | `Uninitialized` | initializer (once, before funding — mutually exclusive with `initialize_milestones`; declares the periodic release schedule, back-scheduled from `expires_at`: period `i` is due at `expires_at - (periods-1-i) * period_secs`; validation — `period_secs` non-zero, `periods` in 1..=64, `per_period` non-zero, `periods * per_period` == locked amount (in u128), `expires_at != u64::MAX`, and the schedule must fit the lifetime — is `InvalidSubscription` otherwise) |
 | `release_period(period_index)` (AV-56) | `Funded` | `Funded` (partial) / `Released` (last period) | initializer only (the initializer's push path); strictly in-order (`period_index` must equal the next due period — skip-ahead and replay are `PeriodNotDue`) and due-date gated (`now >= due_at(period_index)` — `PeriodNotDue` otherwise); quorum satisfied when configured (`QuorumNotReached`), the timelock gate when a lock is configured (`now >= unlock_at` (AV-27) or `now >= fund_at + secs` (AV-64); `TimelockNotReached` — the timelock gates every taker payout path); `MintMismatch` / `PayoutNotAllowlisted` guard the fund movement like `release`; the protocol fee slices the period (`payout + fee == per_period`); vesting claim composes (not blocked); emits `SubscriptionPeriodReleased` |
+| `release_period_with_settlement_rate(period_index, attestation)` (AV-544) | `Funded` | `Funded` (partial) / `Released` (last period) | initializer only (the initializer's push path, like `release_period`; the taker does not sign the transaction — the 'dual' signing is the rate attestation's two Ed25519 signatures); the check order is the AV-525 rate gate in front of the shared period settlement — the settlement mint must be bound (`SettlementMintNotBound`, code 346, checked first), the rate attestation's mint must be allowlisted when a list is configured (`SettlementMintNotAllowlisted`, code 350), the quote must be live (`SettlementRateExpired`, code 348) and dual-signed over the bound mint with a non-zero denominator (`SettlementRateInvalid`, code 347), then the shared period settlement (initializer-only authority, `Funded`-only, swap-link, attached schedule, strict in-order sequence and due-date gate — both `PeriodNotDue` — mint, payout policy, quorum / timelock gates, amount math); a failed rate or a not-yet-due refusal settles nothing and does not consume the quote (`subscription_next`, the released bitmap and `released` are untouched); the AV-17 protocol fee slices the tranche and the AV-100 streaming slice folds into the same fee leg, the AV-107 interest yield bundles into the payout leg fee-free, and each funded-unit leg converts at the verified rate with floor rounding; the penalty leg is always zero on this path; `released` accumulates the full funded-unit tranche, so conservation is untouched and the settle-unit legs are transfer sizings; one live quote can settle several periods; returns the settle-unit `(taker_payout, fee, penalty)` legs; emits `SubscriptionPeriodReleased` with the settle-unit gross (no new event kind — an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit tranche, since the fold books a `SubscriptionPeriodReleased` gross as released) |
 | `crank_release_period(caller, now)` (AV-160) | `Funded` | `Funded` (partial) / `Released` (last period) | **anyone** — permissionless subscription-period crank (the subscription analogue of the AV-48 `crank_expired` Solana crank pattern): any key may release the next *due* subscription period when the initializer's push path is idle, no counterparty signature needed, so a keeper bot that is party to nothing keeps the schedule liveness-safe; anti-MEV — the payout is pinned to the taker (the state machine asserts the pin internally, the Anchor layer asserts the transfer account matches) and the caller receives zero (deliberately no keeper bounty on this crank); releases exactly `subscription_next` (`PeriodNotDue` when nothing is due); every other gate mirrors `release_period` (`Funded`, schedule required, due timing, `MintMismatch`, `QuorumNotReached`, `TimelockNotReached`, fee slices the period `payout + fee == per_period`); emits `SubscriptionPeriodReleased` with the cranker's key as caller |
 | `initialize_milestones(milestones)`          | `Uninitialized`| `Uninitialized` | initializer (once, before funding; tranche amounts must sum to the locked amount) |
 | `confirm_milestone(authority, index)`        | `Funded`       | — (no state change) | initializer **or** taker (in order; a milestone is confirmed once *both* parties confirmed) |
@@ -1175,6 +1176,31 @@ plays along rather than blocking: the tranche accumulates in the shared
 `released` counter, so a taker-pull `claim` composes on the same
 schedule, and the `checked_add` backstop (`ReleaseExceedsLocked`) keeps
 the counter from outrunning the lockup even when vesting drew first.
+AV-544 adds the program-level
+`release_period_with_settlement_rate(period_index, settle_mint,
+numerator, denominator, expires_at, initializer_signature,
+taker_signature)` instruction (discriminator
+[154, 83, 156, 191, 187, 207, 160, 181]) — the periodic counterpart
+of AV-525: each due subscription tranche settles in the settlement
+mint at a dual-signed quote instead of in funded units, so a
+subscription escrow bound to a settlement mint pays every period in
+stablecoin units without leaving the schedule. Only the initializer
+signs, like `release_period`; the taker's authorization is their
+Ed25519 signature inside the rate attestation. The rate gate runs
+first (unbound mint 346, allowlist 350, expired quote 348, wrong
+mint / zero denominator / bad signature 347), then the shared period
+settlement (strict in-order sequence and due-date gate, both
+`PeriodNotDue`, quorum / timelock, amount math); a failed rate or a
+not-yet-due refusal does not consume the quote and does not advance
+`subscription_next`, and one live quote can settle several periods.
+The payout leg bundles the interest yield and the fee leg folds the
+protocol fee and the streaming slice, each converted at the verified
+rate with floor rounding; the penalty leg is always zero. It emits
+`SubscriptionPeriodReleased` with the settle-unit gross (no new
+event kind — the period family keeps its period event; the fold
+books a `SubscriptionPeriodReleased` gross as released, so an
+indexer must treat a settle-unit gross as the transfer sizing).
+
 New vault fields (appended last): `subscription` (18 bytes: 1-byte
 discriminant + 17-byte schedule), `subscription_next` (u8),
 `subscription_released` (u64 bitmask) — 27 bytes, so the full vault is

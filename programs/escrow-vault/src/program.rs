@@ -7887,6 +7887,117 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Release one due subscription period to the taker in the
+    /// settlement mint at a dual-signed rate (AV-544 — the
+    /// program side of the
+    /// `Escrow::release_period_with_settlement_rate` pure logic:
+    /// the AV-56 periodic tranche settled at the parties' agreed
+    /// quote instead of the funded mint). Only the initializer
+    /// signs — like `release_period`, period release is the
+    /// initializer's push path; the taker does not sign the
+    /// transaction — the "dual" signing lives in the rate
+    /// attestation itself, one Ed25519 signature from each party
+    /// over the canonical quote message
+    /// (`settlement_rate_message`), verified by the state machine
+    /// against the escrow's live parties. The `period_index`
+    /// must equal the next due period (`PeriodNotDue` for
+    /// skip-ahead or replay: periods release strictly in order,
+    /// each exactly once) and the period must be due (`now >=
+    /// due_at`, read from the Solana clock sysvar — never an
+    /// instruction param, so the initializer cannot fast-forward
+    /// the quote's expiry either). The rate quote's six fields
+    /// (`settle_mint`, `numerator`, `denominator`, `expires_at`,
+    /// `initializer_signature`, `taker_signature`) ride as
+    /// discrete instruction params (the attestation struct
+    /// carries no AnchorSerialize derive, the
+    /// release_with_credential precedent). Returns `(taker_payout,
+    /// fee, penalty)` — the three settle-unit legs (the payout
+    /// leg bundles the AV-107 interest yield, the fee leg folds
+    /// the AV-17 protocol fee and the AV-100 streaming slice,
+    /// and the penalty leg is zero on this path). `Funded` only;
+    /// the schedule must be attached (`InvalidSubscription`);
+    /// the AV-04 quorum gate applies exactly as for
+    /// `release_period` (`QuorumNotReached`); the AV-27 timelock
+    /// gates every taker payout path (`TimelockNotReached` while
+    /// `now < unlock_at`); `MintMismatch` and
+    /// `PayoutNotAllowlisted` guard the fund movement like
+    /// `release_period`. The tranche accumulates in the shared
+    /// `released` counter in funded units, so a vesting `claim`
+    /// composes (not blocked). The last period moves `Funded ->
+    /// Released`. Emits `SubscriptionPeriodReleased` (`from ==
+    /// Funded`, `to == Funded` — or `Released` on the last
+    /// period; payout = settle-unit gross, fee = settle-unit
+    /// fee, refund = 0; no new event kind).
+    pub fn release_period_with_settlement_rate(
+        ctx: Context<ReleasePeriodWithSettlementRate>,
+        period_index: u8,
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar (see
+        // `release_period`) — never an instruction param, so the
+        // initializer cannot fast-forward the quote's expiry.
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-544: the attestation's six fields ride as discrete
+        // instruction params (the release_with_credential
+        // precedent: SettlementRateAttestation carries no
+        // AnchorSerialize derive, so the whole struct is never a
+        // param). The signatures are verified by the state machine
+        // against the escrow's live initializer and taker — a
+        // quote signed by anyone else settles nothing.
+        let attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        let settled = escrow
+            .release_period_with_settlement_rate(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                period_index,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                &attestation,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` — see
+        // `release_period` (the period payout settles as one
+        // payout + one fee leg, in settle units here).
+        // AV-18: `settled.payout + settled.fee` is the settle-unit
+        // gross; the final period carries to == Released. The
+        // gross saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological
+        // rate (see `SettlementRate::convert`), so the event gross
+        // saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Permissionless subscription-period crank (AV-160; mirrors
     /// `Escrow::crank_release_period` — the subscription analogue of
     /// the AV-48 `crank_expired` convention). ANY signer may release
@@ -20230,6 +20341,35 @@ pub struct ReleasePeriod<'info> {
     /// CHECK: Solana clock sysvar, read for the period due-date check
     /// (and the AV-27 timelock gate) — never an instruction param
     /// (see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-544: accounts for `release_period_with_settlement_rate` —
+/// the attested settled subscription-period release. Mirrors
+/// `ReleasePeriod` plus the rate attestation's six fields as
+/// instruction params: the taker itself is deliberately *not* a
+/// signer — the rate attestation's two Ed25519 signatures
+/// (initializer + taker over the canonical quote message) are its
+/// authorization.
+#[derive(Accounts)]
+pub struct ReleasePeriodWithSettlementRate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives period releases; the state machine
+    /// enforces the in-order, due-date, quorum and timelock gates.
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the period tranche; receives the funds.
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the period due-date check,
+    /// the AV-27 timelock gate and the quote expiry — never an
+    /// instruction param (see `Release`).
     pub clock: AccountInfo<'info>,
     /// CHECK: the vault's SPL token account (see `Release`). The real
     /// build reads its `mint` for the state machine's `MintMismatch`
