@@ -883,6 +883,14 @@
       ]
     },
     {
+      "name": "release_period_with_settlement_rate_oracle",
+      "discriminator": [59, 183, 184, 90, 247, 51, 237, 205],
+      "accounts": [],
+      "args": [
+        {"name": "period_index", "type": "u8"}
+      ]
+    },
+    {
       "name": "crank_release_period",
       "discriminator": [14, 189, 219, 96, 0, 192, 234, 95],
       "accounts": [],

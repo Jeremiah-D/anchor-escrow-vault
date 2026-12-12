@@ -7998,6 +7998,110 @@ pub mod escrow_vault {
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
+    /// Release one due subscription period to the taker in the
+    /// settlement mint at a live on-chain oracle price (AV-545
+    /// — the program side of the
+    /// `Escrow::release_period_with_settlement_rate_oracle`
+    /// pure logic: the AV-56 periodic tranche settled at the
+    /// oracle's live price instead of the funded mint; the
+    /// oracle counterpart of AV-544's dual-signed quote). Only
+    /// the initializer signs — like `release_period`, period
+    /// release is the initializer's push path; the taker does
+    /// not sign the transaction, and no attestation is signed
+    /// at all: a dual-signed quote per period is unrealistic
+    /// for a subscription, so the rate comes from the oracle
+    /// account, which travels as the first remaining account
+    /// (the `read_oracle_quote` convention) and is decoded by
+    /// `read_oracle_settlement_rate` (a Pyth price account, or
+    /// the keeper 16-byte quote layout for Switchboard/keeper-fed
+    /// quotes). The oracle price is interpreted as settle-mint
+    /// units per funded-mint unit at 8-decimal fixed point
+    /// (`ORACLE_QUOTE_DECIMALS`), so the rate is `SettlementRate
+    /// { numerator: oracle_price, denominator: 10^8 }`. The
+    /// `period_index` must equal the next due period
+    /// (`PeriodNotDue` for skip-ahead or replay: periods release
+    /// strictly in order, each exactly once) and the period
+    /// must be due (`now >= due_at`, read from the Solana clock
+    /// sysvar — never an instruction param, so the initializer
+    /// cannot fast-forward the quote's freshness either). The
+    /// decode fails closed (279/280/281) before any settlement
+    /// runs, so a dark, stale, or unreliable oracle settles
+    /// nothing and the period does not advance. Returns
+    /// `(taker_payout, fee, penalty)` — the three settle-unit
+    /// legs (the payout leg bundles the AV-107 interest yield,
+    /// the fee leg folds the AV-17 protocol fee and the AV-100
+    /// streaming slice, and the penalty leg is zero on this
+    /// path). `Funded` only; the schedule must be attached
+    /// (`InvalidSubscription`); the AV-04 quorum gate applies
+    /// exactly as for `release_period` (`QuorumNotReached`); the
+    /// AV-27 timelock gates every taker payout path
+    /// (`TimelockNotReached` while `now < unlock_at`);
+    /// `MintMismatch` and `PayoutNotAllowlisted` guard the fund
+    /// movement like `release_period`. The tranche accumulates
+    /// in the shared `released` counter in funded units, so a
+    /// vesting `claim` composes (not blocked). The last period
+    /// moves `Funded -> Released`. Emits
+    /// `SubscriptionPeriodReleased` (`from == Funded`, `to ==
+    /// Funded` — or `Released` on the last period; payout =
+    /// settle-unit gross, fee = settle-unit fee, refund = 0; no
+    /// new event kind).
+    pub fn release_period_with_settlement_rate_oracle(
+        ctx: Context<ReleasePeriodWithSettlementRateOracle>,
+        period_index: u8,
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar (see
+        // `release_period`) — never an instruction param, so the
+        // initializer cannot fast-forward the quote's freshness.
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-545: the oracle rate is decoded from the first
+        // remaining account — a Pyth price account validated by
+        // the AV-193 adapter, or the keeper 16-byte quote layout
+        // (see `read_oracle_settlement_rate`). The decode fails
+        // closed (279/280/281) before any settlement runs, so a
+        // dark, stale, or unreliable oracle settles nothing and
+        // the period does not advance.
+        let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
+        let settled = escrow
+            .release_period_with_settlement_rate_oracle(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                period_index,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                rate,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` — see
+        // `release_period` (the period payout settles as one
+        // payout + one fee leg, in settle units here).
+        // AV-18: `settled.payout + settled.fee` is the settle-unit
+        // gross; the final period carries to == Released. The
+        // gross saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological
+        // rate (see `SettlementRate::convert`), so the event gross
+        // saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Permissionless subscription-period crank (AV-160; mirrors
     /// `Escrow::crank_release_period` — the subscription analogue of
     /// the AV-48 `crank_expired` convention). ANY signer may release
@@ -20375,6 +20479,40 @@ pub struct ReleasePeriodWithSettlementRate<'info> {
     /// build reads its `mint` for the state machine's `MintMismatch`
     /// check; unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-545: accounts for
+/// `release_period_with_settlement_rate_oracle` — the
+/// oracle-rated settled subscription-period release. Mirrors
+/// `ReleasePeriodWithSettlementRate` minus the attestation
+/// params: no attestation is signed here, so the taker itself
+/// is deliberately *not* a signer — the rate comes from the
+/// oracle account, which travels as the first remaining
+/// account (the `read_oracle_quote` convention, decoded by
+/// `read_oracle_settlement_rate`), never as a named account.
+#[derive(Accounts)]
+pub struct ReleasePeriodWithSettlementRateOracle<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives period releases; the state machine
+    /// enforces the in-order, due-date, quorum and timelock gates.
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the period tranche; receives the funds.
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the period due-date check,
+    /// the AV-27 timelock gate and the quote freshness — never an
+    /// instruction param (see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+    // The oracle account travels as `remaining_accounts[0]`
+    // (decoded by `read_oracle_settlement_rate` — a Pyth price
+    // account, or the keeper 16-byte quote layout).
 }
 
 /// AV-160: accounts for `crank_release_period` — the permissionless
