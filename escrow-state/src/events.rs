@@ -15246,6 +15246,85 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Crank a due subscription period permissionlessly,
+    /// settled in the settlement mint at a dual-signed rate
+    /// (mirrors [`Escrow::crank_release_period_with_settlement_rate`],
+    /// AV-548 — the program side of the attested settled crank
+    /// gate). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross (`payout + fee`) in `amounts.payout` —
+    /// the existing AV-56 event kind is reused (no new event
+    /// kind, no `EventAmounts` change): `from == Funded`,
+    /// `to == Funded` — or `to == Released` on the last period.
+    /// The event's `caller` is the cranker's key
+    /// (the caller is marked as the crank, exactly like
+    /// [`IndexedEscrow::crank_release_period`]), so the indexer
+    /// distinguishes crank-driven settled period releases from
+    /// the initializer's push path; the payout itself is pinned
+    /// to the taker and the cranker receives zero. The funded
+    /// counters (`released`, `fees_paid`) still move in funded
+    /// units — `released` accumulates the full funded-unit
+    /// period tranche — and the penalty leg is observable via
+    /// the `penalty_paid` counter like the plain settled path
+    /// (zero on the period path — the crank prices no
+    /// late-delivery penalty). Returns the [`SettledRelease`] —
+    /// the taker payout leg (interest yield bundled in), the
+    /// fee leg (protocol fee with the streaming slice folded
+    /// in), and the late penalty leg, each in settlement-mint
+    /// units. `at` is both the event timestamp and the state
+    /// machine's `now` (due-date + AV-27 timelock gates). A
+    /// failed attestation emits nothing and moves nothing —
+    /// `subscription_next` does not advance.
+    ///
+    /// [`Escrow::crank_release_period_with_settlement_rate`]: super::Escrow::crank_release_period_with_settlement_rate
+    /// [`SettledRelease`]: crate::SettledRelease
+    pub fn crank_release_period_with_settlement_rate(
+        &mut self,
+        caller: [u8; 32],
+        mint: Option<[u8; 32]>,
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result =
+            self.inner
+                .crank_release_period_with_settlement_rate(caller, at, mint, attestation);
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // funded-unit gross rides `crank_release_period`'s. It
+        // saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological
+        // rate (see `SettlementRate::convert`), so the event gross
+        // saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            Some(caller),
+            Some(caller),
+        );
+        Ok(settled)
+    }
+
     /// Skip a milestone by mutual agreement (mirrors
     /// [`Escrow::skip_milestone`]). Emits `MilestoneSkipped` only when
     /// the skip executes (both approvals present); a lone approval emits

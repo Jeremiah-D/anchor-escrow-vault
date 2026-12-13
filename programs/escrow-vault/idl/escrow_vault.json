@@ -916,6 +916,19 @@
       "args": []
     },
     {
+      "name": "crank_release_period_with_settlement_rate",
+      "discriminator": [37, 66, 151, 106, 99, 205, 200, 128],
+      "accounts": [],
+      "args": [
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "initialize_extension",
       "discriminator": [147, 62, 136, 75, 36, 117, 185, 148],
       "accounts": [],

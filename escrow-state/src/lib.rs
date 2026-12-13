@@ -37418,6 +37418,136 @@ let fee = self.charge_protocol_fee(net_tranche)?;
         self.release_period_locked(None, now, self.subscription_next, mint, payout_to)
     }
 
+    /// Permissionless subscription-period crank settled in the
+    /// settlement mint at a dual-signed rate (AV-548 — Solana /
+    /// payment fintech: the AV-160 keeper crank meets the AV-544
+    /// attested settled period release, so a subscription escrow
+    /// bound to a settlement mint keeps liveness *and* stablecoin
+    /// denomination when the initializer's push path is idle —
+    /// the two no longer exclude each other). Any key may crank
+    /// the next due period; the cranker only relays the parties'
+    /// rate attestation — the "dual" signing lives in the
+    /// attestation itself (one Ed25519 signature from each party
+    /// over the canonical quote message), verified against the
+    /// escrow's live initializer and taker, never against the
+    /// caller. Anti-MEV by construction, exactly like
+    /// [`Escrow::crank_release_period`]: the payout destination
+    /// is pinned to the taker, the caller names no destination
+    /// and receives zero (deliberately no keeper bounty), and
+    /// the crank releases exactly `subscription_next`, so there
+    /// is no period index to skip or replay.
+    ///
+    /// The check order is the AV-544 rate gate in front of the
+    /// shared crank settlement: the settlement mint must be
+    /// bound ([`EscrowError::SettlementMintNotBound`], code 346,
+    /// checked first — an unbound escrow has no denomination to
+    /// settle in, so there is nothing to quote), then the live
+    /// allowlist gates the attestation's mint
+    /// ([`EscrowError::SettlementMintNotAllowlisted`], code 350,
+    /// a policy refusal before any rate verification — a quote
+    /// for a non-allowlisted mint fails before signatures are
+    /// checked, even when perfectly signed), then
+    /// [`verify_settlement_rate`] (expiry first —
+    /// [`EscrowError::SettlementRateExpired`], code 348 — then
+    /// the mint binding and the zero denominator, then both
+    /// signatures — [`EscrowError::SettlementRateInvalid`], code
+    /// 347), then the shared [`Escrow::crank_release_period`]
+    /// settlement (pause, reentrancy, no party-membership check,
+    /// `Funded` state, the AV-105 swap-link refusal, an attached
+    /// schedule, the due-date gate — [`EscrowError::PeriodNotDue`]
+    /// when nothing is due — the AV-16 funded-mint binding, the
+    /// AV-49 payout policy on the pinned taker, the quorum and
+    /// timelock gates, then the amount math). A failed rate
+    /// settles nothing and charges no fee, because every check
+    /// above runs before the crank touches any balance:
+    /// `subscription_next`, the released bitmap and `released`
+    /// are all untouched, so the same period can still settle
+    /// under a later quote — the attestation is a rate quote,
+    /// not a one-time voucher, and a not-yet-due refusal does
+    /// not consume it.
+    ///
+    /// Returns [`SettledRelease`]: the taker payout leg (the
+    /// period tranche net of fees, with the AV-107 interest
+    /// yield bundled in exactly like `crank_release_period`) and
+    /// the fee leg (the AV-17 protocol fee with the AV-100
+    /// streaming slice folded in), each converted from its
+    /// funded-unit value at the verified rate with floor
+    /// rounding (see [`SettlementRate::convert`]). The penalty
+    /// leg is the `penalty_paid` delta across the shared
+    /// settlement — zero on this path, because slash is
+    /// rejected on subscription-scheduled escrows (AV-82) and
+    /// the crank prices no late-delivery penalty — and is
+    /// carried for shape parity with the whole-amount settled
+    /// release. The funded counters (`released`, `fees_paid`)
+    /// still move in funded units: `released` accumulates the
+    /// full funded-unit period tranche, so funded-unit
+    /// conservation remains the audited identity and the
+    /// settle-unit legs are transfer sizings. The last period
+    /// still moves `Funded -> Released`, exactly like the
+    /// funded-unit crank. The rate quote is reusable within its
+    /// validity window and is re-verified on every call, so one
+    /// quote can crank several periods while it stays live.
+    ///
+    /// Orthogonal to [`Escrow::crank_release_period`] (that
+    /// settles the same tranche in funded units; this one
+    /// redenominates it), to
+    /// [`Escrow::release_period_with_settlement_rate`] (AV-544,
+    /// the initializer's push path at the same rate source —
+    /// this is the permissionless relay of the same quote), and
+    /// to [`Escrow::release_period_with_settlement_rate_oracle`]
+    /// (AV-545, the push path at the oracle rate source; an
+    /// oracle-priced crank is a separate question).
+    pub fn crank_release_period_with_settlement_rate(
+        &mut self,
+        caller: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        attestation: &SettlementRateAttestation,
+    ) -> Result<SettledRelease, EscrowError> {
+        // AV-544 first: the settlement-mint gate runs before any
+        // rate verification or conversion pricing — an unbound
+        // escrow has no denomination to settle in, so there is
+        // nothing to quote, and a non-allowlisted mint is a
+        // policy refusal, not a quote problem, so it fails before
+        // signatures are checked. The caller is not a party to
+        // the quote: it only relays the attestation, whose
+        // signatures verify against the live initializer and
+        // taker.
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &attestation.settle_mint,
+        )?;
+        let rate = verify_settlement_rate(
+            settle_mint,
+            self.initializer,
+            self.taker,
+            attestation,
+            now,
+        )?;
+        // The shared settlement: the next due period cranks
+        // exactly like `crank_release_period`, in funded units —
+        // payout pinned to the taker, the payout leg carries the
+        // AV-107 interest yield and the fee leg folds the AV-17
+        // protocol fee and the AV-100 streaming slice, both
+        // priced inside the shared core. The penalty leg is read
+        // off the `penalty_paid` counter across the call (the
+        // AV-544 precedent): zero on this path, since the crank
+        // never writes it. The counter can only grow across the
+        // call, so the subtraction cannot underflow.
+        let penalty_paid_before = self.penalty_paid;
+        let (payout_funded, fee_funded) = self.crank_release_period(caller, now, mint)?;
+        let penalty_funded = self.penalty_paid - penalty_paid_before;
+        Ok(SettledRelease {
+            payout: rate.convert(payout_funded),
+            fee: rate.convert(fee_funded),
+            penalty: rate.convert(penalty_funded),
+            settle_mint,
+        })
+    }
+
     /// Shared period-release core for [`Escrow::release_period`] (the
     /// initializer's push path) and [`Escrow::crank_release_period`]
     /// (the permissionless crank, AV-160). `authority: Some` runs the
@@ -44459,6 +44589,56 @@ pub(crate) mod anchor_idl_tests {
                             with the cranker's key as caller",
         },
         InstructionSpec {
+            // AV-548: the permissionless attested settled
+            // subscription-period crank — the program-level entry
+            // point for the
+            // `crank_release_period_with_settlement_rate` pure
+            // logic (the AV-160 keeper crank relaying the AV-544
+            // dual-signed quote, so liveness and stablecoin
+            // denomination no longer exclude each other). IDL:
+            // discriminator =
+            // sha256("global:crank_release_period_with_settlement_rate")[..8]
+            // = [37, 66, 151, 106, 99, 205, 200, 128] — the Anchor
+            // instruction discriminator for the
+            // crank_release_period_with_settlement_rate handler
+            // (pinned by the discriminator test below).
+            name: "crank_release_period_with_settlement_rate",
+            params: &[
+                (
+                    "settle_mint",
+                    "Pubkey",
+                    "instruction param; the settlement mint this quote prices — must equal the escrow's bound settlement mint (SettlementRateInvalid, code 347, otherwise, checked by verify_settlement_rate against the live binding)",
+                ),
+                (
+                    "numerator",
+                    "u64",
+                    "instruction param; the rate numerator (settle units per `denominator` funded units)",
+                ),
+                (
+                    "denominator",
+                    "u64",
+                    "instruction param; the rate denominator — zero is SettlementRateInvalid (code 347), a quote that divides by zero prices nothing",
+                ),
+                (
+                    "expires_at",
+                    "u64",
+                    "instruction param; the quote's own deadline — a crank at now > expires_at is SettlementRateExpired (code 348); exactly at expires_at is still valid, the AV-206 deadline convention",
+                ),
+                (
+                    "initializer_signature",
+                    "[u8; 64]",
+                    "instruction param; the initializer's 64-byte Ed25519 signature over the quote's canonical message (settlement_rate_message: domain || settle_mint || numerator || denominator || expires_at)",
+                ),
+                (
+                    "taker_signature",
+                    "[u8; 64]",
+                    "instruction param; the taker's 64-byte Ed25519 signature over the same canonical message — either signature failing is SettlementRateInvalid (code 347), so a prober learns nothing about which party's signature failed",
+                ),
+            ],
+            method: "Escrow::crank_release_period_with_settlement_rate",
+            input_mapping: "caller <- accounts.cranker (signer: ANY key — no party-membership check, the crank is permissionless; the cranker only relays the parties' rate attestation and receives zero — no keeper bounty on this crank, anti-MEV); the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent; neither party signs the transaction — the 'dual' signing lives in the attestation's two Ed25519 signatures over the quote, verified against the escrow's live initializer and taker, never against the caller); no period_index param — the crank releases exactly the next due period (subscription_next — PeriodNotDue when nothing is due, so no keeper can skip ahead or replay a settled period); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the cranker cannot fast-forward the quote's expiry or the due-date gate); mint <- the vault token account's mint, pinned exactly like crank_release_period; payout destination <- accounts.payout_to, asserted by the skeleton against the vault's pinned taker (the state machine pins it internally too, so a swapped account fails closed — the payout is pinned to the taker, the caller names no destination); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared crank settlement (pause, reentrancy, no party-membership check, Funded-only, the AV-105 swap-link refusal, an attached schedule — InvalidSubscription otherwise — the due-date gate, PeriodNotDue, the funded-mint binding, the AV-49 payout policy on the pinned taker, the quorum and timelock gates, then the amount math); a failed rate or a not-yet-due refusal settles nothing and does not consume the quote — subscription_next, the released bitmap and released are untouched, so the same period can still settle under the same quote once due; AV-17: the protocol fee slices the period tranche first and the AV-100 streaming slice folds into the same fee leg, the AV-107 interest yield bundles into the payout leg fee-free, and each funded-unit leg is then converted at the verified rate with floor rounding (see SettlementRate::convert); released accumulates the full funded-unit period tranche, so the conservation invariant is untouched and the settle-unit legs are transfer sizings; the penalty leg is the penalty_paid delta across the shared settlement — zero on this path, because the crank prices no late-delivery penalty; Funded -> Funded on a partial period, Funded -> Released on the last period, exactly like crank_release_period; returns (taker_payout, fee, penalty) — the three settle-unit legs; emits the SubscriptionPeriodReleased indexer event (from == Funded, to == Funded — or Released on the last period; payout = the settle-unit gross (payout + fee), fee = the settle-unit fee, refund = 0; no new event kind — the period family keeps its period event; the fold books a SubscriptionPeriodReleased gross as released, so an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit tranche) with the cranker's key as caller, so the indexer distinguishes crank-driven settled releases from the initializer's push path; the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call, so one live quote can crank several periods; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint, allowlist and subscription schedule are already stored)",
+        },
+        InstructionSpec {
             // AV-59: opt in to bounded expiry extension at setup time.
             name: "initialize_extension",
             params: &[(
@@ -47990,6 +48170,10 @@ pub(crate) mod anchor_idl_tests {
             // anyone may release the next due period, payout pinned to
             // the taker, caller receives zero (anti-MEV).
             "Escrow::crank_release_period",
+            // AV-548: the permissionless attested settled
+            // subscription-period crank (the AV-160 crank relaying
+            // the AV-544 dual-signed quote, program-wired here).
+            "Escrow::crank_release_period_with_settlement_rate",
             "Escrow::with_max_extension_secs",
             "Escrow::extend_expiry",
             // AV-63: absolute protocol-fee ceiling.
@@ -48598,7 +48782,9 @@ pub(crate) mod anchor_idl_tests {
         // AV-475 adds `amend_funding_start`;
         // AV-476 adds `amend_compound_interest`; AV-547 adds
         // `release_and_close_with_settlement_rate_oracle` with
-        // no params at all, so it does not join this list.)
+        // no params at all, so it does not join this list;
+        // AV-548 adds `crank_release_period_with_settlement_rate`
+        // with the attestation's six fields as params.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -48841,6 +49027,14 @@ pub(crate) mod anchor_idl_tests {
                 // handler); authority <- accounts.initializer, now
                 // <- clock sysvar, payout_to <- accounts.payout_to.
                 &"release_period_with_settlement_rate_oracle",
+                // AV-548: the attestation's six fields ride as
+                // instruction params (settle_mint, numerator,
+                // denominator, expires_at, initializer_signature,
+                // taker_signature); there is no period_index param
+                // — the crank releases exactly subscription_next;
+                // caller <- accounts.cranker (ANY key), now <-
+                // clock sysvar, payout pinned to the taker.
+                &"crank_release_period_with_settlement_rate",
                 &"initialize_extension",
                 &"initialize_fee_cap",
                 &"initialize_fee_schedule",
@@ -58844,6 +59038,498 @@ pub(crate) mod anchor_idl_tests {
         assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
         assert_eq!(ev.amounts.payout, 375_000);
         assert_eq!(ev.amounts.fee, 9_375);
+        assert_eq!(indexed.inner().subscription_next_period(), 1);
+        assert_eq!(indexed.inner().released_amount(), 250_000);
+        assert_eq!(indexed.inner().fees_paid(), 6_250);
+    }
+
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_instruction_spec_pinned() {
+        // AV-548: the INSTRUCTIONS table carries the program-level
+        // entry point for the permissionless attested settled
+        // subscription-period crank — the attestation's six fields
+        // as discrete params (no period_index: the crank releases
+        // exactly subscription_next), the cranker-as-caller
+        // mapping, the clock sysvar, and the measured check order
+        // (unbound mint first, then the allowlist, then the rate
+        // verification, then the shared crank settlement).
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "crank_release_period_with_settlement_rate")
+            .expect("INSTRUCTIONS carries crank_release_period_with_settlement_rate");
+        assert_eq!(
+            spec.method,
+            "Escrow::crank_release_period_with_settlement_rate"
+        );
+        assert_eq!(spec.params.len(), 6);
+        assert_eq!(spec.params[0].0, "settle_mint");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        assert_eq!(spec.params[1].0, "numerator");
+        assert_eq!(spec.params[1].1, "u64");
+        assert_eq!(spec.params[2].0, "denominator");
+        assert_eq!(spec.params[2].1, "u64");
+        assert_eq!(spec.params[3].0, "expires_at");
+        assert_eq!(spec.params[3].1, "u64");
+        assert_eq!(spec.params[4].0, "initializer_signature");
+        assert_eq!(spec.params[4].1, "[u8; 64]");
+        assert_eq!(spec.params[5].0, "taker_signature");
+        assert_eq!(spec.params[5].1, "[u8; 64]");
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateExpired",
+            "SettlementRateInvalid",
+            "PeriodNotDue",
+            "SubscriptionPeriodReleased",
+            "clock sysvar",
+            "cranker",
+            "permissionless",
+            "pinned to the taker",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the unbound-mint refusal runs before the allowlist, the
+        // rate verification, pause/state — and the caller is any
+        // key relaying the quote (neither party signs the
+        // transaction; the 'dual' signing is the attestation).
+        assert!(
+            spec.input_mapping.contains("FIRST, before the allowlist"),
+            "input_mapping pins the unbound-mint-first order"
+        );
+        assert!(
+            spec.input_mapping.contains("no party-membership check"),
+            "input_mapping pins the permissionless shape"
+        );
+        // The attestation's six fields are transient and carry no
+        // PARAM_FIELD_MAP entry (there is no period_index param to
+        // map — the crank releases exactly subscription_next).
+        for param in [
+            "settle_mint",
+            "numerator",
+            "denominator",
+            "expires_at",
+            "initializer_signature",
+            "taker_signature",
+        ] {
+            assert!(
+                TRANSIENT_PARAMS
+                    .contains(&("crank_release_period_with_settlement_rate", param)),
+                "TRANSIENT_PARAMS carries the {param} param"
+            );
+            assert!(
+                !PARAM_FIELD_MAP.iter().any(|(ix, p, _)| {
+                    *ix == "crank_release_period_with_settlement_rate" && *p == param
+                }),
+                "PARAM_FIELD_MAP has no {param} entry"
+            );
+        }
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_checked_in_idl_carries_instruction() {
+        // AV-548: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the six attestation
+        // args (the generator in idl_json.rs derives them from
+        // the INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains(
+                "\"name\": \"crank_release_period_with_settlement_rate\""
+            ),
+            "checked-in IDL carries crank_release_period_with_settlement_rate"
+        );
+        assert!(
+            idl.contains("[37, 66, 151, 106, 99, 205, 200, 128]"),
+            "checked-in IDL pins the AV-548 discriminator"
+        );
+        for arg in [
+            r#"{"name": "settle_mint", "type": "publicKey"}"#,
+            r#"{"name": "numerator", "type": "u64"}"#,
+            r#"{"name": "denominator", "type": "u64"}"#,
+            r#"{"name": "expires_at", "type": "u64"}"#,
+            r#"{"name": "initializer_signature", "type": {"array": ["u8", 64]}}"#,
+            r#"{"name": "taker_signature", "type": {"array": ["u8", 64]}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_settles_period_at_the_quote() {
+        // AV-548: the happy path — an arbitrary third-party caller
+        // relays the parties' quote and cranks the due period;
+        // the AV-17 fee slices the tranche in funded units and
+        // the payout and fee legs convert at the verified rate.
+        // The caller names no destination: the payout is pinned
+        // to the taker by the shared crank core.
+        let (mut e, init_key, taker_key) = settlement_rate_subscription_escrow();
+        let due0 = EXPIRES_AT - 300_000;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &quote)
+            .unwrap();
+        // Funded units: fee floor(250_000 * 250 / 10_000) = 6_250,
+        // payout 243_750. Settle units at 3/2: payout 365_625,
+        // fee 9_375, penalty 0.
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(settled.fee, 9_375);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(
+            settled.payout + settled.fee,
+            375_000,
+            "payout + fee == converted tranche"
+        );
+        // The funded counters still move in funded units:
+        // `released` accumulates the full period tranche,
+        // `fees_paid` the funded fee — and the schedule advances
+        // exactly one period.
+        assert_eq!(e.released_amount(), 250_000);
+        assert_eq!(e.fees_paid(), 6_250);
+        assert_eq!(e.penalty_paid(), 0);
+        assert_eq!(e.subscription_next_period(), 1);
+        assert_eq!(e.subscription_released_periods(), 0b0001);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_unbound_mint_refuses_first() {
+        // AV-548: the settled crank on an escrow with no
+        // settlement mint bound refuses fail-closed — there is no
+        // denomination to settle in. The unbound check runs
+        // before the allowlist, the rate verification, and the
+        // shared crank settlement.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_subscription(100_000, 4, 250_000)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 400_000).unwrap();
+        let due0 = EXPIRES_AT - 300_000;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &quote),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_non_allowlisted_mint_refuses() {
+        // AV-548: a configured allowlist that excludes the
+        // attestation's mint refuses before rate verification —
+        // a policy refusal, not a quote problem, even when the
+        // relayed quote is perfectly signed.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_settlement_mint_allowlist(&[OTHER_MINT])
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_subscription(100_000, 4, 250_000)
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 400_000).unwrap();
+        let due0 = EXPIRES_AT - 300_000;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &quote),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.subscription_released_periods(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_expired_quote_refuses() {
+        // AV-548: an expired quote refuses outright — expiry is
+        // checked inside verify_settlement_rate before the shared
+        // crank settlement, so the period does not advance and no
+        // fee is charged; the same period still cranks under a
+        // live quote afterwards.
+        let (mut e, init_key, taker_key) = settlement_rate_subscription_escrow();
+        let due0 = EXPIRES_AT - 300_000;
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, due0 - 1);
+        assert_eq!(
+            e.crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &stale),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(EscrowError::SettlementRateExpired.code(), 348);
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        let live =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, due0);
+        let settled = e
+            .crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &live)
+            .unwrap();
+        assert_eq!(settled.payout, 365_625, "exactly at expires_at is still valid");
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_bad_signature_refuses() {
+        // AV-548: either signature failing is
+        // SettlementRateInvalid — relaying a forged quote settles
+        // nothing, and the failure lands before any balance
+        // moves, so the schedule, the bitmap and the counters are
+        // untouched.
+        let (mut e, init_key, taker_key) = settlement_rate_subscription_escrow();
+        let due0 = EXPIRES_AT - 300_000;
+        let mut quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        quote.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &quote),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.subscription_released_periods(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_not_due_refuses_and_quote_survives() {
+        // AV-548: an early crank is PeriodNotDue from the shared
+        // crank settlement — and the attestation is a rate quote,
+        // not a one-time voucher, so the refusal does not consume
+        // it: the same quote cranks the period once it is due.
+        let (mut e, init_key, taker_key) = settlement_rate_subscription_escrow();
+        let due0 = EXPIRES_AT - 300_000;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.crank_release_period_with_settlement_rate([0xEE; 32], due0 - 1, None, &quote),
+            Err(EscrowError::PeriodNotDue)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        let settled = e
+            .crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &quote)
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_floor_exact_with_interest_and_streaming() {
+        // AV-548: the payout leg bundles the AV-107 interest
+        // yield and the fee leg folds the AV-100 streaming slice,
+        // both priced in funded units inside the shared crank
+        // settlement and then converted at the same rate with
+        // floor rounding. Same fixture as the AV-544 floor test:
+        // a 100_000_000 lockup in 4 periods of 25_000_000, funded
+        // 3_153_600 seconds before period 0 is due, 10% interest
+        // and a 1-per-second streaming fee.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 100_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_interest(1_000)
+            .unwrap()
+            .with_streaming_fee(1)
+            .unwrap()
+            .with_subscription(100_000, 4, 25_000_000)
+            .unwrap();
+        let due0 = EXPIRES_AT - 300_000;
+        e.fund(init, due0 - 3_153_600).unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 5, 3, 2_000_000_000);
+        let settled = e
+            .crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &quote)
+            .unwrap();
+        // Funded units: protocol fee 625_000; streaming
+        // 3_153_600; fee leg 3_778_600. Interest 1_000_000 bundled
+        // fee-free into the payout: 22_221_400. Settle units at
+        // 5/3, floored: payout 37_035_666, fee 6_297_666.
+        assert_eq!(settled.payout, 37_035_666);
+        assert_eq!(settled.fee, 6_297_666);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(e.fees_paid(), 3_778_600);
+        assert_eq!(e.streaming_fees_accrued(), 3_153_600);
+        assert_eq!(e.released_amount(), 25_000_000);
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_fee_charged_once_per_period() {
+        // AV-548: the fee is charged once per period tranche —
+        // cranking two periods under one reusable quote (by two
+        // different third-party callers) charges the funded fee
+        // twice in total, once per period, never twice for the
+        // same period.
+        let (mut e, init_key, taker_key) = settlement_rate_subscription_escrow();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let first = e
+            .crank_release_period_with_settlement_rate(
+                [0xEE; 32],
+                EXPIRES_AT - 300_000,
+                None,
+                &quote,
+            )
+            .unwrap();
+        assert_eq!(first.fee, 9_375);
+        assert_eq!(e.fees_paid(), 6_250);
+        let second = e
+            .crank_release_period_with_settlement_rate(
+                [0xDD; 32],
+                EXPIRES_AT - 200_000,
+                None,
+                &quote,
+            )
+            .unwrap();
+        assert_eq!(second.payout, 365_625, "one live quote cranks several periods");
+        assert_eq!(second.fee, 9_375);
+        assert_eq!(e.fees_paid(), 12_500);
+        assert_eq!(e.released_amount(), 500_000);
+        assert_eq!(e.subscription_next_period(), 2);
+        assert_eq!(e.subscription_released_periods(), 0b0011);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_last_period_releases() {
+        // AV-548: cranking every period at the quote walks the
+        // schedule to the end — the last period moves Funded ->
+        // Released exactly like the funded-unit crank, with the
+        // full lockup accumulated in `released` funded units.
+        let (mut e, init_key, taker_key) = settlement_rate_subscription_escrow();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        for i in 0..4u8 {
+            let due = EXPIRES_AT - (3 - i as u64) * 100_000;
+            let settled = e
+                .crank_release_period_with_settlement_rate([0xEE; 32], due, None, &quote)
+                .unwrap();
+            assert_eq!(settled.payout, 365_625);
+            assert_eq!(settled.fee, 9_375);
+        }
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.subscription_next_period(), 4);
+        assert_eq!(e.subscription_released_periods(), 0b1111);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_failure_does_not_advance_schedule() {
+        // AV-548: every failure mode — expired quote, bad
+        // signature, not-yet-due — leaves subscription_next, the
+        // released bitmap, `released` and `fees_paid` exactly as
+        // they were; the period then cranks normally.
+        let (mut e, init_key, taker_key) = settlement_rate_subscription_escrow();
+        let due0 = EXPIRES_AT - 300_000;
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, due0 - 1);
+        assert!(e
+            .crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &stale)
+            .is_err());
+        let mut bad =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        bad.initializer_signature[0] ^= 0xFF;
+        assert!(e
+            .crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &bad)
+            .is_err());
+        let live =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert!(e
+            .crank_release_period_with_settlement_rate([0xEE; 32], due0 - 1, None, &live)
+            .is_err());
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.subscription_released_periods(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        e.crank_release_period_with_settlement_rate([0xEE; 32], due0, None, &live)
+            .unwrap();
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_mirror_emits_subscription_period_released() {
+        // AV-548: the events mirror emits the existing
+        // SubscriptionPeriodReleased kind (no new event kind)
+        // with the settle-unit gross and fee and the cranker
+        // recorded as caller; a failed attestation emits nothing.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut indexed = IndexedEscrow::initialize(
+            init,
+            tak,
+            1_000_000,
+            EXPIRES_AT,
+            [0xE0; 32],
+            EXPIRES_AT - 500_000,
+        )
+        .unwrap()
+        .with_settlement_mint(SETTLE_MINT)
+        .unwrap()
+        .with_protocol_fee(250)
+        .unwrap()
+        .with_subscription(100_000, 4, 250_000)
+        .unwrap();
+        indexed.fund(init, EXPIRES_AT - 400_000).unwrap();
+        let due0 = EXPIRES_AT - 300_000;
+        let cranker = [0xEE; 32];
+        let mut bad =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        bad.taker_signature[0] ^= 0xFF;
+        let before = indexed.event_count();
+        assert!(indexed
+            .crank_release_period_with_settlement_rate(cranker, None, &bad, due0)
+            .is_err());
+        assert_eq!(indexed.event_count(), before, "a failed attestation emits nothing");
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = indexed
+            .crank_release_period_with_settlement_rate(cranker, None, &quote, due0)
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(settled.fee, 9_375);
+        assert_eq!(settled.penalty, 0);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::SubscriptionPeriodReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 375_000);
+        assert_eq!(ev.amounts.fee, 9_375);
+        assert_eq!(ev.caller, Some(cranker), "caller recorded as cranker");
         assert_eq!(indexed.inner().subscription_next_period(), 1);
         assert_eq!(indexed.inner().released_amount(), 250_000);
         assert_eq!(indexed.inner().fees_paid(), 6_250);
@@ -90641,8 +91327,10 @@ pub(crate) mod anchor_idl_tests {
         // AV-546 adds `release_and_close_with_settlement_rate`
         // (280 instructions); AV-547 adds
         // `release_and_close_with_settlement_rate_oracle` (281
+        // instructions); AV-548 adds
+        // `crank_release_period_with_settlement_rate` (282
         // instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 281, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 282, "no new IDL instruction");
     }
 
     #[test]
@@ -99127,6 +99815,25 @@ pub(crate) mod anchor_idl_tests {
             "initializer_signature",
         ),
         ("release_period_with_settlement_rate", "taker_signature"),
+        // AV-548: the attestation's six fields are consumed at
+        // call time and never persisted — the settle mint is
+        // checked at call time against the bound settlement mint,
+        // the rate is checked at call time against the dual
+        // signatures, the expiry is checked at call time against
+        // the clock sysvar, and the signatures are verified at
+        // call time against the live parties (the AV-525 / AV-544
+        // precedent: there is no period_index param — the crank
+        // releases exactly subscription_next, so there is no
+        // PARAM_FIELD_MAP entry for this instruction).
+        ("crank_release_period_with_settlement_rate", "settle_mint"),
+        ("crank_release_period_with_settlement_rate", "numerator"),
+        ("crank_release_period_with_settlement_rate", "denominator"),
+        ("crank_release_period_with_settlement_rate", "expires_at"),
+        (
+            "crank_release_period_with_settlement_rate",
+            "initializer_signature",
+        ),
+        ("crank_release_period_with_settlement_rate", "taker_signature"),
         // AV-546: the attestation's six fields are consumed at
         // call time and never persisted — the settle mint is
         // checked at call time against the bound settlement mint,
@@ -131077,6 +131784,25 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"release_period_with_settlement_rate_oracle"));
+    }
+
+
+    #[test]
+    fn crank_release_period_with_settlement_rate_instruction_discriminator_is_pinned() {
+        // AV-548. IDL:
+        // sha256("global:crank_release_period_with_settlement_rate")[..8]
+        // — the Anchor instruction discriminator, pinned here and
+        // in the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("crank_release_period_with_settlement_rate"),
+            [37, 66, 151, 106, 99, 205, 200, 128]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"crank_release_period_with_settlement_rate"));
     }
 
     #[test]
