@@ -7735,13 +7735,20 @@ pub mod escrow_vault {
     /// sign — the attestation signature is its authorization. `now`
     /// reads the clock sysvar (AV-27). Returns `(taker_payout, fee)`
     /// like `release_milestone`; emits `MilestoneReleased` (no new
-    /// event kind). AV-552: on a price-gated escrow (`price_gate`
+    /// event kind). AV-553: on a TWAP-gated escrow (`twap_gate`
     /// is `Some`) the oracle account travels as the first remaining
-    /// account and the tranche settles only when the AV-113 gate
-    /// is satisfied (`PriceGateNotSatisfied` otherwise, tranche
-    /// and attestation unconsumed) — the same automatic routing
-    /// `release_milestone` has (AV-550). The TWAP gate is not read
-    /// here (AV-553).
+    /// account feeding quote + history and the tranche settles
+    /// only when the AV-128 TWAP gate (then the AV-113
+    /// single-point gate, when also configured) is satisfied
+    /// (`TwapGateNotSatisfied` / `PriceGateNotSatisfied` otherwise,
+    /// tranche and attestation unconsumed). AV-552: on a
+    /// price-gated escrow (`price_gate` is `Some`) the oracle
+    /// account travels as the first remaining account and the
+    /// tranche settles only when the AV-113 gate is satisfied
+    /// (`PriceGateNotSatisfied` otherwise, tranche and
+    /// attestation unconsumed) — the same automatic routing
+    /// `release_milestone` has (AV-550/AV-551), with the same
+    /// TWAP > price > plain priority.
     pub fn release_milestone_verified(
         ctx: Context<ReleaseMilestoneVerified>,
         index: u8,
@@ -7782,17 +7789,44 @@ pub mod escrow_vault {
             expires_at,
             signature,
         };
-        // AV-552: when a price gate is configured, the verified
-        // milestone release routes through the price-gated entry
+        // AV-553: when a TWAP gate is configured, the verified
+        // milestone release routes through the twap-gated entry
         // point and the oracle account (first remaining account)
-        // feeds the quote — exactly like `release_milestone`
-        // (AV-550), so a gated escrow's verified tranches cannot
-        // bypass the market condition. The slot gate above still
-        // runs first; a missing or short oracle account fails
-        // closed in `read_oracle_quote` before any settlement.
-        // Ungated escrows take the plain verified path exactly as
-        // before.
-        let (payout, fee) = if escrow.price_gate().is_some() {
+        // feeds the quote history — exactly like
+        // `release_milestone` (AV-551), and the twap-gated entry
+        // point also enforces the AV-113 single-point gate when
+        // both are configured, so the TWAP gate takes precedence
+        // in routing. A missing or short oracle account fails
+        // closed in `read_oracle_quote` / `read_oracle_history`
+        // before any settlement.
+        // AV-552: when only a price gate is configured, the
+        // verified milestone release routes through the
+        // price-gated entry point and the oracle account (first
+        // remaining account) feeds the quote — exactly like
+        // `release_milestone` (AV-550), so a gated escrow's
+        // verified tranches cannot bypass the market condition.
+        // The slot gate above still runs first; a missing or short
+        // oracle account fails closed in `read_oracle_quote`
+        // before any settlement. Ungated escrows take the plain
+        // verified path exactly as before.
+        let (payout, fee) = if escrow.twap_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            escrow
+                .release_milestone_verified_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    index,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    vault_key.to_bytes(),
+                    &attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow

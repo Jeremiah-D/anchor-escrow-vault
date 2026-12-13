@@ -35276,8 +35276,10 @@ let fee = self.charge_protocol_fee(taker_amount)?;
     /// through `remaining_accounts[0]` exactly like
     /// `release_milestone`, so a price-gated escrow's verified
     /// tranches can no longer bypass the market condition the
-    /// plain verified path never read. (The TWAP gate is not read
-    /// here — that routing is AV-553.)
+    /// plain verified path never read. (When a TWAP gate is also
+    /// configured the handler routes through
+    /// [`Escrow::release_milestone_verified_twap_gated`] instead,
+    /// AV-553, which enforces both gates.)
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
     /// [`EscrowEventKind::MilestoneReleased`](crate::EscrowEventKind::MilestoneReleased)
@@ -35294,6 +35296,57 @@ let fee = self.charge_protocol_fee(taker_amount)?;
         attestation: &MilestoneAttestation,
         feed: &dyn PriceFeed,
     ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_milestone_verified(authority, now, index, mint, payout_to, vault, attestation)
+    }
+
+    /// Release a milestone through the verifier gate *and* the
+    /// AV-128 TWAP price gate (AV-553; mirrors
+    /// [`Escrow::release_milestone_verified`]). Same dual-gate
+    /// ordering as [`Escrow::release_milestone_twap_gated`]
+    /// (AV-551): the TWAP gate first, then the AV-113 single-point
+    /// price gate when also configured — both configured
+    /// conditions must hold, so a verified tranche cannot settle
+    /// on a momentarily spiked spot price the window average
+    /// contradicts, nor on a satisfied average under a spot price
+    /// the single-point gate refuses. Both gates run before the
+    /// attestation checks (gate-first rationale as in
+    /// [`Escrow::release_milestone_verified_price_gated`],
+    /// AV-552); a gate failure consumes nothing — the tranche's
+    /// released bit and the `released` counter stay untouched and
+    /// the attestation is not consumed, so the same attestation
+    /// can settle the tranche once the market condition holds
+    /// (within its expiry). With no TWAP gate configured this
+    /// degrades to
+    /// [`Escrow::release_milestone_verified_price_gated`] (the
+    /// `require_twap_gate` no-op) — the Anchor
+    /// `release_milestone_verified` handler routes here only when
+    /// `twap_gate` is `Some`, feeding the oracle account's quote
+    /// and history through `remaining_accounts[0]` exactly like
+    /// `release_milestone`, so a TWAP-gated escrow's verified
+    /// tranches can no longer bypass the manipulation-resistant
+    /// condition the plain verified path never read.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::MilestoneReleased`](crate::EscrowEventKind::MilestoneReleased)
+    /// exactly like a plain verified release — the gate is a
+    /// check, not a lifecycle move.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_milestone_verified_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        vault: [u8; 32],
+        attestation: &MilestoneAttestation,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
         self.release_milestone_verified(authority, now, index, mint, payout_to, vault, attestation)
     }
@@ -43313,7 +43366,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_milestone_verified",
-            input_mapping: "index + the attestation's five fields <- params (vault, milestone_index, tranche_hash, expires_at, signature — the attestation travels as discrete instruction params, never as one struct: MilestoneAttestation carries no AnchorSerialize derive, the release_with_credential precedent); authority <- accounts.initializer (signer) — the initializer only, along the release_milestone initializer-as-authority shape (NOT dual-signed: the verified path inherits release_milestone's single-authority gate — the backlog's 'dual-signature' sketch was wrong against the AV-210 pure logic, which calls require_initializer once inside release_milestone_inner); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the attestation's expiry); the slot timelock reads the clock sysvar's slot exactly like release_milestone (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the handler asserts the vault param equals accounts.vault's key (MilestoneAttestationInvalid, code 326, otherwise — the pure logic recomputes the tranche hash from the vault, so an attestation minted for another vault can never settle this vault's milestone: the cross-vault replay binding); the verifier itself does not sign (the attestation signature is its authorization); the pure-logic check order runs — unbound verifier is MilestoneVerifierNotBound (code 325) FIRST, before pause/authority/state (the backlog's 'pause -> dual-sig -> Funded -> unbound' sketch was wrong: release_milestone_verified checks the gate before delegating to release_milestone_inner, so a paused unbound escrow reports MilestoneVerifierNotBound, not Paused) -> already-released tranche is MilestoneAttestationReplay (code 328) -> plan missing or index out of range is InvalidMilestones -> attestation verify: expiry first (MilestoneAttestationExpired, code 327; exactly at expires_at is still valid, the AV-206 deadline convention) -> vault/index/tranche-hash bindings and signature (MilestoneAttestationInvalid, code 326 — all binding failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only — Disputed is InvalidStateTransition, resolve first — funding-complete, mint, payout-allowlist, quorum, timelock, in-order, dual-confirmation, claim deadline, all still run inside release_milestone_inner with the verifier gate open); returns (taker_payout, fee) like release_milestone — the AV-17 protocol fee slices the payout and accumulates in fees_paid, the gross tranche accumulates in released and the final tranche moves the escrow to Released; emits the MilestoneReleased indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-435 precedent); no layout / rent change (the attestation fields are transient params, the verifier key is already stored); AV-552: when a price gate is configured (price_gate is Some) the handler routes through release_milestone_verified_price_gated and the oracle account travels as the FIRST remaining account (the read_oracle_quote convention, exactly like release_milestone) — the price gate runs before the attestation checks, a missing or short oracle account fails closed before any settlement, and an unsatisfied/stale/dark quote is PriceGateNotSatisfied with the tranche and the attestation unconsumed; ungated escrows take the plain verified path byte-identically and need no remaining account; the TWAP gate is not read on this path (AV-553)",
+            input_mapping: "index + the attestation's five fields <- params (vault, milestone_index, tranche_hash, expires_at, signature — the attestation travels as discrete instruction params, never as one struct: MilestoneAttestation carries no AnchorSerialize derive, the release_with_credential precedent); authority <- accounts.initializer (signer) — the initializer only, along the release_milestone initializer-as-authority shape (NOT dual-signed: the verified path inherits release_milestone's single-authority gate — the backlog's 'dual-signature' sketch was wrong against the AV-210 pure logic, which calls require_initializer once inside release_milestone_inner); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the attestation's expiry); the slot timelock reads the clock sysvar's slot exactly like release_milestone (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the handler asserts the vault param equals accounts.vault's key (MilestoneAttestationInvalid, code 326, otherwise — the pure logic recomputes the tranche hash from the vault, so an attestation minted for another vault can never settle this vault's milestone: the cross-vault replay binding); the verifier itself does not sign (the attestation signature is its authorization); the pure-logic check order runs — unbound verifier is MilestoneVerifierNotBound (code 325) FIRST, before pause/authority/state (the backlog's 'pause -> dual-sig -> Funded -> unbound' sketch was wrong: release_milestone_verified checks the gate before delegating to release_milestone_inner, so a paused unbound escrow reports MilestoneVerifierNotBound, not Paused) -> already-released tranche is MilestoneAttestationReplay (code 328) -> plan missing or index out of range is InvalidMilestones -> attestation verify: expiry first (MilestoneAttestationExpired, code 327; exactly at expires_at is still valid, the AV-206 deadline convention) -> vault/index/tranche-hash bindings and signature (MilestoneAttestationInvalid, code 326 — all binding failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only — Disputed is InvalidStateTransition, resolve first — funding-complete, mint, payout-allowlist, quorum, timelock, in-order, dual-confirmation, claim deadline, all still run inside release_milestone_inner with the verifier gate open); returns (taker_payout, fee) like release_milestone — the AV-17 protocol fee slices the payout and accumulates in fees_paid, the gross tranche accumulates in released and the final tranche moves the escrow to Released; emits the MilestoneReleased indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-435 precedent); no layout / rent change (the attestation fields are transient params, the verifier key is already stored); AV-552: when a price gate is configured (price_gate is Some) the handler routes through release_milestone_verified_price_gated and the oracle account travels as the FIRST remaining account (the read_oracle_quote convention, exactly like release_milestone) — the price gate runs before the attestation checks, a missing or short oracle account fails closed before any settlement, and an unsatisfied/stale/dark quote is PriceGateNotSatisfied with the tranche and the attestation unconsumed; ungated escrows take the plain verified path byte-identically and need no remaining account; AV-553: when a TWAP gate is configured (twap_gate is Some) the handler routes through release_milestone_verified_twap_gated instead (TWAP > price > plain priority, exactly like release_milestone) and the oracle account travels as the FIRST remaining account feeding quote + history (the read_oracle_quote / read_oracle_history convention) — the TWAP gate runs first, then the AV-113 single-point gate when also configured, both before the attestation checks, a missing or short oracle account fails closed before any settlement, and an unsatisfied/thin-history/dark feed is TwapGateNotSatisfied (or PriceGateNotSatisfied for the single-point leg) with the tranche and the attestation unconsumed",
         },
         InstructionSpec {
             name: "skip_milestone",
@@ -119276,6 +119329,486 @@ mod twap_gate_tests {
         let feed = constant_feed(120_000, S0 - 100, T0);
         let (payout, fee) = ix
             .release_milestone_twap_gated(ALICE, 0, None, BOB, T0, S0, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(ix.events().len(), 1);
+        assert_eq!(ix.events()[0].kind, EscrowEventKind::MilestoneReleased);
+    }
+
+
+    // AV-553: verified milestone tranches through the TWAP gate.
+    const VERIFIED_VAULT: [u8; 32] = [0xE7; 32];
+
+    fn verified_verifier_key() -> SigningKey {
+        SigningKey::from_seed([0x78; 32])
+    }
+
+    fn verified_attest(index: u64, amount: u64) -> MilestoneAttestation {
+        sign_milestone_attestation(
+            &verified_verifier_key(),
+            VERIFIED_VAULT,
+            index,
+            milestone_tranche_hash(VERIFIED_VAULT, index, amount),
+            EXPIRES_AT,
+        )
+    }
+
+    fn gated_verified_milestone_escrow(
+        twap: Option<TwapGate>,
+        price: Option<PriceGate>,
+    ) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = price {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        if let Some(gate) = twap {
+            e = e
+                .with_twap_gate_and_staleness(
+                    gate.window_slots,
+                    gate.target,
+                    gate.direction,
+                    gate.max_staleness_secs,
+                )
+                .unwrap();
+        }
+        let mut e = e
+            .with_milestones(MilestonePlan::new(&[400_000, 600_000]).unwrap())
+            .unwrap()
+            .with_milestone_verifier(verified_verifier_key().public_key())
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e.confirm_milestone(ALICE, 0).unwrap();
+        e.confirm_milestone(BOB, 0).unwrap();
+        e
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_passes_and_pays_tranche_exactly() {
+        let mut e = gated_verified_milestone_escrow(Some(floor_gate()), None);
+        let feed = constant_feed(100_000, S0 - 100, T0);
+        let (payout, fee) = e
+            .release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_failure_consumes_nothing_attestation_retries() {
+        let mut e = gated_verified_milestone_escrow(Some(floor_gate()), None);
+        let attestation = verified_attest(0, 400_000);
+        let low = constant_feed(99_999, S0 - 100, T0);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &attestation,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same attestation was not consumed: it settles the
+        // tranche once the average holds.
+        let feed = constant_feed(120_000, S0 - 100, T0);
+        let (payout, _) = e
+            .release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &attestation,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(payout, 400_000);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_spot_spike_cannot_unlock_tranche() {
+        // Spot is 10x the target but held for one slot of the
+        // 100-slot window, so the average stays below the floor.
+        let mut e = gated_verified_milestone_escrow(Some(floor_gate()), None);
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 1_000_000,
+                observed_at: T0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 1_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &feed,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_thin_history_refuses() {
+        let mut e = gated_verified_milestone_escrow(Some(floor_gate()), None);
+        let feed = constant_feed(500_000, S0 - 50, T0);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &feed,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_dark_or_stale_feed_refuses() {
+        let mut e = gated_verified_milestone_escrow(Some(floor_gate()), None);
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &dark,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale = constant_feed(200_000, S0 - 100, T0 - 301);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &stale,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_verified_twap_and_price_gates_both_enforced() {
+        // Both gates configured: TWAP first, then the single-point
+        // gate — either refusal blocks the verified tranche.
+        let mut e = gated_verified_milestone_escrow(
+            Some(floor_gate()),
+            Some(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            }),
+        );
+        let attestation = verified_attest(0, 400_000);
+        // TWAP satisfied (120k average), spot below the price floor.
+        let feed = constant_feed(120_000, S0 - 100, T0);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &attestation,
+                &feed,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Spot above the price floor, TWAP below its floor: the
+        // TWAP refusal reports first.
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 250_000,
+                observed_at: T0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 250_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &attestation,
+                &feed,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        // Both satisfied: the same attestation settles.
+        let feed = constant_feed(250_000, S0 - 100, T0);
+        let (payout, _) = e
+            .release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &attestation,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(payout, 400_000);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_ungated_degrades_to_plain_verified() {
+        let mut e = gated_verified_milestone_escrow(None, None);
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee) = e
+            .release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_runs_before_attestation() {
+        // Gate-first ordering: an expired attestation under an
+        // unsatisfied gate reports the gate, not the expiry; under
+        // a satisfied gate the attestation check still refuses.
+        let mut e = gated_verified_milestone_escrow(Some(floor_gate()), None);
+        let stale = sign_milestone_attestation(
+            &verified_verifier_key(),
+            VERIFIED_VAULT,
+            0,
+            milestone_tranche_hash(VERIFIED_VAULT, 0, 400_000),
+            T0 - 1,
+        );
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &stale,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let high = constant_feed(200_000, S0 - 100, T0);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &stale,
+                &high,
+            ),
+            Err(EscrowError::MilestoneAttestationExpired)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_final_tranche_releases_escrow() {
+        let mut e = gated_verified_milestone_escrow(Some(floor_gate()), None);
+        let feed = constant_feed(150_000, S0 - 100, T0);
+        e.release_milestone_verified_twap_gated(
+            ALICE,
+            T0,
+            S0,
+            0,
+            None,
+            BOB,
+            VERIFIED_VAULT,
+            &verified_attest(0, 400_000),
+            &feed,
+        )
+        .unwrap();
+        e.confirm_milestone(ALICE, 1).unwrap();
+        e.confirm_milestone(BOB, 1).unwrap();
+        // Gate still enforced on the final tranche.
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                1,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(1, 600_000),
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (payout, _) = e
+            .release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                1,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(1, 600_000),
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(payout, 600_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_ceiling_direction() {
+        let mut e = gated_verified_milestone_escrow(Some(ceiling_gate()), None);
+        let expensive = constant_feed(50_001, S0 - 100, T0);
+        assert_eq!(
+            e.release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &expensive,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let cheap = constant_feed(50_000, S0 - 100, T0);
+        let (payout, _) = e
+            .release_milestone_verified_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &verified_attest(0, 400_000),
+                &cheap,
+            )
+            .unwrap();
+        assert_eq!(payout, 400_000);
+    }
+
+    #[test]
+    fn milestone_verified_twap_gate_indexed_mirror_emits_milestone_released() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(
+            VERIFIED_VAULT,
+            gated_verified_milestone_escrow(Some(floor_gate()), None),
+        );
+        let attestation = verified_attest(0, 400_000);
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            ix.release_milestone_verified_twap_gated(
+                ALICE,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &attestation,
+                T0,
+                S0,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = constant_feed(120_000, S0 - 100, T0);
+        let (payout, fee) = ix
+            .release_milestone_verified_twap_gated(
+                ALICE,
+                0,
+                None,
+                BOB,
+                VERIFIED_VAULT,
+                &attestation,
+                T0,
+                S0,
+                &feed,
+            )
             .unwrap();
         assert_eq!((payout, fee), (400_000, 0));
         assert_eq!(ix.events().len(), 1);

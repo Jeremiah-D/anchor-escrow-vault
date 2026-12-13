@@ -15070,6 +15070,96 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release a milestone's tranche through the verifier gate and
+    /// the AV-128 TWAP price gate (mirrors
+    /// [`Escrow::release_milestone_verified_twap_gated`], AV-553).
+    /// Emits `MilestoneReleased` with the gross tranche in
+    /// `amounts.payout` exactly like
+    /// [`IndexedEscrow::release_milestone_verified`]; the final
+    /// tranche carries `to == Released`. A gate failure (TWAP
+    /// first, then the single-point price gate when configured)
+    /// emits nothing and consumes nothing — the attestation stays
+    /// usable once the market condition holds. AV-225
+    /// claim-deadline expiry mirrors
+    /// [`IndexedEscrow::release_milestone_verified`] (the gates
+    /// run first, so an expired tranche under an unsatisfied gate
+    /// reports the gate, not the expiry — nothing is consumed
+    /// either way).
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_milestone_verified_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        vault: [u8; 32],
+        attestation: &crate::MilestoneAttestation,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let tranche = self
+            .inner
+            .milestone_plan()
+            .and_then(|p| p.amount_at(index as usize))
+            .unwrap_or(0);
+        let result = self.inner.release_milestone_verified_twap_gated(
+            authority,
+            at,
+            now_slot,
+            index,
+            mint,
+            payout_to,
+            vault,
+            attestation,
+            feed,
+        );
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(EscrowError::MilestoneClaimExpired) => {
+                self.emit_auto_unpause(pause_state, at, auto_unpaused);
+                let state = self.inner.state();
+                self.push_event(
+                    EscrowEventKind::MilestoneClaimExpired,
+                    state,
+                    state,
+                    EventAmounts::refund(tranche),
+                    at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(authority),
+                );
+                if let Some(last) = self.events.last_mut() {
+                    last.milestone_claim_expired = Some(index);
+                }
+                return self.map_reentrant(Err(EscrowError::MilestoneClaimExpired), at);
+            }
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::MilestoneReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee))
+    }
+
     /// Release part of a milestone's tranche to the taker (mirrors
     /// [`Escrow::release_milestone_partial`]). Emits
     /// `MilestonePartiallyClaimed` with the slice's gross in
