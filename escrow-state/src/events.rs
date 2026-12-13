@@ -14738,6 +14738,79 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release a milestone's tranche through the AV-113 oracle price
+    /// gate (mirrors [`Escrow::release_milestone_price_gated`],
+    /// AV-550). Emits `MilestoneReleased` with the gross tranche in
+    /// `amounts.payout` exactly like
+    /// [`IndexedEscrow::release_milestone`]; the final tranche carries
+    /// `to == Released`. A gate failure emits nothing and consumes
+    /// nothing. AV-225 claim-deadline expiry mirrors
+    /// [`IndexedEscrow::release_milestone`] (the gate runs first, so
+    /// an expired tranche under an unsatisfied gate reports the gate,
+    /// not the expiry — nothing is consumed either way).
+    pub fn release_milestone_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let tranche = self
+            .inner
+            .milestone_plan()
+            .and_then(|p| p.amount_at(index as usize))
+            .unwrap_or(0);
+        let result = self
+            .inner
+            .release_milestone_price_gated(authority, at, index, mint, payout_to, feed);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(EscrowError::MilestoneClaimExpired) => {
+                self.emit_auto_unpause(pause_state, at, auto_unpaused);
+                let state = self.inner.state();
+                self.push_event(
+                    EscrowEventKind::MilestoneClaimExpired,
+                    state,
+                    state,
+                    EventAmounts::refund(tranche),
+                    at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(authority),
+                );
+                if let Some(last) = self.events.last_mut() {
+                    last.milestone_claim_expired = Some(index);
+                }
+                return self.map_reentrant(Err(EscrowError::MilestoneClaimExpired), at);
+            }
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::MilestoneReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee))
+    }
+
     /// Release a milestone's tranche through the verifier gate (mirrors
     /// [`Escrow::release_milestone_verified`], AV-524 — the program
     /// side of the AV-210 pure-logic gate). Emits `MilestoneReleased`

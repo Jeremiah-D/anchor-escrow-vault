@@ -7615,6 +7615,11 @@ pub mod escrow_vault {
     /// applies exactly as for `release`. AV-16: the vault token
     /// account's mint must equal the bound `vault.mint` (`MintMismatch`
     /// otherwise); `None` on the native-SOL path (no mint bound).
+    /// AV-550: on a price-gated escrow (`price_gate` is `Some`) the
+    /// oracle account travels as the first remaining account and the
+    /// tranche settles only when the AV-113 gate is satisfied
+    /// (`PriceGateNotSatisfied` otherwise, tranche unconsumed) —
+    /// the same automatic routing `release` has always had.
     pub fn release_milestone(ctx: Context<ReleaseMilestone>, index: u8) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -7628,15 +7633,38 @@ pub mod escrow_vault {
         if !escrow.is_slot_unlock_eligible(slot) {
             return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
         }
-        let (payout, fee) = escrow
-            .release_milestone(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                index,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-550: when a price gate is configured, the milestone
+        // release routes through the price-gated entry point and the
+        // oracle account (first remaining account) feeds the quote —
+        // exactly like `release` (AV-113), so a gated escrow's
+        // tranches cannot bypass the market condition. A missing or
+        // short oracle account fails closed in `read_oracle_quote`
+        // before any settlement. Ungated escrows take the plain path
+        // exactly as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_milestone_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_milestone(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout`
         // (`PayoutKind::MilestoneRelease`) — see `release`.

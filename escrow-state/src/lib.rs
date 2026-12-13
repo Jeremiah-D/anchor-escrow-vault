@@ -11447,6 +11447,41 @@ impl Escrow {
         self.release_milestone(authority, now, index, mint, payout_to)
     }
 
+    /// Release one milestone tranche through the AV-113 oracle price
+    /// gate (AV-550; mirrors [`Escrow::release_milestone`]). The price
+    /// gate is evaluated *first*, before the `release_milestone`
+    /// guard chain — same gate-first ordering and rationale as
+    /// [`Escrow::release_price_gated`]: the oracle quote is the most
+    /// failure-prone external input, and the gate's existence is
+    /// already public in the vault account bytes. A gate failure
+    /// ([`EscrowError::PriceGateNotSatisfied`]) consumes nothing —
+    /// the tranche's released bit and the `released` counter stay
+    /// untouched, so the same tranche can settle once the market
+    /// condition holds. With no gate configured this is exactly
+    /// `release_milestone` (the `require_price_gate` no-op) — the
+    /// Anchor `release_milestone` handler routes here only when
+    /// `price_gate` is `Some`, feeding the oracle account's quote
+    /// through `remaining_accounts[0]` exactly like `release`, so a
+    /// price-gated escrow's milestone tranches can no longer bypass
+    /// the market condition the plain release path enforces.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::MilestoneReleased`](crate::EscrowEventKind::MilestoneReleased)
+    /// exactly like a plain milestone release — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_milestone_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_milestone(authority, now, index, mint, payout_to)
+    }
+
     /// Whether `other` can merge into `self` via
     /// [`Escrow::merge_escrows`]: same parties and identical settlement
     /// terms. The keeper scan uses this to find mergeable pairs
@@ -43126,7 +43161,18 @@ pub(crate) mod anchor_idl_tests {
                             the quorum gate applies exactly as for release; \
                             the AV-27 timelock gate applies exactly as for \
                             release (TimelockNotReached while \
-                            now < unlock_at)",
+                            now < unlock_at); AV-550: when a price gate \
+                            is configured (price_gate is Some) the handler \
+                            routes through release_milestone_price_gated \
+                            and the oracle account travels as the FIRST \
+                            remaining account (the read_oracle_quote \
+                            convention, exactly like release) — a missing \
+                            or short oracle account fails closed before \
+                            any settlement, and an unsatisfied/stale/dark \
+                            quote is PriceGateNotSatisfied with the \
+                            tranche unconsumed; ungated escrows take the \
+                            plain path byte-identically and need no \
+                            remaining account",
         },
         InstructionSpec {
             // AV-524: the verifier-gated milestone release — the
@@ -115763,6 +115809,159 @@ mod price_gate_tests {
             .unwrap();
         e.fund(ALICE, T0).unwrap();
         e
+    }
+
+    // AV-550: milestone tranches through the price gate.
+    fn gated_milestone_escrow(gate: Option<PriceGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = gate {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        let mut e = e
+            .with_milestones(MilestonePlan::new(&[400_000, 600_000]).unwrap())
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e.confirm_milestone(ALICE, 0).unwrap();
+        e.confirm_milestone(BOB, 0).unwrap();
+        e
+    }
+
+    #[test]
+    fn milestone_price_gate_passes_and_pays_tranche_exactly() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(100_000, T0);
+        let (payout, fee) = e
+            .release_milestone_price_gated(ALICE, T0, 0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn milestone_price_gate_failure_consumes_nothing() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(99_999, T0);
+        assert_eq!(
+            e.release_milestone_price_gated(ALICE, T0, 0, None, BOB, &feed),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same tranche still settles once the gate holds.
+        let feed = StaticPriceFeed::new(120_000, T0);
+        let (payout, _) = e
+            .release_milestone_price_gated(ALICE, T0, 0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!(payout, 400_000);
+    }
+
+    #[test]
+    fn milestone_price_gate_dark_oracle_refuses() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.release_milestone_price_gated(ALICE, T0, 0, None, BOB, &dark),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_price_gate_stale_quote_refuses() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let stale = StaticPriceFeed::new(200_000, T0 - 301);
+        assert_eq!(
+            e.release_milestone_price_gated(ALICE, T0, 0, None, BOB, &stale),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_price_gate_ungated_degrades_to_plain() {
+        let mut e = gated_milestone_escrow(None);
+        let dark = StaticPriceFeed::empty();
+        let (payout, fee) = e
+            .release_milestone_price_gated(ALICE, T0, 0, None, BOB, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+    }
+
+    #[test]
+    fn milestone_price_gate_runs_before_authority() {
+        // Gate-first ordering (the release_price_gated rationale): a
+        // stranger under an unsatisfied gate learns the gate, not
+        // Unauthorized; under a satisfied gate the authority check
+        // still refuses.
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_milestone_price_gated(MALLORY, T0, 0, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let high = StaticPriceFeed::new(200_000, T0);
+        assert_eq!(
+            e.release_milestone_price_gated(MALLORY, T0, 0, None, BOB, &high),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_price_gate_final_tranche_releases_escrow() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(150_000, T0);
+        e.release_milestone_price_gated(ALICE, T0, 0, None, BOB, &feed)
+            .unwrap();
+        e.confirm_milestone(ALICE, 1).unwrap();
+        e.confirm_milestone(BOB, 1).unwrap();
+        // Gate still enforced on the final tranche.
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_milestone_price_gated(ALICE, T0, 1, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (payout, _) = e
+            .release_milestone_price_gated(ALICE, T0, 1, None, BOB, &feed)
+            .unwrap();
+        assert_eq!(payout, 600_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn milestone_price_gate_ceiling_direction() {
+        let mut e = gated_milestone_escrow(Some(ceiling_gate()));
+        let expensive = StaticPriceFeed::new(50_001, T0);
+        assert_eq!(
+            e.release_milestone_price_gated(ALICE, T0, 0, None, BOB, &expensive),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let cheap = StaticPriceFeed::new(50_000, T0);
+        let (payout, _) = e
+            .release_milestone_price_gated(ALICE, T0, 0, None, BOB, &cheap)
+            .unwrap();
+        assert_eq!(payout, 400_000);
+    }
+
+    #[test]
+    fn milestone_price_gate_indexed_mirror_emits_milestone_released() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap([0xE5; 32], gated_milestone_escrow(Some(floor_gate())));
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            ix.release_milestone_price_gated(ALICE, 0, None, BOB, T0, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = StaticPriceFeed::new(120_000, T0);
+        let (payout, fee) = ix
+            .release_milestone_price_gated(ALICE, 0, None, BOB, T0, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(ix.events().len(), 1);
+        assert_eq!(ix.events()[0].kind, EscrowEventKind::MilestoneReleased);
     }
 
     #[test]
