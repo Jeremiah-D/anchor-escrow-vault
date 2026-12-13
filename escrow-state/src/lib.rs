@@ -35992,6 +35992,44 @@ let fee = self.charge_protocol_fee(taker_amount)?;
         self.release_milestone_inner(authority, now, index, mint, payout_to, Some(amount), false)
     }
 
+    /// Release one slice of a milestone tranche through the AV-113
+    /// oracle price gate (AV-554; mirrors
+    /// [`Escrow::release_milestone_partial`]). The price gate is
+    /// evaluated *first*, before the shared settlement guard chain
+    /// — same gate-first ordering and rationale as
+    /// [`Escrow::release_milestone_price_gated`]. A gate failure
+    /// ([`EscrowError::PriceGateNotSatisfied`]) consumes nothing:
+    /// the slice is not claimed, the per-tranche
+    /// `milestone_partial_claimed` ledger and the released bitmap
+    /// stay untouched, so the same slice can settle once the
+    /// market condition holds — a price-gated escrow's tranches
+    /// can no longer be drawn down slice by slice around the
+    /// market condition the whole-tranche path enforces. With no
+    /// gate configured this is exactly `release_milestone_partial`
+    /// (the `require_price_gate` no-op). Plain partial release has
+    /// no Anchor handler, so this adds no instruction; the
+    /// AV-225 claim-deadline behaviour is unchanged (the gate runs
+    /// first, so an expired tranche under an unsatisfied gate
+    /// reports the gate, not the expiry).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::MilestonePartiallyClaimed`](crate::EscrowEventKind::MilestonePartiallyClaimed)
+    /// exactly like a plain partial release — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_milestone_partial_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        index: u8,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_milestone_partial(authority, now, index, amount, mint, payout_to)
+    }
+
     /// Shared milestone settlement. `verifier_gate_open` is true
     /// only when `release_milestone_verified` already checked a
     /// valid attestation; the plain path always passes false, so a
@@ -116115,6 +116153,155 @@ mod price_gate_tests {
         assert_eq!((payout, fee), (400_000, 0));
         assert_eq!(ix.events().len(), 1);
         assert_eq!(ix.events()[0].kind, EscrowEventKind::MilestoneReleased);
+    }
+
+    // AV-554: milestone tranche slices through the price gate.
+    #[test]
+    fn milestone_partial_price_gate_passes_and_pays_slice_exactly() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(100_000, T0);
+        let (payout, fee) = e
+            .release_milestone_partial_price_gated(ALICE, T0, 0, 150_000, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (150_000, 0));
+        assert_eq!(e.released_amount(), 150_000);
+        assert_eq!(e.milestone_partial_claimed_at(0), Some(150_000));
+        assert_eq!(e.milestone_partial_remaining_at(0), Some(250_000));
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_failure_consumes_no_slice() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(150_000, T0);
+        e.release_milestone_partial_price_gated(ALICE, T0, 0, 150_000, None, BOB, &feed)
+            .unwrap();
+        let low = StaticPriceFeed::new(99_999, T0);
+        assert_eq!(
+            e.release_milestone_partial_price_gated(ALICE, T0, 0, 100_000, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 150_000);
+        assert_eq!(e.milestone_partial_claimed_at(0), Some(150_000));
+        assert_eq!(e.milestone_partial_remaining_at(0), Some(250_000));
+        // The same slice still settles once the gate holds.
+        let (payout, _) = e
+            .release_milestone_partial_price_gated(ALICE, T0, 0, 100_000, None, BOB, &feed)
+            .unwrap();
+        assert_eq!(payout, 100_000);
+        assert_eq!(e.milestone_partial_claimed_at(0), Some(250_000));
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_dark_oracle_refuses() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.release_milestone_partial_price_gated(ALICE, T0, 0, 150_000, None, BOB, &dark),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.milestone_partial_claimed_at(0), Some(0));
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_stale_quote_refuses() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let stale = StaticPriceFeed::new(200_000, T0 - 301);
+        assert_eq!(
+            e.release_milestone_partial_price_gated(ALICE, T0, 0, 150_000, None, BOB, &stale),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_ungated_degrades_to_plain() {
+        let mut e = gated_milestone_escrow(None);
+        let dark = StaticPriceFeed::empty();
+        let (payout, fee) = e
+            .release_milestone_partial_price_gated(ALICE, T0, 0, 150_000, None, BOB, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (150_000, 0));
+        assert_eq!(e.milestone_partial_claimed_at(0), Some(150_000));
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_runs_before_authority() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_milestone_partial_price_gated(MALLORY, T0, 0, 150_000, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let high = StaticPriceFeed::new(200_000, T0);
+        assert_eq!(
+            e.release_milestone_partial_price_gated(MALLORY, T0, 0, 150_000, None, BOB, &high),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_final_slice_releases_escrow() {
+        let mut e = gated_milestone_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(150_000, T0);
+        e.release_milestone_partial_price_gated(ALICE, T0, 0, 400_000, None, BOB, &feed)
+            .unwrap();
+        e.confirm_milestone(ALICE, 1).unwrap();
+        e.confirm_milestone(BOB, 1).unwrap();
+        e.release_milestone_partial_price_gated(ALICE, T0, 1, 250_000, None, BOB, &feed)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        // Gate still enforced on the closing slice.
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_milestone_partial_price_gated(ALICE, T0, 1, 350_000, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (payout, _) = e
+            .release_milestone_partial_price_gated(ALICE, T0, 1, 350_000, None, BOB, &feed)
+            .unwrap();
+        assert_eq!(payout, 350_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_ceiling_direction() {
+        let mut e = gated_milestone_escrow(Some(ceiling_gate()));
+        let expensive = StaticPriceFeed::new(50_001, T0);
+        assert_eq!(
+            e.release_milestone_partial_price_gated(ALICE, T0, 0, 150_000, None, BOB, &expensive),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let cheap = StaticPriceFeed::new(50_000, T0);
+        let (payout, _) = e
+            .release_milestone_partial_price_gated(ALICE, T0, 0, 150_000, None, BOB, &cheap)
+            .unwrap();
+        assert_eq!(payout, 150_000);
+    }
+
+    #[test]
+    fn milestone_partial_price_gate_indexed_mirror_emits_partially_claimed() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap([0xE6; 32], gated_milestone_escrow(Some(floor_gate())));
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            ix.release_milestone_partial_price_gated(ALICE, 0, 150_000, None, BOB, T0, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = StaticPriceFeed::new(120_000, T0);
+        let (payout, fee) = ix
+            .release_milestone_partial_price_gated(ALICE, 0, 150_000, None, BOB, T0, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (150_000, 0));
+        assert_eq!(ix.events().len(), 1);
+        assert_eq!(
+            ix.events()[0].kind,
+            EscrowEventKind::MilestonePartiallyClaimed
+        );
     }
 
     // AV-552: verified milestone tranches through the price gate.

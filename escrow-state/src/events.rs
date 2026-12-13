@@ -15249,6 +15249,101 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release part of a milestone's tranche through the AV-113
+    /// oracle price gate (mirrors
+    /// [`Escrow::release_milestone_partial_price_gated`], AV-554).
+    /// Emits
+    /// `MilestonePartiallyClaimed` with the slice's gross in
+    /// `amounts.payout` (net payout + fee); the final slice carries
+    /// `to == Released`, like `MilestoneReleased`. Returns
+    /// `(taker_payout, fee)` like the inner method. `at` is both
+    /// the event timestamp and the state machine's `now` (AV-27
+    /// timelock gate). AV-225: a slice claimed past the tranche's
+    /// deadline emits `MilestoneClaimExpired` instead (`from == to
+    /// ==` the current state, `amounts.refund` the tranche's
+    /// unclaimed remainder — the already-claimed slices stay
+    /// paid — the tranche index on the event) and still returns
+    /// the inner `MilestoneClaimExpired` error, mirroring
+    /// [`IndexedEscrow::release_milestone`] (the gate runs first,
+    /// so an expired tranche under an unsatisfied gate reports
+    /// the gate, not the expiry — nothing is consumed either
+    /// way). A gate failure emits nothing and consumes no slice.
+    pub fn release_milestone_partial_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        // The unclaimed remainder is fixed by the plan and the
+        // ledger; read it before the call so the expiry path can
+        // audit it. A successful slice implies a configured plan
+        // and an in-range index, so the fallback is unreachable
+        // on the event path.
+        let remaining = self
+            .inner
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let result = self.inner.release_milestone_partial_price_gated(
+            authority, at, index, amount, mint, payout_to, feed,
+        );
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(EscrowError::MilestoneClaimExpired) => {
+                // AV-225 / AV-229: the inner call already returned
+                // the remainder to refund (skipped bit + `skipped`
+                // counter), so this is a real state move, not a
+                // plain refusal — the auto-recovery stays consumed
+                // like on success, and the expiry is audited
+                // before the error is reported.
+                self.emit_auto_unpause(pause_state, at, auto_unpaused);
+                let state = self.inner.state();
+                self.push_event(
+                    EscrowEventKind::MilestoneClaimExpired,
+                    state,
+                    state,
+                    EventAmounts::refund(remaining),
+                    at,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(authority),
+                );
+                if let Some(last) = self.events.last_mut() {
+                    last.milestone_claim_expired = Some(index);
+                }
+                return self.map_reentrant(Err(EscrowError::MilestoneClaimExpired), at);
+            }
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the slice's gross (`<= tranche`); no
+        // overflow possible.
+        self.push_event(
+            EscrowEventKind::MilestonePartiallyClaimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee))
+    }
+
     /// Emit [`EscrowEventKind::BundlePartiallyExecuted`] for a keeper
     /// milestone bundle that released a proper subset of the configured
     /// tranches (AV-76 — see
