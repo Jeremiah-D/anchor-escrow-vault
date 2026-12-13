@@ -929,6 +929,12 @@
       ]
     },
     {
+      "name": "crank_release_period_with_settlement_rate_oracle",
+      "discriminator": [104, 31, 172, 157, 251, 83, 129, 238],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "initialize_extension",
       "discriminator": [147, 62, 136, 75, 36, 117, 185, 148],
       "accounts": [],
