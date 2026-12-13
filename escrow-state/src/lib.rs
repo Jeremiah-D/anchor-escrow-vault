@@ -16900,6 +16900,55 @@ let fee = self.charge_protocol_fee(amount)?;
     }
 
     /// Release `amount` split across several recipients by basis-point
+    /// weights through the AV-113 oracle price gate (AV-556; mirrors
+    /// [`Escrow::release_split`]). The price gate is evaluated
+    /// *first*, before [`Escrow::release_split`]'s own guard chain —
+    /// same gate-first ordering and rationale as
+    /// [`Escrow::release_price_gated`]: the oracle quote is the most
+    /// failure-prone external input, so a dark, stale, or
+    /// unsatisfied quote fails fast with
+    /// [`EscrowError::PriceGateNotSatisfied`] without touching
+    /// escrow state, and the gate's existence is already public in
+    /// the vault account bytes, so the pre-authority refusal leaks
+    /// nothing. A gate failure settles nothing: `released`,
+    /// `fees_paid`, and the state stay untouched and no leg is
+    /// sized, so the same split can settle once the market
+    /// condition holds — a price-gated escrow's multi-party payout
+    /// can no longer be fanned out around the market condition the
+    /// single-recipient path enforces. Once the gate passes, the
+    /// full `release_split` check order applies unchanged: pause →
+    /// reentrancy → authority → state → mint → share-table shape →
+    /// per-recipient payout policy → milestone / subscription /
+    /// quorum / timelock gates → amount math, with the AV-17 fee
+    /// charged on the gross first and the bps-floor dust landing on
+    /// the first recipient, so the legs and fee are byte-identical
+    /// to the plain split's.
+    ///
+    /// With no gate configured this is exactly `release_split`
+    /// (the `require_price_gate` no-op) — the Anchor program routes
+    /// here only when `price_gate` is `Some`, with the oracle
+    /// account trailing the recipient accounts in
+    /// `remaining_accounts`, so ungated escrows never pay for the
+    /// indirection and their account wiring is unchanged.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleasedSplit`](crate::EscrowEventKind::ReleasedSplit)
+    /// exactly like a plain split — the gate is a check, not a
+    /// lifecycle move.
+    pub fn release_split_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        shares: &[([u8; 32], u16)],
+        feed: &dyn PriceFeed,
+    ) -> Result<(Vec<([u8; 32], u64)>, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_split(authority, now, amount, mint, shares)
+    }
+
+    /// Release `amount` split across several recipients by basis-point
     /// weights, in the settlement mint at a dual-signed rate (AV-540
     /// — Solana / payment fintech: the AV-93 multi-party payout —
     /// a revenue share, a creator royalty split, a payroll run —
@@ -42588,7 +42637,24 @@ pub(crate) mod anchor_idl_tests {
                             Funded, the closing one to == Released; the real \
                             build transfers leg i to accounts.remaining_accounts[i] \
                             (must key-match the params' recipients order); \
-                            returns (legs, fee) — the per-recipient \
+                            AV-556: when an AV-113 price gate is configured the \
+                            handler auto-routes through \
+                            Escrow::release_split_price_gated — the gate runs \
+                            first (a dark, stale, or unsatisfied quote is \
+                            PriceGateNotSatisfied and settles nothing), the \
+                            oracle account trails the recipients as \
+                            accounts.remaining_accounts[recipients.len()] and \
+                            feeds read_oracle_quote on that trailing slice (a \
+                            missing or short oracle account fails closed with \
+                            PriceGateNotSatisfied; more than one trailing \
+                            account is InvalidReleaseSplit, code 150), and the \
+                            recipient pairing is asserted on the leading \
+                            recipients.len() accounts exactly as on the ungated \
+                            path; ungated escrows keep the exact-length \
+                            remaining-accounts wiring byte-identical to before \
+                            and take the plain release_split path — no new \
+                            instruction, the IDL instruction count is \
+                            unchanged; returns (legs, fee) — the per-recipient \
                             (recipient, net_share) legs in table order so the \
                             real build can size each transfer, plus the fee; \
                             emits the ReleasedSplit indexer event (from == \
@@ -116352,6 +116418,296 @@ mod price_gate_tests {
             ix.events()[0].kind,
             EscrowEventKind::MilestonePartiallyClaimed
         );
+    }
+
+    // AV-556: multi-recipient split release through the price gate.
+    const SPLIT_CAROL: [u8; 32] = [0xC1; 32];
+    const SPLIT_DAVE: [u8; 32] = [0xD1; 32];
+
+    fn gated_split_escrow(gate: Option<PriceGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = gate {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        let mut e = e
+            .with_protocol_fee(250) // 2.5%
+            .unwrap()
+            .with_payout_allowlist(&[BOB, SPLIT_CAROL, SPLIT_DAVE])
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    #[test]
+    fn split_price_gate_passes_and_pays_legs_exactly() {
+        let mut e = gated_split_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(100_000, T0);
+        let (legs, fee) = e
+            .release_split_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &feed,
+            )
+            .unwrap();
+        // Identical to the plain split: fee floor(400_000 * 250 /
+        // 10_000) = 10_000 on the gross, net 390_000 split evenly.
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn split_price_gate_failure_consumes_nothing_and_retries() {
+        let mut e = gated_split_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(150_000, T0);
+        e.release_split_price_gated(
+            ALICE,
+            T0,
+            400_000,
+            None,
+            &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+            &feed,
+        )
+        .unwrap();
+        let low = StaticPriceFeed::new(99_999, T0);
+        assert_eq!(
+            e.release_split_price_gated(
+                ALICE,
+                T0,
+                100_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same split still settles once the gate holds, with
+        // the plain split's exact legs and fee.
+        let (legs, fee) = e
+            .release_split_price_gated(
+                ALICE,
+                T0,
+                100_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(fee, 2_500);
+        assert_eq!(legs, vec![(BOB, 48_750), (SPLIT_CAROL, 48_750)]);
+        assert_eq!(e.released_amount(), 500_000);
+    }
+
+    #[test]
+    fn split_price_gate_dark_oracle_refuses() {
+        let mut e = gated_split_escrow(Some(floor_gate()));
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.release_split_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &dark,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn split_price_gate_stale_quote_refuses() {
+        let mut e = gated_split_escrow(Some(floor_gate()));
+        let stale = StaticPriceFeed::new(200_000, T0 - 301);
+        assert_eq!(
+            e.release_split_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &stale,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn split_price_gate_ungated_degrades_to_plain() {
+        let mut e = gated_split_escrow(None);
+        let dark = StaticPriceFeed::empty();
+        let (legs, fee) = e
+            .release_split_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &dark,
+            )
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+    }
+
+    #[test]
+    fn split_price_gate_runs_before_authority() {
+        // Gate-first ordering (the release_price_gated rationale): a
+        // stranger under an unsatisfied gate learns the gate, not
+        // Unauthorized; under a satisfied gate the authority check
+        // still refuses.
+        let mut e = gated_split_escrow(Some(floor_gate()));
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_split_price_gated(MALLORY, T0, 400_000, None, &shares, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let high = StaticPriceFeed::new(200_000, T0);
+        assert_eq!(
+            e.release_split_price_gated(MALLORY, T0, 400_000, None, &shares, &high),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn split_price_gate_closing_split_releases_escrow() {
+        let mut e = gated_split_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(150_000, T0);
+        e.release_split_price_gated(
+            ALICE,
+            T0,
+            400_000,
+            None,
+            &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+            &feed,
+        )
+        .unwrap();
+        // Gate still enforced on the closing split.
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_split_price_gated(
+                ALICE,
+                T0,
+                600_000,
+                None,
+                &[(BOB, 7000), (SPLIT_CAROL, 3000)],
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (legs, fee) = e
+            .release_split_price_gated(
+                ALICE,
+                T0,
+                600_000,
+                None,
+                &[(BOB, 7000), (SPLIT_CAROL, 3000)],
+                &feed,
+            )
+            .unwrap();
+        // Fee floor(600_000 * 250 / 10_000) = 15_000; net 585_000
+        // splits 409_500 / 175_500.
+        assert_eq!(fee, 15_000);
+        assert_eq!(legs, vec![(BOB, 409_500), (SPLIT_CAROL, 175_500)]);
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn split_price_gate_ceiling_direction() {
+        let mut e = gated_split_escrow(Some(ceiling_gate()));
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        let expensive = StaticPriceFeed::new(50_001, T0);
+        assert_eq!(
+            e.release_split_price_gated(ALICE, T0, 400_000, None, &shares, &expensive),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        let cheap = StaticPriceFeed::new(50_000, T0);
+        let (legs, fee) = e
+            .release_split_price_gated(ALICE, T0, 400_000, None, &shares, &cheap)
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+    }
+
+    #[test]
+    fn split_price_gate_indexed_mirror_emits_released_split() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap([0xE7; 32], gated_split_escrow(Some(floor_gate())));
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            ix.release_split_price_gated(ALICE, 400_000, None, &shares, T0, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = StaticPriceFeed::new(120_000, T0);
+        let (legs, fee) = ix
+            .release_split_price_gated(ALICE, 400_000, None, &shares, T0, &feed)
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000, "gross, like Released");
+        assert_eq!(ev.amounts.fee, 10_000);
+        let (roster, len) = ev.release_split.expect("legs stamped");
+        assert_eq!(len, 2);
+        assert_eq!(roster[0].recipient, BOB);
+        assert_eq!(roster[0].net_share, 195_000);
+        assert_eq!(roster[1].recipient, SPLIT_CAROL);
+        assert_eq!(roster[1].net_share, 195_000);
+    }
+
+    #[test]
+    fn split_price_gate_handler_spec_pinned() {
+        // AV-556: no new instruction — the existing `release_split`
+        // handler auto-routes through the price gate when one is
+        // configured, with the oracle account trailing the
+        // recipients in remaining_accounts and a missing oracle
+        // failing closed; the ungated wiring is unchanged. (The
+        // Anchor handler itself needs a live Context, so the wiring
+        // contract is pinned here in the instruction spec, the
+        // AV-541 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_split")
+            .expect("INSTRUCTIONS carries release_split");
+        assert_eq!(spec.method, "Escrow::release_split");
+        assert_eq!(spec.params.len(), 3);
+        for phrase in [
+            "AV-556",
+            "release_split_price_gated",
+            "PriceGateNotSatisfied",
+            "remaining_accounts[recipients.len()]",
+            "trailing",
+            "fails closed",
+            "byte-identical",
+            "ReleasedSplit",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "release_split input_mapping must mention {phrase}"
+            );
+        }
     }
 
     // AV-552: verified milestone tranches through the price gate.

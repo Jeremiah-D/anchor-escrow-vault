@@ -7809,6 +7809,89 @@ impl IndexedEscrow {
         Ok((legs, fee))
     }
 
+    /// Release `amount` split across several recipients by
+    /// basis-point weights through the AV-113 oracle price gate
+    /// (mirrors [`Escrow::release_split_price_gated`], AV-556).
+    /// Emits `ReleasedSplit` on every successful call — partial
+    /// splits carry `from == to == Funded`, the closing one
+    /// `to == Released` — exactly like [`IndexedEscrow::release_split`]:
+    /// amounts follow the `Released` shape (`payout` = the gross
+    /// amount, `fee` = the AV-17 protocol fee charged on the gross
+    /// before the split), and the per-recipient
+    /// `(recipient, net_share)` legs are stamped on the event's
+    /// `release_split` field in table order. The gate is a check,
+    /// not a lifecycle move, so no new event kind is added; a gate
+    /// failure emits nothing and settles nothing. Returns
+    /// `(legs, fee)` like the inner method. `at` is both the event
+    /// timestamp and the state machine's `now` (so the price gate's
+    /// staleness check and the AV-27 timelock gate see the same
+    /// clock the event log records).
+    ///
+    /// [`Escrow::release_split_price_gated`]: super::Escrow::release_split_price_gated
+    pub fn release_split_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        shares: &[([u8; 32], u16)],
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(Vec<([u8; 32], u64)>, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // (The inner result is bound first so its `&mut` borrow ends
+        // before `map_reentrant` reborrows `self`.)
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_split_price_gated(authority, at, amount, mint, shares, feed);
+        let (legs, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `amount` is the gross payout by construction
+        // (Σ legs + fee == amount); it cannot overflow u64 addition.
+        self.push_event(
+            EscrowEventKind::ReleasedSplit,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(amount, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // Stamp the legs after the push (the AV-81 `split_children`
+        // precedent): the roster cannot overflow — the inner call
+        // validated `shares.len() <= MAX_RELEASE_SPLIT_RECIPIENTS`
+        // before any leg existed, and the legs are in table order.
+        let mut roster = [ReleaseShare {
+            recipient: [0u8; 32],
+            net_share: 0,
+        }; crate::MAX_RELEASE_SPLIT_RECIPIENTS];
+        for (i, (recipient, net_share)) in legs.iter().enumerate() {
+            roster[i] = ReleaseShare {
+                recipient: *recipient,
+                net_share: *net_share,
+            };
+        }
+        self.events
+            .last_mut()
+            .expect("ReleasedSplit event just pushed")
+            .release_split = Some((roster, legs.len() as u8));
+        Ok((legs, fee))
+    }
+
     /// Release `amount` split across several recipients by basis-point
     /// weights, in the settlement mint at a dual-signed rate (mirrors
     /// [`Escrow::release_split_with_settlement_rate`], AV-540 — the

@@ -1194,6 +1194,23 @@ pub mod escrow_vault {
     /// amount and the fee; the real build stamps the legs on the event
     /// (mirroring `IndexedEscrow::release_split`'s roster stamp), so
     /// indexers read the exact transfer sizes from the log.
+    ///
+    /// AV-556: when an AV-113 price gate is configured, the split
+    /// routes through `Escrow::release_split_price_gated` and the
+    /// oracle account travels as the trailing remaining account,
+    /// after the recipient accounts —
+    /// `ctx.remaining_accounts[recipients.len()]` — feeding the
+    /// quote via `read_oracle_quote` on that trailing slice (a
+    /// missing or short oracle account fails closed with
+    /// `PriceGateNotSatisfied`, exactly like the gated `release`).
+    /// The recipient pairing is asserted on the leading
+    /// `recipients.len()` accounts exactly as on the ungated path,
+    /// and more than one trailing account is `InvalidReleaseSplit`.
+    /// Ungated escrows take the plain path with the account wiring
+    /// byte-identical to before — no oracle account is expected or
+    /// accepted. No new instruction: the gate is a check inside this
+    /// handler, not a lifecycle move, so the IDL instruction count
+    /// and the `ReleasedSplit` event kind are unchanged.
     pub fn release_split(
         ctx: Context<ReleaseSplit>,
         amount: u64,
@@ -1208,15 +1225,33 @@ pub mod escrow_vault {
         // The legs travel as remaining_accounts in recipients order —
         // the real build's transfer sizing; pin the wiring against the
         // validated params (a swapped recipient account fails closed).
+        // AV-556: a price-gated escrow additionally carries the
+        // oracle account trailing the recipients, so the gated
+        // wiring accepts exactly one extra account — or none, in
+        // which case `read_oracle_quote` on the empty trailing slice
+        // fails closed below. Ungated escrows keep the exact-length
+        // wiring byte-identical to before.
+        let price_gated = escrow.price_gate().is_some();
         require!(
             recipients.len() == bps.len(),
             ErrorCode::InvalidReleaseSplit
         );
-        require!(
-            ctx.remaining_accounts.len() == recipients.len(),
-            ErrorCode::InvalidReleaseSplit
-        );
-        for (account, recipient) in ctx.remaining_accounts.iter().zip(recipients.iter()) {
+        if price_gated {
+            require!(
+                ctx.remaining_accounts.len() >= recipients.len()
+                    && ctx.remaining_accounts.len() <= recipients.len() + 1,
+                ErrorCode::InvalidReleaseSplit
+            );
+        } else {
+            require!(
+                ctx.remaining_accounts.len() == recipients.len(),
+                ErrorCode::InvalidReleaseSplit
+            );
+        }
+        for (account, recipient) in ctx.remaining_accounts[..recipients.len()]
+            .iter()
+            .zip(recipients.iter())
+        {
             require_keys_eq!(account.key(), *recipient, ErrorCode::InvalidReleaseSplit);
         }
         let shares: Vec<([u8; 32], u16)> = recipients
@@ -1224,15 +1259,37 @@ pub mod escrow_vault {
             .zip(bps.iter())
             .map(|(r, b)| (r.to_bytes(), *b))
             .collect();
-        let (legs, fee) = escrow
-            .release_split(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                amount,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                &shares,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-556: route through the price gate when one is
+        // configured — the oracle account is the trailing remaining
+        // account after the recipients, read with the same
+        // `read_oracle_quote` convention as the gated `release`
+        // (missing/short oracle data is `PriceGateNotSatisfied`, a
+        // dark oracle fails the gate, never passes silently).
+        // Ungated escrows take the plain path exactly as before.
+        let (legs, fee) = if price_gated {
+            let quote = read_oracle_quote(&ctx.remaining_accounts[recipients.len()..])?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_split_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &shares,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_split(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &shares,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: `payout` (the gross `amount`) + `fee`; partial splits
         // carry from == to == Funded, the closing one to == Released.
@@ -18522,6 +18579,12 @@ pub struct ReleaseSplit<'info> {
     // machine pins every recipient against the AV-49 payout policy —
     // the taker, or a member of the payout allowlist when one is
     // configured (`PayoutNotAllowlisted`, code 127, otherwise).
+    // AV-556: when an AV-113 price gate is configured, one further
+    // account trails the recipients —
+    // `remaining_accounts[recipients.len()]` is the oracle account
+    // feeding `read_oracle_quote` (missing/short oracle data fails
+    // closed with `PriceGateNotSatisfied`); ungated escrows carry
+    // exactly the recipient accounts, as before.
 }
 
 /// AV-540: accounts for `release_split_with_settlement_rate` — the
