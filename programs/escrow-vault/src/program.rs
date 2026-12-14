@@ -3658,18 +3658,54 @@ pub mod escrow_vault {
     /// read. No new instruction: the gate is a check inside this
     /// handler, not a lifecycle move, so the IDL instruction count
     /// and the `ReleasedSplit` event kind are unchanged.
+    ///
+    /// AV-561: when an AV-128 TWAP gate is configured (with or
+    /// without the price gate), routing is TWAP > price > plain —
+    /// the table release routes through
+    /// `Escrow::release_payout_split_twap_gated`, the oracle
+    /// account still travels as `ctx.remaining_accounts[0]` ahead
+    /// of the per-leg payout accounts, feeding both the quote via
+    /// `read_oracle_quote` and the history via
+    /// `read_oracle_history` (a missing or short oracle account,
+    /// or history that does not cover the full window, fails
+    /// closed with `TwapGateNotSatisfied`, exactly like the gated
+    /// `release`), and the evaluation slot reads the clock
+    /// sysvar — so a TWAP-gated escrow cannot be paid out around
+    /// the window condition by taking the fixed-table leg.
     pub fn release_payout_split(ctx: Context<ReleasePayoutSplit>) -> Result<Vec<([u8; 32], u64)>> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
-        // AV-560: route through the price gate when one is
-        // configured — the oracle account is the first remaining
-        // account, read with the same `read_oracle_quote`
-        // convention as the gated `release` (missing/short oracle
-        // data is `PriceGateNotSatisfied`, a dark oracle fails the
-        // gate, never passes silently). Ungated escrows take the
-        // plain path exactly as before.
-        let legs = if escrow.price_gate().is_some() {
+        // AV-561: route through the TWAP gate when one is
+        // configured (TWAP > price > plain) — the oracle account
+        // is the first remaining account, read with the same
+        // `read_oracle_quote` + `read_oracle_history` convention
+        // as the gated `release` (missing/short oracle data is
+        // `TwapGateNotSatisfied`, a dark oracle fails the gate,
+        // never passes silently), and the slot reads the clock
+        // sysvar. The twap-gated entry point also enforces the
+        // AV-113 single-point gate when both are configured.
+        // AV-560: with only a price gate configured, route through
+        // the price gate — the oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_quote` convention as the gated `release`
+        // (missing/short oracle data is `PriceGateNotSatisfied`).
+        // Ungated escrows take the plain path exactly as before.
+        let legs = if escrow.twap_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .release_payout_split_twap_gated(
+                    ctx.accounts.authority.key().to_bytes(),
+                    now,
+                    slot,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
@@ -19699,7 +19735,11 @@ pub struct ReleasePayoutSplit<'info> {
     // with `PriceGateNotSatisfied`) and leg `i` shifts to
     // `remaining_accounts[1 + i]`; ungated escrows carry only the
     // per-leg accounts, leg `i` at `remaining_accounts[i]`, as
-    // before.
+    // before. AV-561: the same oracle account leads when an
+    // AV-128 TWAP gate is configured, additionally feeding
+    // `read_oracle_history` (missing/short oracle data or history
+    // short of the full window fails closed with
+    // `TwapGateNotSatisfied`).
 }
 
 /// AV-542: accounts for `release_payout_split_with_settlement_rate`

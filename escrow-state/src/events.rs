@@ -8494,6 +8494,94 @@ impl IndexedEscrow {
     }
 
     /// Release the full lockup across the initializer-declared
+    /// payout-split table through the AV-128 TWAP price gate
+    /// (mirrors [`Escrow::release_payout_split_twap_gated`],
+    /// AV-561). Emits `ReleasedSplit` — the existing AV-93 event
+    /// kind is reused (no new event kind, no `EventAmounts`
+    /// change): the amounts follow the `Released` shape (`payout`
+    /// = the gross amount, `fee` = the AV-17 protocol fee charged
+    /// on the gross before the split), and the per-recipient
+    /// `(recipient, net_share)` legs are stamped on the event's
+    /// `release_split` field in table order, exactly like
+    /// [`IndexedEscrow::release_payout_split`]. The gates are
+    /// checks, not a lifecycle move; a gate failure (TWAP first,
+    /// then the single-point price gate when configured) emits
+    /// nothing and settles nothing. Returns the legs like the
+    /// inner method. `at` is both the event timestamp and the
+    /// state machine's `now` (so the gates' staleness checks and
+    /// the AV-27 timelock gate see the same clock the event log
+    /// records); `now_slot` is the TWAP window's right edge.
+    ///
+    /// [`Escrow::release_payout_split_twap_gated`]: super::Escrow::release_payout_split_twap_gated
+    pub fn release_payout_split_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<Vec<([u8; 32], u64)>, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // (The inner result is bound first so its `&mut` borrow ends
+        // before `map_reentrant` reborrows `self`.)
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_payout_split_twap_gated(authority, at, now_slot, mint, feed);
+        let legs = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The gross amount is the escrow's locked amount by
+        // construction (the split table's Σ == amount); the fee is
+        // re-derived from the same `charge_protocol_fee` point the
+        // inner call used, so the event's amounts match the
+        // transition exactly.
+        let amount = self.inner.amount();
+        let fee = self.inner.protocol_fee_for(amount);
+        self.push_event(
+            EscrowEventKind::ReleasedSplit,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(amount, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // Stamp the legs after the push (the AV-81 `split_children`
+        // precedent): the roster cannot overflow — the inner call
+        // validated `split_count <= MAX_RELEASE_SPLIT_RECIPIENTS`
+        // before any leg existed, and the legs are in table order.
+        let mut roster = [ReleaseShare {
+            recipient: [0u8; 32],
+            net_share: 0,
+        }; crate::MAX_RELEASE_SPLIT_RECIPIENTS];
+        for (i, (recipient, net_share)) in legs.iter().enumerate() {
+            roster[i] = ReleaseShare {
+                recipient: *recipient,
+                net_share: *net_share,
+            };
+        }
+        self.events
+            .last_mut()
+            .expect("ReleasedSplit event just pushed")
+            .release_split = Some((roster, legs.len() as u8));
+        Ok(legs)
+    }
+
+    /// Release the full lockup across the initializer-declared
     /// payout-split table, in the settlement mint at a dual-signed
     /// rate (mirrors
     /// [`Escrow::release_payout_split_with_settlement_rate`],
