@@ -8224,21 +8224,58 @@ pub mod escrow_vault {
     /// `SubscriptionPeriodReleased` (`from == Funded`, `to == Funded`
     /// — or `Released` on the last period; payout = gross per-period
     /// amount, fee, refund = 0).
+    ///
+    /// AV-562: when an AV-113 price gate is configured, the period
+    /// release routes through `Escrow::release_period_price_gated`
+    /// and the oracle account travels as the first remaining
+    /// account — `ctx.remaining_accounts[0]` — feeding the quote via
+    /// `read_oracle_quote` (a missing or short oracle account fails
+    /// closed with `PriceGateNotSatisfied`, exactly like the gated
+    /// `release`), so a price-gated escrow cannot be paid out
+    /// period by period around the market condition by taking the
+    /// subscription leg. Ungated escrows take the plain path with
+    /// the account wiring byte-identical to before — no oracle
+    /// account expected or read. No new instruction: the gate is a
+    /// check inside this handler, not a lifecycle move, so the IDL
+    /// instruction count and the `SubscriptionPeriodReleased` event
+    /// kind are unchanged.
     pub fn release_period(ctx: Context<ReleasePeriod>, period_index: u8) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
         // AV-27: the timelock gate reads the Solana clock sysvar (see
         // `release`).
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        let (payout, fee) = escrow
-            .release_period(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                period_index,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-562: route through the price gate when one is
+        // configured — the oracle account is the first remaining
+        // account, read with the same `read_oracle_quote`
+        // convention as the gated `release` (missing/short oracle
+        // data is `PriceGateNotSatisfied`, a dark oracle fails the
+        // gate, never passes silently). Ungated escrows take the
+        // plain path exactly as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_period_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    period_index,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_period(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    period_index,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` — see `release` (the
         // period payout settles as one payout + one fee leg).
@@ -21372,6 +21409,11 @@ pub struct ReleasePeriod<'info> {
     /// build reads its `mint` for the state machine's `MintMismatch`
     /// check; unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
+    // AV-562: when an AV-113 price gate is configured, one further
+    // account travels as `remaining_accounts[0]` — the oracle
+    // account feeding `read_oracle_quote` (missing/short oracle
+    // data fails closed with `PriceGateNotSatisfied`); ungated
+    // escrows carry no remaining accounts, as before.
 }
 
 /// AV-544: accounts for `release_period_with_settlement_rate` —
