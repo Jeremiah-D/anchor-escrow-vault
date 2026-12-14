@@ -13120,6 +13120,63 @@ impl Escrow {
         )
     }
 
+    /// Release through the credential gate and the AV-128 TWAP
+    /// price gate (AV-559; mirrors
+    /// [`Escrow::release_with_credential`]). Same dual-gate
+    /// ordering as [`Escrow::release_twap_gated`]: the TWAP gate
+    /// first, then the AV-113 single-point price gate when also
+    /// configured — both configured conditions must hold, so a
+    /// credentialed payout cannot settle on a momentarily spiked
+    /// spot price the window average contradicts, nor on a
+    /// satisfied average under a spot price the single-point gate
+    /// refuses. Both gates run before the credential is verified
+    /// (gate-first rationale as in
+    /// [`Escrow::release_with_credential_price_gated`], AV-558);
+    /// a gate failure settles nothing: `released`, `fees_paid`,
+    /// and the state stay untouched and the credential is neither
+    /// consumed nor verified, so the same credential can settle
+    /// once the market condition holds — a TWAP-gated escrow's
+    /// payout can no longer be routed around the
+    /// manipulation-resistant condition by taking the credential
+    /// leg. Once the gates pass, the full
+    /// `release_with_credential` check order applies unchanged,
+    /// so the payout and fee are byte-identical to the plain
+    /// credentialed release's. With no TWAP gate configured this
+    /// degrades to
+    /// [`Escrow::release_with_credential_price_gated`] (the
+    /// `require_twap_gate` no-op), and with neither gate to plain
+    /// `release_with_credential` — the Anchor
+    /// `release_with_credential` handler routes here only when
+    /// `twap_gate` is `Some` (TWAP > price > plain priority),
+    /// feeding the oracle account's quote and history through
+    /// `remaining_accounts[0]` exactly like `release`.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// exactly like a plain credentialed release — the gates are
+    /// checks, not a lifecycle move.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_with_credential_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &ReleaseCredential,
+        is_revoked: &dyn Fn(&ReleaseCredential) -> bool,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.release_with_credential(
+            authority, now, amount, mint, payout_to, credential, is_revoked,
+        )
+    }
+
     /// Preview a release without executing it (AV-159).
     ///
     /// Runs the exact `release` guard chain and settlement math on a
@@ -42399,7 +42456,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_with_credential",
-            input_mapping: "amount, taker, expires_at, signature <- params (the credential's three fields travel as discrete instruction params — ReleaseCredential carries no AnchorSerialize derive, so the whole struct is never a param); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the credential's expiry); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the revocation verdict <- accounts.revocation_registry (the issuer's registry account — its data is a sequence of REVOCATION_ENTRY_LEN-byte revoked credential messages, read by credential_is_revoked; an empty registry revokes nothing and a malformed one reads as revoked, fail-closed) — the verdict is the issuer's, never a caller-supplied boolean (a holder must never self-assert 'not revoked'); the issuer itself does not sign (the credential signature is its authorization); two signatures authorize the release — the initializer's transaction signature plus the issuer's Ed25519 credential signature; the pure-logic check order runs — unbound gate is CredentialGateNotBound (code 335) -> credential expiry (CredentialExpired, code 337) -> revocation (CredentialRevoked, code 338) -> taker binding and signature (CredentialInvalid, code 336) -> pause (Paused, the AV-46 gate inside release_impl, after the credential checks — a stale credential on a paused escrow reports CredentialExpired, not Paused) -> reentrancy -> authority (Unauthorized unless the initializer or their RELEASE-scoped operator) -> dual-control routing (DualControlRequired on a dual-control escrow) -> state (Funded, or Disputed for the undisputed remainder per AV-131 — the release state gate, not the AV-434 config-change Funded-only rule; terminal states are InvalidStateTransition) -> the shared settlement (fee, cap, timelock, quorum and payout-allowlist gates all still run); AV-558: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_with_credential_price_gated — the price gate runs first, before the credential is verified (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing, and the credential is neither consumed nor verified, so the same credential retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] and feeds read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out around the market condition by taking the credential leg; ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_with_credential path — no new instruction, the IDL instruction count is unchanged; the credentialed path does not yet route through the TWAP-gated wrapper (no credentialed+TWAP variant exists in the pure logic — the AV-128 boundary, stated here rather than silently routed); returns (taker_payout, fee) like release — the AV-17 protocol fee slices the payout and accumulates in fees_paid, partial releases accumulate in released and the closing one moves the escrow to Released; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the credential fields are transient params, the registry is an external account)",
+            input_mapping: "amount, taker, expires_at, signature <- params (the credential's three fields travel as discrete instruction params — ReleaseCredential carries no AnchorSerialize derive, so the whole struct is never a param); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the credential's expiry); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the revocation verdict <- accounts.revocation_registry (the issuer's registry account — its data is a sequence of REVOCATION_ENTRY_LEN-byte revoked credential messages, read by credential_is_revoked; an empty registry revokes nothing and a malformed one reads as revoked, fail-closed) — the verdict is the issuer's, never a caller-supplied boolean (a holder must never self-assert 'not revoked'); the issuer itself does not sign (the credential signature is its authorization); two signatures authorize the release — the initializer's transaction signature plus the issuer's Ed25519 credential signature; the pure-logic check order runs — unbound gate is CredentialGateNotBound (code 335) -> credential expiry (CredentialExpired, code 337) -> revocation (CredentialRevoked, code 338) -> taker binding and signature (CredentialInvalid, code 336) -> pause (Paused, the AV-46 gate inside release_impl, after the credential checks — a stale credential on a paused escrow reports CredentialExpired, not Paused) -> reentrancy -> authority (Unauthorized unless the initializer or their RELEASE-scoped operator) -> dual-control routing (DualControlRequired on a dual-control escrow) -> state (Funded, or Disputed for the undisputed remainder per AV-131 — the release state gate, not the AV-434 config-change Funded-only rule; terminal states are InvalidStateTransition) -> the shared settlement (fee, cap, timelock, quorum and payout-allowlist gates all still run); AV-558: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_with_credential_price_gated — the price gate runs first, before the credential is verified (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing, and the credential is neither consumed nor verified, so the same credential retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] and feeds read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out around the market condition by taking the credential leg; ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_with_credential path — no new instruction, the IDL instruction count is unchanged; AV-559: when an AV-128 TWAP gate is configured the handler routes through Escrow::release_with_credential_twap_gated instead (TWAP > price > plain priority, exactly like release) — the TWAP gate runs first, then the AV-113 single-point gate when also configured, both before the credential is verified (an unsatisfied, thin-history, stale, or dark feed is TwapGateNotSatisfied, or PriceGateNotSatisfied for the single-point leg, and settles nothing, and the credential is neither consumed nor verified), the oracle account travels as accounts.remaining_accounts[0] feeding quote + history via read_oracle_quote / read_oracle_history (a missing or short oracle account fails closed with TwapGateNotSatisfied), so a TWAP-gated escrow cannot be paid out around the manipulation-resistant condition by taking the credential leg; returns (taker_payout, fee) like release — the AV-17 protocol fee slices the payout and accumulates in fees_paid, partial releases accumulate in released and the closing one moves the escrow to Released; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the credential fields are transient params, the registry is an external account)",
         },
         InstructionSpec {
             // AV-525: the settlement-mint release — the program-level
@@ -117197,6 +117254,500 @@ mod price_gate_tests {
             "release_with_credential_price_gated",
             "PriceGateNotSatisfied",
             "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "Released",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "release_with_credential input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-559: credentialed release through the TWAP gate.
+    const CRED_S0: u64 = 10_000; // evaluation slot
+
+    fn twap_credential_escrow(twap: bool, price: Option<PriceGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if twap {
+            e = e
+                .with_twap_gate_and_staleness(100, 100_000, PriceDirection::AtOrAbove, 300)
+                .unwrap();
+        }
+        if let Some(gate) = price {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        let mut e = e
+            .with_protocol_fee(250) // 2.5%
+            .unwrap()
+            .with_credential_gate(credential_issuer_key().public_key())
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    fn credential_twap_feed(price: u64, observed_at: u64) -> ScriptedPriceFeed {
+        ScriptedPriceFeed::new(
+            PriceQuote { price, observed_at },
+            vec![PriceSample {
+                slot: CRED_S0 - 100,
+                price,
+            }],
+        )
+    }
+
+    #[test]
+    fn credential_twap_gate_passes_and_pays_exactly() {
+        let mut e = twap_credential_escrow(true, None);
+        let cred = live_credential();
+        let feed = credential_twap_feed(120_000, T0);
+        let (payout, fee) = e
+            .release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        // Identical to the plain credentialed release: fee
+        // floor(400_000 * 250 / 10_000) = 10_000 on the gross.
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn credential_twap_gate_failure_consumes_nothing_and_retries() {
+        let mut e = twap_credential_escrow(true, None);
+        let cred = live_credential();
+        let feed = credential_twap_feed(150_000, T0);
+        e.release_with_credential_twap_gated(
+            ALICE,
+            T0,
+            CRED_S0,
+            400_000,
+            None,
+            BOB,
+            &cred,
+            &credential_not_revoked,
+            &feed,
+        )
+        .unwrap();
+        // A momentary spot spike cannot move the window average:
+        // history at 90_000 with the latest quote spiked still
+        // fails the TWAP gate.
+        let spiked = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 1_000_000,
+                observed_at: T0,
+            },
+            vec![
+                PriceSample {
+                    slot: CRED_S0 - 100,
+                    price: 90_000,
+                },
+                PriceSample {
+                    slot: CRED_S0 - 1,
+                    price: 1_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                100_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &spiked,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same credential still settles once the gate holds —
+        // the gate failure neither consumed nor verified it.
+        let (payout, fee) = e
+            .release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                100_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (97_500, 2_500));
+        assert_eq!(e.released_amount(), 500_000);
+    }
+
+    #[test]
+    fn credential_twap_gate_dual_gate_price_leg_refuses() {
+        // Both gates configured: the TWAP passes but the
+        // single-point quote misses — both must hold.
+        let mut e = twap_credential_escrow(
+            true,
+            Some(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            }),
+        );
+        let cred = live_credential();
+        let feed = credential_twap_feed(120_000, T0);
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        // Both pass when the quote is high enough.
+        let feed = credential_twap_feed(220_000, T0);
+        let (payout, fee) = e
+            .release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+    }
+
+    #[test]
+    fn credential_twap_gate_thin_history_refuses() {
+        // History starts after the window's left edge: uncovered
+        // prefix — the gate fails closed.
+        let mut e = twap_credential_escrow(true, None);
+        let cred = live_credential();
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 120_000,
+                observed_at: T0,
+            },
+            vec![PriceSample {
+                slot: CRED_S0 - 50,
+                price: 120_000,
+            }],
+        );
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn credential_twap_gate_stale_quote_refuses() {
+        let mut e = twap_credential_escrow(true, None);
+        let cred = live_credential();
+        let stale = credential_twap_feed(200_000, T0 - 301);
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &stale,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn credential_twap_gate_dark_oracle_refuses() {
+        let mut e = twap_credential_escrow(true, None);
+        let cred = live_credential();
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &dark,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn credential_twap_gate_no_twap_degrades_to_price_gate() {
+        // No TWAP gate: the wrapper is exactly the AV-558
+        // price-gated credentialed release.
+        let mut e = twap_credential_escrow(false, Some(floor_gate()));
+        let cred = live_credential();
+        let low = credential_twap_feed(99_999, T0);
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        let feed = credential_twap_feed(120_000, T0);
+        let (payout, fee) = e
+            .release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+    }
+
+    #[test]
+    fn credential_twap_gate_neither_gate_degrades_to_plain() {
+        // Neither gate: the wrapper is exactly the plain
+        // credentialed release, dark feed and all.
+        let mut e = twap_credential_escrow(false, None);
+        let cred = live_credential();
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee) = e
+            .release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn credential_twap_gate_runs_before_credential_verification() {
+        // Gate-first ordering: an invalid credential under an
+        // unsatisfied TWAP gate reports the gate, not the
+        // credential — the credential is not even verified; under
+        // a satisfied gate the credential check still refuses.
+        let mut e = twap_credential_escrow(true, None);
+        let foreign = sign_release_credential(&credential_issuer_key(), [0xBC; 32], EXPIRES_AT);
+        let low = credential_twap_feed(1, T0);
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &foreign,
+                &credential_not_revoked,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let high = credential_twap_feed(200_000, T0);
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                400_000,
+                None,
+                BOB,
+                &foreign,
+                &credential_not_revoked,
+                &high,
+            ),
+            Err(EscrowError::CredentialInvalid)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn credential_twap_gate_closing_release_releases_escrow() {
+        let mut e = twap_credential_escrow(true, None);
+        let cred = live_credential();
+        let feed = credential_twap_feed(150_000, T0);
+        e.release_with_credential_twap_gated(
+            ALICE,
+            T0,
+            CRED_S0,
+            400_000,
+            None,
+            BOB,
+            &cred,
+            &credential_not_revoked,
+            &feed,
+        )
+        .unwrap();
+        // Gate still enforced on the closing release.
+        let low = credential_twap_feed(1, T0);
+        assert_eq!(
+            e.release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                600_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (payout, fee) = e
+            .release_with_credential_twap_gated(
+                ALICE,
+                T0,
+                CRED_S0,
+                600_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        // Fee floor(600_000 * 250 / 10_000) = 15_000.
+        assert_eq!((payout, fee), (585_000, 15_000));
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn credential_twap_gate_indexed_mirror_emits_released() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap([0xE8; 32], twap_credential_escrow(true, None));
+        let cred = live_credential();
+        let low = credential_twap_feed(1, T0);
+        assert_eq!(
+            ix.release_with_credential_twap_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                T0,
+                CRED_S0,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = credential_twap_feed(120_000, T0);
+        let (payout, fee) = ix
+            .release_with_credential_twap_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                T0,
+                CRED_S0,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000, "gross, like Released");
+        assert_eq!(ev.amounts.fee, 10_000);
+    }
+
+    #[test]
+    fn credential_twap_gate_handler_spec_pinned() {
+        // AV-559: no new instruction — the existing
+        // `release_with_credential` handler auto-routes TWAP >
+        // price > plain, with the oracle account as
+        // remaining_accounts[0] feeding quote + history and a
+        // missing oracle failing closed with
+        // TwapGateNotSatisfied; the ungated wiring is unchanged.
+        // (The Anchor handler itself needs a live Context, so the
+        // wiring contract is pinned here in the instruction spec,
+        // the AV-558 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_with_credential")
+            .expect("INSTRUCTIONS carries release_with_credential");
+        assert_eq!(spec.method, "Escrow::release_with_credential");
+        assert_eq!(spec.params.len(), 4);
+        for phrase in [
+            "AV-559",
+            "release_with_credential_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > price > plain",
+            "remaining_accounts[0]",
+            "read_oracle_history",
             "fails closed",
             "byte-identical",
             "Released",

@@ -6530,6 +6530,79 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release through the credential gate and the AV-128 TWAP
+    /// price gate (mirrors
+    /// [`Escrow::release_with_credential_twap_gated`], AV-559).
+    /// Emits [`EscrowEventKind::Released`] on every successful
+    /// call — partial releases carry `from == to == Funded`, the
+    /// closing one `to == Released` — exactly like
+    /// [`IndexedEscrow::release_with_credential`]: amounts follow
+    /// the `Released` shape (`payout` = the gross amount, `fee` =
+    /// the AV-17 protocol fee), and the event actor is the
+    /// initializer. The gates are checks, not a lifecycle move,
+    /// so no new event kind is added; a gate failure (TWAP first,
+    /// then the single-point price gate when configured, both
+    /// before the credential is verified) emits nothing, settles
+    /// nothing, and leaves the credential unconsumed. Returns
+    /// `(payout, fee)` like the inner method. `at` is both the
+    /// event timestamp and the state machine's `now` (so the
+    /// gates' staleness checks, the credential's expiry check,
+    /// and the AV-27 timelock gate see the same clock the event
+    /// log records); `now_slot` ends the TWAP window.
+    ///
+    /// [`Escrow::release_with_credential_twap_gated`]: crate::Escrow::release_with_credential_twap_gated
+    /// [`IndexedEscrow::release_with_credential`]: IndexedEscrow::release_with_credential
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_with_credential_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &crate::ReleaseCredential,
+        is_revoked: &dyn Fn(&crate::ReleaseCredential) -> bool,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_with_credential_twap_gated(
+            authority, at, now_slot, amount, mint, payout_to, credential, is_revoked, feed,
+        );
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `amount` is the gross *principal* payout by construction
+        // (`payout + fee == amount`); it cannot overflow u64 addition.
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(amount, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount
+        // (`payout + fee == amount` by construction).
+        self.stamp_memo(MemoTransition::Release, payout + fee);
+        Ok((payout, fee))
+    }
+
     /// Release `amount` in the settlement mint at a dual-signed
     /// rate (mirrors [`Escrow::release_with_settlement_rate`],
     /// AV-525 — the program side of the AV-217 pure-logic gate).

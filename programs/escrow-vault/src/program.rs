@@ -341,6 +341,20 @@ pub mod escrow_vault {
     /// is a check inside this handler, not a lifecycle move, so
     /// the IDL instruction count and the `Released` event kind
     /// are unchanged.
+    ///
+    /// AV-559: when an AV-128 TWAP gate is configured, the
+    /// credentialed release routes through
+    /// `Escrow::release_with_credential_twap_gated` instead
+    /// (TWAP > price > plain priority, exactly like `release`)
+    /// and the oracle account travels as the first remaining
+    /// account feeding quote + history via `read_oracle_quote` /
+    /// `read_oracle_history` (a missing or short oracle account
+    /// fails closed with `TwapGateNotSatisfied`), so a
+    /// TWAP-gated escrow cannot be paid out around the
+    /// manipulation-resistant condition by taking the credential
+    /// leg; the twap-gated entry point also enforces the AV-113
+    /// single-point gate when both are configured. Ungated
+    /// escrows are unchanged, as above.
     pub fn release_with_credential(
         ctx: Context<ReleaseWithCredential>,
         amount: u64,
@@ -379,15 +393,44 @@ pub mod escrow_vault {
         // the verdict the pure logic sees is the verdict this
         // account states.
         let registry_data = ctx.accounts.revocation_registry.try_borrow_data()?;
-        // AV-558: route through the price gate when one is
-        // configured — the oracle account is the first remaining
-        // account, read with the same `read_oracle_quote`
-        // convention as the gated `release` (missing/short oracle
-        // data is `PriceGateNotSatisfied`, a dark oracle fails
-        // the gate, never passes silently), and the gate runs
-        // before the credential is verified. Ungated escrows take
-        // the plain path exactly as before.
-        let (payout, fee) = if escrow.price_gate().is_some() {
+        // AV-559: when a TWAP gate is configured, the
+        // credentialed release routes through the twap-gated
+        // entry point and the oracle account (first remaining
+        // account) feeds the quote history — exactly like
+        // `release`, and the twap-gated entry point also
+        // enforces the AV-113 single-point gate when both are
+        // configured, so the TWAP gate takes precedence in
+        // routing. The history is read first so a missing or
+        // short oracle account fails closed with
+        // `TwapGateNotSatisfied` (the gate that routed here),
+        // never passes silently.
+        // AV-558: when only a price gate is configured, route
+        // through the price gate — the oracle account is the
+        // first remaining account, read with the same
+        // `read_oracle_quote` convention as the gated `release`
+        // (missing/short oracle data is
+        // `PriceGateNotSatisfied`, a dark oracle fails the gate,
+        // never passes silently), and the gate runs before the
+        // credential is verified. Ungated escrows take the plain
+        // path exactly as before.
+        let (payout, fee) = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            escrow
+                .release_with_credential_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &credential,
+                    &|c| escrow_state::credential_is_revoked(&registry_data, c),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
@@ -18401,7 +18444,11 @@ pub struct ReleaseWithCredential<'info> {
     // `remaining_accounts[0]` is the oracle account feeding
     // `read_oracle_quote` (missing/short oracle data fails
     // closed with `PriceGateNotSatisfied`); ungated escrows carry
-    // no remaining accounts, as before.
+    // no remaining accounts, as before. AV-559: when an AV-128
+    // TWAP gate is configured (taking precedence), the same
+    // remaining account feeds quote + history via
+    // `read_oracle_quote` / `read_oracle_history` (missing/short
+    // oracle data fails closed with `TwapGateNotSatisfied`).
 }
 
 /// AV-525: accounts for `release_with_settlement_rate` — the
