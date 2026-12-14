@@ -325,6 +325,22 @@ pub mod escrow_vault {
     /// `vault.released` and leave the escrow `Funded`; the closing
     /// one moves it to `Released`. Returns `(taker_payout, fee)`
     /// like `release`. Emits `Released` (no new event kind).
+    ///
+    /// AV-558: when an AV-113 price gate is configured, the
+    /// credentialed release routes through
+    /// `Escrow::release_with_credential_price_gated` and the
+    /// oracle account travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]` — feeding the quote via
+    /// `read_oracle_quote` (a missing or short oracle account
+    /// fails closed with `PriceGateNotSatisfied`, exactly like
+    /// the gated `release`), so a price-gated escrow cannot be
+    /// paid out around the market condition by taking the
+    /// credential leg. Ungated escrows take the plain path with
+    /// the account wiring byte-identical to before — no oracle
+    /// account is expected or read. No new instruction: the gate
+    /// is a check inside this handler, not a lifecycle move, so
+    /// the IDL instruction count and the `Released` event kind
+    /// are unchanged.
     pub fn release_with_credential(
         ctx: Context<ReleaseWithCredential>,
         amount: u64,
@@ -363,17 +379,42 @@ pub mod escrow_vault {
         // the verdict the pure logic sees is the verdict this
         // account states.
         let registry_data = ctx.accounts.revocation_registry.try_borrow_data()?;
-        let (payout, fee) = escrow
-            .release_with_credential(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                amount,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-                &credential,
-                &|c| escrow_state::credential_is_revoked(&registry_data, c),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-558: route through the price gate when one is
+        // configured — the oracle account is the first remaining
+        // account, read with the same `read_oracle_quote`
+        // convention as the gated `release` (missing/short oracle
+        // data is `PriceGateNotSatisfied`, a dark oracle fails
+        // the gate, never passes silently), and the gate runs
+        // before the credential is verified. Ungated escrows take
+        // the plain path exactly as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_with_credential_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &credential,
+                    &|c| escrow_state::credential_is_revoked(&registry_data, c),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_with_credential(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &credential,
+                    &|c| escrow_state::credential_is_revoked(&registry_data, c),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) — see `release`.
         // AV-18: `payout + fee` is the gross amount (== the `amount`
@@ -18355,6 +18396,12 @@ pub struct ReleaseWithCredential<'info> {
     /// bound `vault.mint` (`MintMismatch` otherwise). Unused on the
     /// native-SOL path — the state machine then requires `None`.
     pub vault_token_account: AccountInfo<'info>,
+    // AV-558: when an AV-113 price gate is configured, one further
+    // account travels as a remaining account —
+    // `remaining_accounts[0]` is the oracle account feeding
+    // `read_oracle_quote` (missing/short oracle data fails
+    // closed with `PriceGateNotSatisfied`); ungated escrows carry
+    // no remaining accounts, as before.
 }
 
 /// AV-525: accounts for `release_with_settlement_rate` — the

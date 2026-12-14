@@ -13069,6 +13069,57 @@ impl Escrow {
         self.release_impl(authority, now, amount, mint, payout_to, false, true)
     }
 
+    /// Release through the credential gate and the AV-113 oracle
+    /// price gate (AV-558; mirrors
+    /// [`Escrow::release_with_credential`]). The price gate is
+    /// evaluated *first*, before the credential is verified —
+    /// same gate-first ordering and rationale as
+    /// [`Escrow::release_price_gated`]: the oracle quote is the
+    /// most failure-prone external input, so a dark, stale, or
+    /// unsatisfied quote fails fast with
+    /// [`EscrowError::PriceGateNotSatisfied`] without touching
+    /// escrow state, and the gate's existence is already public
+    /// in the vault account bytes, so the pre-authority refusal
+    /// leaks nothing. A gate failure settles nothing: `released`,
+    /// `fees_paid`, and the state stay untouched and the
+    /// credential is neither consumed nor verified, so the same
+    /// credential can settle once the market condition holds — a
+    /// price-gated escrow's payout can no longer be routed around
+    /// the market condition by taking the credential leg. Once
+    /// the gate passes, the full `release_with_credential` check
+    /// order applies unchanged: gate bound → credential expiry →
+    /// revocation → taker binding and signature → the shared
+    /// settlement path, so the payout and fee are byte-identical
+    /// to the plain credentialed release's.
+    ///
+    /// With no price gate configured this is exactly
+    /// `release_with_credential` (the `require_price_gate`
+    /// no-op) — the Anchor program routes here only when
+    /// `price_gate` is `Some`, with the oracle account as the
+    /// first remaining account, so ungated escrows never pay for
+    /// the indirection and their account wiring is unchanged.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// exactly like a plain credentialed release — the gates are
+    /// checks, not a lifecycle move.
+    pub fn release_with_credential_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &ReleaseCredential,
+        is_revoked: &dyn Fn(&ReleaseCredential) -> bool,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_with_credential(
+            authority, now, amount, mint, payout_to, credential, is_revoked,
+        )
+    }
+
     /// Preview a release without executing it (AV-159).
     ///
     /// Runs the exact `release` guard chain and settlement math on a
@@ -42348,7 +42399,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_with_credential",
-            input_mapping: "amount, taker, expires_at, signature <- params (the credential's three fields travel as discrete instruction params — ReleaseCredential carries no AnchorSerialize derive, so the whole struct is never a param); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the credential's expiry); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the revocation verdict <- accounts.revocation_registry (the issuer's registry account — its data is a sequence of REVOCATION_ENTRY_LEN-byte revoked credential messages, read by credential_is_revoked; an empty registry revokes nothing and a malformed one reads as revoked, fail-closed) — the verdict is the issuer's, never a caller-supplied boolean (a holder must never self-assert 'not revoked'); the issuer itself does not sign (the credential signature is its authorization); two signatures authorize the release — the initializer's transaction signature plus the issuer's Ed25519 credential signature; the pure-logic check order runs — unbound gate is CredentialGateNotBound (code 335) -> credential expiry (CredentialExpired, code 337) -> revocation (CredentialRevoked, code 338) -> taker binding and signature (CredentialInvalid, code 336) -> pause (Paused, the AV-46 gate inside release_impl, after the credential checks — a stale credential on a paused escrow reports CredentialExpired, not Paused) -> reentrancy -> authority (Unauthorized unless the initializer or their RELEASE-scoped operator) -> dual-control routing (DualControlRequired on a dual-control escrow) -> state (Funded, or Disputed for the undisputed remainder per AV-131 — the release state gate, not the AV-434 config-change Funded-only rule; terminal states are InvalidStateTransition) -> the shared settlement (fee, cap, timelock, quorum and payout-allowlist gates all still run); the credentialed path does not route through the TWAP/price-gated release wrappers (no credentialed+oracle variant exists in the pure logic — the AV-212 boundary, stated here rather than silently routed); returns (taker_payout, fee) like release — the AV-17 protocol fee slices the payout and accumulates in fees_paid, partial releases accumulate in released and the closing one moves the escrow to Released; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the credential fields are transient params, the registry is an external account)",
+            input_mapping: "amount, taker, expires_at, signature <- params (the credential's three fields travel as discrete instruction params — ReleaseCredential carries no AnchorSerialize derive, so the whole struct is never a param); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the credential's expiry); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the revocation verdict <- accounts.revocation_registry (the issuer's registry account — its data is a sequence of REVOCATION_ENTRY_LEN-byte revoked credential messages, read by credential_is_revoked; an empty registry revokes nothing and a malformed one reads as revoked, fail-closed) — the verdict is the issuer's, never a caller-supplied boolean (a holder must never self-assert 'not revoked'); the issuer itself does not sign (the credential signature is its authorization); two signatures authorize the release — the initializer's transaction signature plus the issuer's Ed25519 credential signature; the pure-logic check order runs — unbound gate is CredentialGateNotBound (code 335) -> credential expiry (CredentialExpired, code 337) -> revocation (CredentialRevoked, code 338) -> taker binding and signature (CredentialInvalid, code 336) -> pause (Paused, the AV-46 gate inside release_impl, after the credential checks — a stale credential on a paused escrow reports CredentialExpired, not Paused) -> reentrancy -> authority (Unauthorized unless the initializer or their RELEASE-scoped operator) -> dual-control routing (DualControlRequired on a dual-control escrow) -> state (Funded, or Disputed for the undisputed remainder per AV-131 — the release state gate, not the AV-434 config-change Funded-only rule; terminal states are InvalidStateTransition) -> the shared settlement (fee, cap, timelock, quorum and payout-allowlist gates all still run); AV-558: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_with_credential_price_gated — the price gate runs first, before the credential is verified (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing, and the credential is neither consumed nor verified, so the same credential retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] and feeds read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out around the market condition by taking the credential leg; ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_with_credential path — no new instruction, the IDL instruction count is unchanged; the credentialed path does not yet route through the TWAP-gated wrapper (no credentialed+TWAP variant exists in the pure logic — the AV-128 boundary, stated here rather than silently routed); returns (taker_payout, fee) like release — the AV-17 protocol fee slices the payout and accumulates in fees_paid, partial releases accumulate in released and the closing one moves the escrow to Released; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the credential fields are transient params, the registry is an external account)",
         },
         InstructionSpec {
             // AV-525: the settlement-mint release — the program-level
@@ -116784,6 +116835,375 @@ mod price_gate_tests {
             assert!(
                 spec.input_mapping.contains(phrase),
                 "release_split input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-558: credentialed release through the price gate.
+    fn credential_issuer_key() -> SigningKey {
+        SigningKey::from_seed([0x77; 32])
+    }
+
+    fn gated_credential_escrow(gate: Option<PriceGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = gate {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        let mut e = e
+            .with_protocol_fee(250) // 2.5%
+            .unwrap()
+            .with_credential_gate(credential_issuer_key().public_key())
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    fn live_credential() -> ReleaseCredential {
+        sign_release_credential(&credential_issuer_key(), BOB, EXPIRES_AT)
+    }
+
+    fn credential_not_revoked(_: &ReleaseCredential) -> bool {
+        false
+    }
+
+    #[test]
+    fn credential_price_gate_passes_and_pays_exactly() {
+        let mut e = gated_credential_escrow(Some(floor_gate()));
+        let cred = live_credential();
+        let feed = StaticPriceFeed::new(100_000, T0);
+        let (payout, fee) = e
+            .release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        // Identical to the plain credentialed release: fee
+        // floor(400_000 * 250 / 10_000) = 10_000 on the gross.
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn credential_price_gate_failure_consumes_nothing_and_retries() {
+        let mut e = gated_credential_escrow(Some(floor_gate()));
+        let cred = live_credential();
+        let feed = StaticPriceFeed::new(150_000, T0);
+        e.release_with_credential_price_gated(
+            ALICE,
+            T0,
+            400_000,
+            None,
+            BOB,
+            &cred,
+            &credential_not_revoked,
+            &feed,
+        )
+        .unwrap();
+        let low = StaticPriceFeed::new(99_999, T0);
+        assert_eq!(
+            e.release_with_credential_price_gated(
+                ALICE,
+                T0,
+                100_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same credential still settles once the gate holds —
+        // the gate failure neither consumed nor verified it — with
+        // the plain credentialed release's exact payout and fee.
+        let (payout, fee) = e
+            .release_with_credential_price_gated(
+                ALICE,
+                T0,
+                100_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (97_500, 2_500));
+        assert_eq!(e.released_amount(), 500_000);
+    }
+
+    #[test]
+    fn credential_price_gate_dark_oracle_refuses() {
+        let mut e = gated_credential_escrow(Some(floor_gate()));
+        let cred = live_credential();
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &dark,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn credential_price_gate_stale_quote_refuses() {
+        let mut e = gated_credential_escrow(Some(floor_gate()));
+        let cred = live_credential();
+        let stale = StaticPriceFeed::new(200_000, T0 - 301);
+        assert_eq!(
+            e.release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &stale,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn credential_price_gate_ungated_degrades_to_plain() {
+        // No price gate: the wrapper is exactly the plain
+        // credentialed release, dark feed and all.
+        let mut e = gated_credential_escrow(None);
+        let cred = live_credential();
+        let dark = StaticPriceFeed::empty();
+        let (payout, fee) = e
+            .release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn credential_price_gate_runs_before_credential_verification() {
+        // Gate-first ordering: an invalid credential under an
+        // unsatisfied gate reports the gate, not the credential —
+        // the credential is not even verified; under a satisfied
+        // gate the credential check still refuses.
+        let mut e = gated_credential_escrow(Some(floor_gate()));
+        let foreign = sign_release_credential(&credential_issuer_key(), [0xBC; 32], EXPIRES_AT);
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &foreign,
+                &credential_not_revoked,
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let high = StaticPriceFeed::new(200_000, T0);
+        assert_eq!(
+            e.release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &foreign,
+                &credential_not_revoked,
+                &high,
+            ),
+            Err(EscrowError::CredentialInvalid)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn credential_price_gate_closing_release_releases_escrow() {
+        let mut e = gated_credential_escrow(Some(floor_gate()));
+        let cred = live_credential();
+        let feed = StaticPriceFeed::new(150_000, T0);
+        e.release_with_credential_price_gated(
+            ALICE,
+            T0,
+            400_000,
+            None,
+            BOB,
+            &cred,
+            &credential_not_revoked,
+            &feed,
+        )
+        .unwrap();
+        // Gate still enforced on the closing release.
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_with_credential_price_gated(
+                ALICE,
+                T0,
+                600_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (payout, fee) = e
+            .release_with_credential_price_gated(
+                ALICE,
+                T0,
+                600_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &feed,
+            )
+            .unwrap();
+        // Fee floor(600_000 * 250 / 10_000) = 15_000.
+        assert_eq!((payout, fee), (585_000, 15_000));
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn credential_price_gate_ceiling_direction() {
+        let mut e = gated_credential_escrow(Some(ceiling_gate()));
+        let cred = live_credential();
+        let expensive = StaticPriceFeed::new(50_001, T0);
+        assert_eq!(
+            e.release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &expensive,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        let cheap = StaticPriceFeed::new(50_000, T0);
+        let (payout, fee) = e
+            .release_with_credential_price_gated(
+                ALICE,
+                T0,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                &cheap,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+    }
+
+    #[test]
+    fn credential_price_gate_indexed_mirror_emits_released() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap([0xE8; 32], gated_credential_escrow(Some(floor_gate())));
+        let cred = live_credential();
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            ix.release_with_credential_price_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                T0,
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = StaticPriceFeed::new(120_000, T0);
+        let (payout, fee) = ix
+            .release_with_credential_price_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                &cred,
+                &credential_not_revoked,
+                T0,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000, "gross, like Released");
+        assert_eq!(ev.amounts.fee, 10_000);
+    }
+
+    #[test]
+    fn credential_price_gate_handler_spec_pinned() {
+        // AV-558: no new instruction — the existing
+        // `release_with_credential` handler auto-routes through
+        // the price gate when one is configured, with the oracle
+        // account as remaining_accounts[0] and a missing oracle
+        // failing closed; the ungated wiring is unchanged. (The
+        // Anchor handler itself needs a live Context, so the
+        // wiring contract is pinned here in the instruction spec,
+        // the AV-556 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_with_credential")
+            .expect("INSTRUCTIONS carries release_with_credential");
+        assert_eq!(spec.method, "Escrow::release_with_credential");
+        assert_eq!(spec.params.len(), 4);
+        for phrase in [
+            "AV-558",
+            "release_with_credential_price_gated",
+            "PriceGateNotSatisfied",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "Released",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "release_with_credential input_mapping must mention {phrase}"
             );
         }
     }
