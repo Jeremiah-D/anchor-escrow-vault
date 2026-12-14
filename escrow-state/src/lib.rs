@@ -16949,6 +16949,62 @@ let fee = self.charge_protocol_fee(amount)?;
     }
 
     /// Release `amount` split across several recipients by basis-point
+    /// weights through the AV-128 TWAP price gate (AV-557; mirrors
+    /// [`Escrow::release_split`]). Same dual-gate ordering as
+    /// [`Escrow::release_twap_gated`]: the TWAP gate first, then the
+    /// AV-113 single-point price gate when also configured — both
+    /// configured conditions must hold, so a multi-party payout cannot
+    /// settle on a momentarily spiked spot price the window average
+    /// contradicts, nor on a satisfied average under a spot price the
+    /// single-point gate refuses. Both gates run *before*
+    /// [`Escrow::release_split`]'s own guard chain (gate-first
+    /// rationale as in [`Escrow::release_twap_gated`]: the oracle
+    /// history is the most failure-prone external input, and the
+    /// gates' existence is already public in the vault account bytes,
+    /// so a pre-authority refusal leaks nothing). A gate failure
+    /// ([`EscrowError::TwapGateNotSatisfied`] /
+    /// [`EscrowError::PriceGateNotSatisfied`]) settles nothing:
+    /// `released`, `fees_paid`, and the state stay untouched and no
+    /// leg is sized, so the same split can settle once the market
+    /// condition holds — a TWAP-gated escrow's multi-party payout can
+    /// no longer be fanned out around the manipulation-resistant
+    /// condition the single-recipient path enforces. Once the gates
+    /// pass, the full `release_split` check order applies unchanged,
+    /// with the AV-17 fee charged on the gross first and the
+    /// bps-floor dust landing on the first recipient, so the legs and
+    /// fee are byte-identical to the plain split's.
+    ///
+    /// With no TWAP gate configured this degrades to
+    /// [`Escrow::release_split_price_gated`] (the
+    /// `require_twap_gate` no-op), and with neither gate to plain
+    /// `release_split` — the Anchor program routes here only when
+    /// `twap_gate` is `Some`, with the oracle account trailing the
+    /// recipient accounts in `remaining_accounts`, so ungated escrows
+    /// never pay for the indirection and their account wiring is
+    /// unchanged.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleasedSplit`](crate::EscrowEventKind::ReleasedSplit)
+    /// exactly like a plain split — the gates are checks, not a
+    /// lifecycle move.
+    pub fn release_split_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        shares: &[([u8; 32], u16)],
+        feed: &dyn PriceFeed,
+    ) -> Result<(Vec<([u8; 32], u64)>, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.release_split(authority, now, amount, mint, shares)
+    }
+
+    /// Release `amount` split across several recipients by basis-point
     /// weights, in the settlement mint at a dual-signed rate (AV-540
     /// — Solana / payment fintech: the AV-93 multi-party payout —
     /// a revenue share, a creator royalty split, a payroll run —
@@ -42654,6 +42710,28 @@ pub(crate) mod anchor_idl_tests {
                             remaining-accounts wiring byte-identical to before \
                             and take the plain release_split path — no new \
                             instruction, the IDL instruction count is \
+                            unchanged; AV-557: when an AV-128 TWAP gate is \
+                            configured the handler routes through \
+                            Escrow::release_split_twap_gated instead (TWAP > \
+                            price > plain routing priority, exactly like \
+                            release) — the TWAP gate runs first, then the \
+                            AV-113 single-point gate when also configured, \
+                            both before the release_split guard chain (a \
+                            dark, stale, thin-history, or unsatisfied feed \
+                            is TwapGateNotSatisfied, or \
+                            PriceGateNotSatisfied for the single-point leg, \
+                            and settles nothing), the oracle account trails \
+                            the recipients as \
+                            accounts.remaining_accounts[recipients.len()] \
+                            and feeds read_oracle_quote + \
+                            read_oracle_history on that trailing slice (a \
+                            missing or short oracle account fails closed; \
+                            more than one trailing account is \
+                            InvalidReleaseSplit, code 150), and the \
+                            recipient pairing is asserted on the leading \
+                            recipients.len() accounts exactly as on the \
+                            ungated path; with no TWAP gate the AV-556 \
+                            price-gate routing and the ungated wiring are \
                             unchanged; returns (legs, fee) — the per-recipient \
                             (recipient, net_share) legs in table order so the \
                             real build can size each transfer, plus the fee; \
@@ -121266,8 +121344,427 @@ mod twap_gate_tests {
         e.amend_twap_gate(ALICE, BOB, ceiling_gate(), T0).unwrap();
         assert_eq!(e.event_count(), before + 1, "no-op emits nothing");
     }
-}
 
+    // AV-557: multi-recipient split release through the TWAP gate.
+    const SPLIT_CAROL: [u8; 32] = [0xC1; 32];
+    const SPLIT_DAVE: [u8; 32] = [0xD1; 32];
+
+    fn gated_split_escrow(twap: Option<TwapGate>, price: Option<PriceGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = price {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        if let Some(gate) = twap {
+            e = e
+                .with_twap_gate_and_staleness(
+                    gate.window_slots,
+                    gate.target,
+                    gate.direction,
+                    gate.max_staleness_secs,
+                )
+                .unwrap();
+        }
+        let mut e = e
+            .with_protocol_fee(250) // 2.5%
+            .unwrap()
+            .with_payout_allowlist(&[BOB, SPLIT_CAROL, SPLIT_DAVE])
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    #[test]
+    fn split_twap_gate_passes_and_pays_legs_exactly() {
+        let mut e = gated_split_escrow(Some(floor_gate()), None);
+        let feed = constant_feed(100_000, S0 - 100, T0);
+        let (legs, fee) = e
+            .release_split_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                400_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &feed,
+            )
+            .unwrap();
+        // Identical to the plain split: fee floor(400_000 * 250 /
+        // 10_000) = 10_000 on the gross, net 390_000 split evenly.
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn split_twap_gate_failure_consumes_nothing_and_retries() {
+        let mut e = gated_split_escrow(Some(floor_gate()), None);
+        let feed = constant_feed(150_000, S0 - 100, T0);
+        e.release_split_twap_gated(
+            ALICE,
+            T0,
+            S0,
+            400_000,
+            None,
+            &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+            &feed,
+        )
+        .unwrap();
+        let low = constant_feed(99_999, S0 - 100, T0);
+        assert_eq!(
+            e.release_split_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                100_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same split still settles once the average holds, with
+        // the plain split's exact legs and fee.
+        let (legs, fee) = e
+            .release_split_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                100_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(fee, 2_500);
+        assert_eq!(legs, vec![(BOB, 48_750), (SPLIT_CAROL, 48_750)]);
+        assert_eq!(e.released_amount(), 500_000);
+    }
+
+    #[test]
+    fn split_twap_gate_spot_spike_cannot_unlock_split() {
+        // The manipulation case AV-557 exists for: spot is 10x the
+        // target but held for one slot of the 100-slot window, so
+        // the average stays below the floor and the split refuses —
+        // fanning the payout out to several recipients does not
+        // route around the window.
+        let mut e = gated_split_escrow(Some(floor_gate()), None);
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 1_000_000,
+                observed_at: T0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 1_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_split_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                400_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &feed,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn split_twap_gate_thin_history_dark_or_stale_refuses() {
+        let mut e = gated_split_escrow(Some(floor_gate()), None);
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        // History starting inside the window leaves the prefix
+        // uncovered — fail closed even at a high price.
+        let thin = constant_feed(500_000, S0 - 50, T0);
+        assert_eq!(
+            e.release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &thin),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale = constant_feed(200_000, S0 - 100, T0 - 301);
+        assert_eq!(
+            e.release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &stale),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn split_twap_and_price_gates_both_enforced() {
+        // Both gates configured: TWAP first, then the single-point
+        // gate — either refusal blocks the split.
+        let mut e = gated_split_escrow(
+            Some(floor_gate()),
+            Some(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            }),
+        );
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        // TWAP satisfied (120k average), spot below the price floor.
+        let feed = constant_feed(120_000, S0 - 100, T0);
+        assert_eq!(
+            e.release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &feed),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Spot above the price floor, TWAP below its floor: the
+        // TWAP refusal reports first.
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 250_000,
+                observed_at: T0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 250_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        // Both satisfied: the split settles with the plain legs.
+        let feed = constant_feed(250_000, S0 - 100, T0);
+        let (legs, fee) = e
+            .release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &feed)
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+    }
+
+    #[test]
+    fn split_twap_gate_ungated_degrades_to_plain() {
+        let mut e = gated_split_escrow(None, None);
+        let dark = ScriptedPriceFeed::empty();
+        let (legs, fee) = e
+            .release_split_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                400_000,
+                None,
+                &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+                &dark,
+            )
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+    }
+
+    #[test]
+    fn split_twap_gate_no_twap_degrades_to_price_gate() {
+        // No TWAP gate configured: the AV-556 price-gate form —
+        // the single-point gate still binds the split.
+        let mut e = gated_split_escrow(
+            None,
+            Some(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            }),
+        );
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        let low = constant_feed(99_999, S0 - 100, T0);
+        assert_eq!(
+            e.release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        let feed = constant_feed(100_000, S0 - 100, T0);
+        let (legs, fee) = e
+            .release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &feed)
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+    }
+
+    #[test]
+    fn split_twap_gate_runs_before_authority() {
+        // Gate-first ordering (the release_twap_gated rationale): a
+        // stranger under an unsatisfied gate learns the gate, not
+        // Unauthorized; under a satisfied gate the authority check
+        // still refuses.
+        let mut e = gated_split_escrow(Some(floor_gate()), None);
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            e.release_split_twap_gated(MALLORY, T0, S0, 400_000, None, &shares, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let high = constant_feed(200_000, S0 - 100, T0);
+        assert_eq!(
+            e.release_split_twap_gated(MALLORY, T0, S0, 400_000, None, &shares, &high),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn split_twap_gate_closing_split_releases_escrow() {
+        let mut e = gated_split_escrow(Some(floor_gate()), None);
+        let feed = constant_feed(150_000, S0 - 100, T0);
+        e.release_split_twap_gated(
+            ALICE,
+            T0,
+            S0,
+            400_000,
+            None,
+            &[(BOB, 5000), (SPLIT_CAROL, 5000)],
+            &feed,
+        )
+        .unwrap();
+        // Gate still enforced on the closing split.
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            e.release_split_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                600_000,
+                None,
+                &[(BOB, 7000), (SPLIT_CAROL, 3000)],
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (legs, fee) = e
+            .release_split_twap_gated(
+                ALICE,
+                T0,
+                S0,
+                600_000,
+                None,
+                &[(BOB, 7000), (SPLIT_CAROL, 3000)],
+                &feed,
+            )
+            .unwrap();
+        // Fee floor(600_000 * 250 / 10_000) = 15_000; net 585_000
+        // splits 409_500 / 175_500.
+        assert_eq!(fee, 15_000);
+        assert_eq!(legs, vec![(BOB, 409_500), (SPLIT_CAROL, 175_500)]);
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn split_twap_gate_ceiling_direction() {
+        let mut e = gated_split_escrow(Some(ceiling_gate()), None);
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        let expensive = constant_feed(50_001, S0 - 100, T0);
+        assert_eq!(
+            e.release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &expensive),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        let cheap = constant_feed(50_000, S0 - 100, T0);
+        let (legs, fee) = e
+            .release_split_twap_gated(ALICE, T0, S0, 400_000, None, &shares, &cheap)
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+    }
+
+    #[test]
+    fn split_twap_gate_indexed_mirror_emits_released_split() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(
+            [0xE8; 32],
+            gated_split_escrow(Some(floor_gate()), None),
+        );
+        let shares = [(BOB, 5000), (SPLIT_CAROL, 5000)];
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            ix.release_split_twap_gated(ALICE, 400_000, None, &shares, T0, S0, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = constant_feed(120_000, S0 - 100, T0);
+        let (legs, fee) = ix
+            .release_split_twap_gated(ALICE, 400_000, None, &shares, T0, S0, &feed)
+            .unwrap();
+        assert_eq!(fee, 10_000);
+        assert_eq!(legs, vec![(BOB, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000, "gross, like Released");
+        assert_eq!(ev.amounts.fee, 10_000);
+        let (roster, len) = ev.release_split.expect("legs stamped");
+        assert_eq!(len, 2);
+        assert_eq!(roster[0].recipient, BOB);
+        assert_eq!(roster[0].net_share, 195_000);
+        assert_eq!(roster[1].recipient, SPLIT_CAROL);
+        assert_eq!(roster[1].net_share, 195_000);
+    }
+
+    #[test]
+    fn split_twap_gate_handler_spec_pinned() {
+        // AV-557: no new instruction — the existing `release_split`
+        // handler routing is TWAP > price (AV-556) > plain, with
+        // the oracle account trailing the recipients in
+        // remaining_accounts feeding quote + history and a missing
+        // oracle/history failing closed; the ungated wiring is
+        // unchanged. (The Anchor handler itself needs a live
+        // Context, so the wiring contract is pinned here in the
+        // instruction spec, the AV-541 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_split")
+            .expect("INSTRUCTIONS carries release_split");
+        assert_eq!(spec.method, "Escrow::release_split");
+        assert_eq!(spec.params.len(), 3);
+        for phrase in [
+            "AV-557",
+            "release_split_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[recipients.len()]",
+            "trailing",
+            "fails closed",
+            "byte-identical",
+            "ReleasedSplit",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "release_split input_mapping must mention {phrase}"
+            );
+        }
+    }
+}
 
 // ---------- AV-114: escrow merge (merge_escrows) ----------
 #[cfg(test)]

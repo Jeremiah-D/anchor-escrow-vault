@@ -1195,9 +1195,20 @@ pub mod escrow_vault {
     /// (mirroring `IndexedEscrow::release_split`'s roster stamp), so
     /// indexers read the exact transfer sizes from the log.
     ///
-    /// AV-556: when an AV-113 price gate is configured, the split
-    /// routes through `Escrow::release_split_price_gated` and the
-    /// oracle account travels as the trailing remaining account,
+    /// AV-557: when an AV-128 TWAP gate is configured, the split
+    /// routes through `Escrow::release_split_twap_gated` (TWAP >
+    /// price > plain routing priority, exactly like `release` — the
+    /// twap-gated entry point also enforces the AV-113 single-point
+    /// gate when both are configured) and the oracle account travels
+    /// as the trailing remaining account, after the recipient
+    /// accounts — `ctx.remaining_accounts[recipients.len()]` —
+    /// feeding the quote and history via `read_oracle_quote` +
+    /// `read_oracle_history` on that trailing slice (a missing or
+    /// short oracle account fails closed, exactly like the gated
+    /// `release`).
+    /// AV-556: when only an AV-113 price gate is configured, the
+    /// split routes through `Escrow::release_split_price_gated` and
+    /// the oracle account travels as the trailing remaining account,
     /// after the recipient accounts —
     /// `ctx.remaining_accounts[recipients.len()]` — feeding the
     /// quote via `read_oracle_quote` on that trailing slice (a
@@ -1208,9 +1219,9 @@ pub mod escrow_vault {
     /// and more than one trailing account is `InvalidReleaseSplit`.
     /// Ungated escrows take the plain path with the account wiring
     /// byte-identical to before — no oracle account is expected or
-    /// accepted. No new instruction: the gate is a check inside this
-    /// handler, not a lifecycle move, so the IDL instruction count
-    /// and the `ReleasedSplit` event kind are unchanged.
+    /// accepted. No new instruction: the gates are checks inside
+    /// this handler, not a lifecycle move, so the IDL instruction
+    /// count and the `ReleasedSplit` event kind are unchanged.
     pub fn release_split(
         ctx: Context<ReleaseSplit>,
         amount: u64,
@@ -1225,18 +1236,20 @@ pub mod escrow_vault {
         // The legs travel as remaining_accounts in recipients order —
         // the real build's transfer sizing; pin the wiring against the
         // validated params (a swapped recipient account fails closed).
-        // AV-556: a price-gated escrow additionally carries the
-        // oracle account trailing the recipients, so the gated
-        // wiring accepts exactly one extra account — or none, in
-        // which case `read_oracle_quote` on the empty trailing slice
-        // fails closed below. Ungated escrows keep the exact-length
-        // wiring byte-identical to before.
+        // AV-557 / AV-556: a TWAP- or price-gated escrow
+        // additionally carries the oracle account trailing the
+        // recipients, so the gated wiring accepts exactly one extra
+        // account — or none, in which case `read_oracle_quote` on
+        // the empty trailing slice fails closed below. Ungated
+        // escrows keep the exact-length wiring byte-identical to
+        // before.
+        let twap_gated = escrow.twap_gate().is_some();
         let price_gated = escrow.price_gate().is_some();
         require!(
             recipients.len() == bps.len(),
             ErrorCode::InvalidReleaseSplit
         );
-        if price_gated {
+        if twap_gated || price_gated {
             require!(
                 ctx.remaining_accounts.len() >= recipients.len()
                     && ctx.remaining_accounts.len() <= recipients.len() + 1,
@@ -1259,14 +1272,35 @@ pub mod escrow_vault {
             .zip(bps.iter())
             .map(|(r, b)| (r.to_bytes(), *b))
             .collect();
-        // AV-556: route through the price gate when one is
-        // configured — the oracle account is the trailing remaining
-        // account after the recipients, read with the same
-        // `read_oracle_quote` convention as the gated `release`
-        // (missing/short oracle data is `PriceGateNotSatisfied`, a
-        // dark oracle fails the gate, never passes silently).
+        // AV-557: route through the TWAP gate when one is
+        // configured (TWAP > price > plain, exactly like `release`
+        // — the twap-gated entry point also enforces the AV-113
+        // single-point gate when both are configured) — the oracle
+        // account is the trailing remaining account after the
+        // recipients, read with the same `read_oracle_quote` +
+        // `read_oracle_history` convention as the gated `release`
+        // (missing/short oracle data fails closed, a dark oracle
+        // fails the gate, never passes silently).
+        // AV-556: otherwise route through the price gate when one
+        // is configured, same trailing-oracle convention.
         // Ungated escrows take the plain path exactly as before.
-        let (legs, fee) = if price_gated {
+        let (legs, fee) = if twap_gated {
+            let quote = read_oracle_quote(&ctx.remaining_accounts[recipients.len()..])?;
+            let history = read_oracle_history(&ctx.remaining_accounts[recipients.len()..])?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .release_split_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &shares,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if price_gated {
             let quote = read_oracle_quote(&ctx.remaining_accounts[recipients.len()..])?;
             let feed = QuoteFeed(quote);
             escrow
@@ -18579,12 +18613,17 @@ pub struct ReleaseSplit<'info> {
     // machine pins every recipient against the AV-49 payout policy —
     // the taker, or a member of the payout allowlist when one is
     // configured (`PayoutNotAllowlisted`, code 127, otherwise).
-    // AV-556: when an AV-113 price gate is configured, one further
+    // AV-557: when an AV-128 TWAP gate is configured, one further
     // account trails the recipients —
     // `remaining_accounts[recipients.len()]` is the oracle account
-    // feeding `read_oracle_quote` (missing/short oracle data fails
-    // closed with `PriceGateNotSatisfied`); ungated escrows carry
-    // exactly the recipient accounts, as before.
+    // feeding `read_oracle_quote` + `read_oracle_history`
+    // (missing/short oracle data fails closed), and the handler
+    // routes TWAP > price > plain exactly like `release`.
+    // AV-556: when only an AV-113 price gate is configured, the
+    // same trailing account feeds `read_oracle_quote`
+    // (missing/short oracle data fails closed with
+    // `PriceGateNotSatisfied`); ungated escrows carry exactly the
+    // recipient accounts, as before.
 }
 
 /// AV-540: accounts for `release_split_with_settlement_rate` — the
