@@ -3640,17 +3640,55 @@ pub mod escrow_vault {
     /// `remaining_accounts` in table order (like `ReleaseSplit`'s leg
     /// wiring); the real build executes them via
     /// `escrow_state::cpi::payout_plan` per leg.
+    ///
+    /// AV-560: when an AV-113 price gate is configured, the table
+    /// release routes through
+    /// `Escrow::release_payout_split_price_gated` and the oracle
+    /// account travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]`, ahead of the per-leg payout
+    /// accounts, which shift to `remaining_accounts[1..]` in table
+    /// order — feeding the quote via `read_oracle_quote` (a
+    /// missing or short oracle account fails closed with
+    /// `PriceGateNotSatisfied`, exactly like the gated `release`),
+    /// so a price-gated escrow cannot be paid out around the
+    /// market condition by taking the fixed-table leg. Ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — leg `i` at
+    /// `remaining_accounts[i]`, no oracle account expected or
+    /// read. No new instruction: the gate is a check inside this
+    /// handler, not a lifecycle move, so the IDL instruction count
+    /// and the `ReleasedSplit` event kind are unchanged.
     pub fn release_payout_split(ctx: Context<ReleasePayoutSplit>) -> Result<Vec<([u8; 32], u64)>> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
-        let legs = escrow
-            .release_payout_split(
-                ctx.accounts.authority.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-560: route through the price gate when one is
+        // configured — the oracle account is the first remaining
+        // account, read with the same `read_oracle_quote`
+        // convention as the gated `release` (missing/short oracle
+        // data is `PriceGateNotSatisfied`, a dark oracle fails the
+        // gate, never passes silently). Ungated escrows take the
+        // plain path exactly as before.
+        let legs = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_payout_split_price_gated(
+                    ctx.accounts.authority.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_payout_split(
+                    ctx.accounts.authority.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         emit_transition(
             &ctx.accounts.vault,
@@ -19654,6 +19692,14 @@ pub struct ReleasePayoutSplit<'info> {
     /// build funds the per-leg transfers from the vault's holdings;
     /// unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
+    // AV-560: when an AV-113 price gate is configured, one further
+    // account travels ahead of the per-leg payout accounts —
+    // `remaining_accounts[0]` is the oracle account feeding
+    // `read_oracle_quote` (missing/short oracle data fails closed
+    // with `PriceGateNotSatisfied`) and leg `i` shifts to
+    // `remaining_accounts[1 + i]`; ungated escrows carry only the
+    // per-leg accounts, leg `i` at `remaining_accounts[i]`, as
+    // before.
 }
 
 /// AV-542: accounts for `release_payout_split_with_settlement_rate`
