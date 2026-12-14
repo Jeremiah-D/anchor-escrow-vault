@@ -15319,6 +15319,22 @@ pub mod escrow_vault {
     /// AV-16: the vault token account's mint must equal the bound
     /// `vault.mint` (`MintMismatch` otherwise); `None` on the native-SOL
     /// path.
+    ///
+    /// AV-563: when an AV-113 price gate is configured, the atomic
+    /// close routes through `Escrow::release_and_close_price_gated`
+    /// and the oracle account travels as the first remaining
+    /// account — `ctx.remaining_accounts[0]` — feeding the quote via
+    /// `read_oracle_quote` (a missing or short oracle account fails
+    /// closed with `PriceGateNotSatisfied`, exactly like the gated
+    /// `release`, and the vault does not close), so a price-gated
+    /// escrow cannot pay out the full remainder and reclaim the
+    /// rent in one signature around the market condition by taking
+    /// the close leg. Ungated escrows take the plain path with the
+    /// account wiring byte-identical to before — no oracle account
+    /// expected or read. No new instruction: the gate is a check
+    /// inside this handler, not a lifecycle move, so the IDL
+    /// instruction count and the `Released` then `VaultClosed`
+    /// event pair are unchanged.
     pub fn release_and_close(ctx: Context<ReleaseAndClose>) -> Result<(u64, u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -15326,14 +15342,36 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        let (payout, fee, rent) = escrow
-            .release_and_close(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-563: route through the price gate when one is
+        // configured — the oracle account is the first remaining
+        // account, read with the same `read_oracle_quote`
+        // convention as the gated `release` (missing/short oracle
+        // data is `PriceGateNotSatisfied`, a dark oracle fails the
+        // gate, never passes silently, and the vault does not
+        // close). Ungated escrows take the plain path exactly as
+        // before.
+        let (payout, fee, rent) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_and_close_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_and_close(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`)
         // for the (payout, fee) legs — the same validated plan `release`
@@ -23273,6 +23311,12 @@ pub struct ReleaseAndClose<'info> {
     /// bound `vault.mint` (`MintMismatch` otherwise). Unused on the
     /// native-SOL path — the state machine then requires `None`.
     pub vault_token_account: AccountInfo<'info>,
+    // AV-563: when an AV-113 price gate is configured, one further
+    // account travels as `remaining_accounts[0]` — the oracle
+    // account feeding `read_oracle_quote` (missing/short oracle
+    // data fails closed with `PriceGateNotSatisfied` and the vault
+    // does not close); ungated escrows carry no remaining
+    // accounts, as before.
 }
 
 /// AV-546: accounts for `release_and_close_with_settlement_rate` —

@@ -34933,6 +34933,52 @@ let fee = self.charge_protocol_fee(taker_amount)?;
         }
     }
 
+    /// Release the full remaining lockup to the taker and close the
+    /// vault account through the AV-113 oracle price gate (AV-563;
+    /// mirrors [`Escrow::release_and_close`]). The price gate is
+    /// evaluated *first*, before the `release_and_close` guard
+    /// chain — same gate-first ordering and rationale as
+    /// [`Escrow::release_price_gated`]: the oracle quote is the
+    /// most failure-prone external input, and the gate's existence
+    /// is already public in the vault account bytes. A gate failure
+    /// ([`EscrowError::PriceGateNotSatisfied`]) settles nothing and
+    /// closes nothing — `released`, `fees_paid` and `state` stay
+    /// untouched (the vault stays `Funded`, no rent is reclaimed),
+    /// so the same terminal step can retry once the market
+    /// condition holds; without this entry point a price-gated
+    /// escrow could pay out the full remainder and reclaim the
+    /// rent in one signature around the market condition the plain
+    /// release path enforces, closing the vault before the gate
+    /// ever held. Once the gate passes, the full
+    /// `release_and_close` check order applies unchanged (pause,
+    /// reentrancy, authority, state, mint, payout policy,
+    /// milestone plan, quorum, timelock, amount math, then the
+    /// close leg with its snapshot rollback), so the
+    /// `(taker_payout, fee, rent_reclaimed)` legs are exactly the
+    /// plain atomic close's and the vault still moves
+    /// `Funded -> Released -> Closed`. With no gate configured this
+    /// is exactly `release_and_close` (the `require_price_gate`
+    /// no-op) — the Anchor `release_and_close` handler routes here
+    /// only when `price_gate` is `Some`, feeding the oracle
+    /// account's quote through `remaining_accounts[0]` exactly
+    /// like `release`.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// the `Released` then `VaultClosed` event pair in the same
+    /// fixed order as a plain atomic close — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_and_close_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_and_close(authority, now, mint, payout_to)
+    }
+
     /// Release the full remaining lockup to the taker in the
     /// settlement mint at a dual-signed rate and close the vault
     /// account in the same atomic instruction (AV-546 — Solana /
@@ -44463,7 +44509,7 @@ pub(crate) mod anchor_idl_tests {
                             (AV-18); no instruction params — the release \
                             always covers the full remainder (a \
                             caller-supplied tranche would leave the vault \
-                            unclosable)",
+                            unclosable); AV-563: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_and_close_price_gated — the price gate runs first, before the atomic close (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing and closes nothing: released, fees_paid and state stay untouched, the vault stays Funded and no rent is reclaimed, so the same terminal step retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot pay out the full remainder and reclaim the rent in one signature around the market condition by taking the close leg; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_and_close path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released then VaultClosed pair is unchanged)",
         },
         InstructionSpec {
             // AV-546: the attested settled atomic release-and-close
@@ -118607,6 +118653,236 @@ mod price_gate_tests {
             assert!(
                 spec.input_mapping.contains(phrase),
                 "release_period input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-563: full release-and-close through the price gate.
+    // 250 bps protocol fee, so the plain atomic close of the full
+    // 1_000_000 pays (975_000, 25_000, vault_close_rent_reclaimed()).
+    fn gated_and_close_escrow(gate: Option<PriceGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = gate {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        let mut e = e.with_protocol_fee(250).unwrap(); // 2.5%
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    #[test]
+    fn and_close_price_gate_passes_and_closes_exactly() {
+        let mut e = gated_and_close_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(100_000, T0);
+        let (payout, fee, rent) = e
+            .release_and_close_price_gated(ALICE, T0, None, BOB, &feed)
+            .unwrap();
+        // Identical to the plain atomic close on all three legs.
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_price_gate_failure_closes_nothing_and_retries() {
+        let mut e = gated_and_close_escrow(Some(floor_gate()));
+        let low = StaticPriceFeed::new(99_999, T0);
+        assert_eq!(
+            e.release_and_close_price_gated(ALICE, T0, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same terminal step still settles once the gate holds,
+        // with the plain atomic close's exact three legs.
+        let feed = StaticPriceFeed::new(150_000, T0);
+        let (payout, fee, rent) = e
+            .release_and_close_price_gated(ALICE, T0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_price_gate_dark_oracle_refuses() {
+        let mut e = gated_and_close_escrow(Some(floor_gate()));
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.release_and_close_price_gated(ALICE, T0, None, BOB, &dark),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn and_close_price_gate_stale_quote_refuses() {
+        let mut e = gated_and_close_escrow(Some(floor_gate()));
+        let stale = StaticPriceFeed::new(200_000, T0 - 301);
+        assert_eq!(
+            e.release_and_close_price_gated(ALICE, T0, None, BOB, &stale),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn and_close_price_gate_ungated_degrades_to_plain() {
+        let mut e = gated_and_close_escrow(None);
+        let dark = StaticPriceFeed::empty();
+        let (payout, fee, rent) = e
+            .release_and_close_price_gated(ALICE, T0, None, BOB, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_price_gate_runs_before_authority() {
+        // Gate-first ordering (the release_price_gated rationale):
+        // a stranger under an unsatisfied gate learns the gate, not
+        // Unauthorized; under a satisfied gate the initializer-only
+        // authority check still refuses and nothing closes.
+        let mut e = gated_and_close_escrow(Some(floor_gate()));
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_and_close_price_gated(MALLORY, T0, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let high = StaticPriceFeed::new(200_000, T0);
+        assert_eq!(
+            e.release_and_close_price_gated(MALLORY, T0, None, BOB, &high),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn and_close_price_gate_settles_remainder_after_partial() {
+        // A gated partial release first, then the gated atomic
+        // close settles only the 600_000 remainder: fee
+        // floor(600_000 * 250 / 10_000) = 15_000 slices it, and the
+        // rent leg is still the full vault rent.
+        let mut e = gated_and_close_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(150_000, T0);
+        let (payout, fee) = e
+            .release_price_gated(ALICE, T0, 400_000, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        // Gate still enforced on the terminal step.
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            e.release_and_close_price_gated(ALICE, T0, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (payout, fee, rent) = e
+            .release_and_close_price_gated(ALICE, T0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (585_000, 15_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_price_gate_ceiling_direction() {
+        let mut e = gated_and_close_escrow(Some(ceiling_gate()));
+        let high = StaticPriceFeed::new(50_001, T0);
+        assert_eq!(
+            e.release_and_close_price_gated(ALICE, T0, None, BOB, &high),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let feed = StaticPriceFeed::new(50_000, T0);
+        let (payout, fee, rent) = e
+            .release_and_close_price_gated(ALICE, T0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_price_gate_indexed_mirror_dual_events_in_order() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(
+            [0xEA; 32],
+            gated_and_close_escrow(Some(floor_gate())),
+        );
+        let low = StaticPriceFeed::new(1, T0);
+        assert_eq!(
+            ix.release_and_close_price_gated(ALICE, None, BOB, T0, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().state(), EscrowState::Funded);
+        let feed = StaticPriceFeed::new(120_000, T0);
+        let (payout, fee, rent) = ix
+            .release_and_close_price_gated(ALICE, None, BOB, T0, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        // Exactly the plain atomic close's pair, in fixed order:
+        // Released (gross payout + fee) then VaultClosed (rent).
+        assert_eq!(ix.events().len(), 2);
+        let released = &ix.events()[0];
+        assert_eq!(released.kind, EscrowEventKind::Released);
+        assert_eq!(
+            (released.from, released.to),
+            (EscrowState::Funded, EscrowState::Released)
+        );
+        assert_eq!(released.amounts.payout, AMOUNT, "gross remainder");
+        assert_eq!(released.amounts.fee, 25_000);
+        assert_eq!(released.amounts.rent_reclaimed, 0);
+        let closed = &ix.events()[1];
+        assert_eq!(closed.kind, EscrowEventKind::VaultClosed);
+        assert_eq!(
+            (closed.from, closed.to),
+            (EscrowState::Released, EscrowState::Closed)
+        );
+        assert_eq!(closed.amounts.rent_reclaimed, vault_close_rent_reclaimed());
+        assert_eq!(closed.amounts.payout, 0);
+        assert_eq!(closed.amounts.fee, 0);
+        assert_eq!(closed.seq, released.seq + 1);
+    }
+
+    #[test]
+    fn and_close_price_gate_handler_spec_pinned() {
+        // AV-563: no new instruction — the existing
+        // `release_and_close` handler auto-routes through the price
+        // gate when one is configured, with the oracle account as
+        // remaining_accounts[0] and a missing oracle failing
+        // closed (the vault does not close); the ungated wiring is
+        // unchanged. (The Anchor handler itself needs a live
+        // Context, so the wiring contract is pinned here in the
+        // instruction spec, the AV-562 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_and_close")
+            .expect("INSTRUCTIONS carries release_and_close");
+        assert_eq!(spec.method, "Escrow::release_and_close");
+        assert_eq!(spec.params.len(), 0);
+        for phrase in [
+            "AV-563",
+            "release_and_close_price_gated",
+            "PriceGateNotSatisfied",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "VaultClosed",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "release_and_close input_mapping must mention {phrase}"
             );
         }
     }

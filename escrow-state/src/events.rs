@@ -17573,6 +17573,72 @@ impl IndexedEscrow {
         Ok((payout, fee, rent))
     }
 
+    /// Release the full remaining lockup to the taker and close the
+    /// vault account through the AV-113 oracle price gate (mirrors
+    /// [`Escrow::release_and_close_price_gated`], AV-563). Emits
+    /// `Released` (`from == Funded`, `to == Released`, gross payout
+    /// + fee) and then `VaultClosed` (`from == Released`, `to ==
+    /// Closed`, `rent_reclaimed`) in the same fixed order as
+    /// [`IndexedEscrow::release_and_close`] -- payout first, close
+    /// second. A gate failure emits nothing, settles nothing and
+    /// closes nothing -- the vault stays `Funded`. `at` is both the
+    /// event timestamp and the state machine's `now` (AV-27 timelock
+    /// and price-gate staleness see the same clock).
+    pub fn release_and_close_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` -- a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_and_close_price_gated(authority, at, mint, payout_to, feed);
+        let (payout, fee, rent) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the gross payout by construction (== the
+        // released remainder); it cannot overflow u64 addition.
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            EscrowState::Released,
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.push_event(
+            EscrowEventKind::VaultClosed,
+            EscrowState::Released,
+            EscrowState::Closed,
+            EventAmounts::close(rent),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee, rent))
+    }
+
     /// Release the full remaining lockup to the taker in the
     /// settlement mint at a dual-signed rate and close the vault
     /// account in one atomic instruction (mirrors
