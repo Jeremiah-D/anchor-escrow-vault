@@ -38261,6 +38261,69 @@ let fee = self.charge_protocol_fee(net_tranche)?;
         self.crank_release_period(caller, now, mint)
     }
 
+    /// Permissionless subscription-period crank through the
+    /// AV-128 TWAP price gate (AV-567; mirrors
+    /// [`Escrow::crank_release_period`]). Same dual-gate ordering
+    /// as [`Escrow::release_period_twap_gated`] (AV-564, the
+    /// initializer's push path): the TWAP gate first, then the
+    /// AV-113 single-point price gate when also configured — both
+    /// configured conditions must hold, so a period cannot settle
+    /// on a momentarily spiked spot price the window average
+    /// contradicts, nor on a satisfied average under a spot price
+    /// the single-point gate refuses. Both gates run before the
+    /// crank settlement (gate-first rationale as in
+    /// [`Escrow::crank_release_period_price_gated`], AV-566: the
+    /// oracle history is the most failure-prone external input,
+    /// and the gate's existence is already public in the vault
+    /// account bytes, so an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when no period
+    /// is due yet); a gate failure consumes nothing —
+    /// `subscription_next`, the released bitmap, `released` and
+    /// `fees_paid` stay untouched, so any keeper can retry the
+    /// same period once the window average holds. Without this
+    /// entry point a TWAP-gated (or dual-gated) escrow carrying a
+    /// subscription schedule could pay out period by period
+    /// around the manipulation-resistant condition by taking the
+    /// permissionless crank leg the AV-564 routing already gates
+    /// on the push path — a single-point spike would trigger the
+    /// crank and drain the whole table one tranche at a time
+    /// with no party signature at all. Once the gates pass, the
+    /// full crank check order applies unchanged (pause,
+    /// reentrancy, state, schedule, due timing, mint, the pinned
+    /// payout destination, quorum, timelock — still no
+    /// party-membership check), so payout/fee are exactly the
+    /// plain crank's, the payout stays pinned to the taker, the
+    /// cranker still receives zero (deliberately no keeper
+    /// bounty), and the last period still moves
+    /// `Funded -> Released`. With no TWAP gate configured this
+    /// degrades to [`Escrow::crank_release_period_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate to
+    /// plain `crank_release_period` — the Anchor
+    /// `crank_release_period` handler routes here only when
+    /// `twap_gate` is `Some`, feeding the oracle account's quote
+    /// and history through `remaining_accounts[0]` exactly like
+    /// `release_period`, with the evaluation slot read from the
+    /// Clock sysvar, never an instruction param.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::SubscriptionPeriodReleased`](crate::EscrowEventKind::SubscriptionPeriodReleased)
+    /// exactly like a plain crank, with the cranker's key as
+    /// caller — the gate is a check, not a lifecycle move.
+    pub fn crank_release_period_twap_gated(
+        &mut self,
+        caller: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.crank_release_period(caller, now, mint)
+    }
+
     /// Permissionless subscription-period crank settled in the
     /// settlement mint at a dual-signed rate (AV-548 — Solana /
     /// payment fintech: the AV-160 keeper crank meets the AV-544
@@ -45635,7 +45698,7 @@ pub(crate) mod anchor_idl_tests {
                             receives zero — no keeper bounty on this crank \
                             (anti-MEV); returns (taker_payout, fee); emits \
                             the SubscriptionPeriodReleased indexer event \
-                            with the cranker's key as caller; AV-566: when an AV-113 price gate is configured the handler auto-routes through Escrow::crank_release_period_price_gated — the price gate runs first, before the crank settlement (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so any keeper retries the same period once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by taking the permissionless crank leg the AV-562 initializer push routing already gates; the payout stays pinned to the taker and the cranker still receives zero; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain crank_release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
+                            with the cranker's key as caller; AV-566: when an AV-113 price gate is configured the handler auto-routes through Escrow::crank_release_period_price_gated — the price gate runs first, before the crank settlement (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so any keeper retries the same period once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by taking the permissionless crank leg the AV-562 initializer push routing already gates; the payout stays pinned to the taker and the cranker still receives zero; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain crank_release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-567: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::crank_release_period_twap_gated first (TWAP > price > plain, the release_period routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the crank settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so any keeper retries the same period once the window average holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history (a missing or short oracle account fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by taking the permissionless crank leg the AV-564 initializer push routing already gates; the payout stays pinned to the taker and the cranker still receives zero; with no TWAP gate the AV-566 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain crank_release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-548: the permissionless attested settled
@@ -123251,6 +123314,342 @@ mod twap_gate_tests {
             assert!(
                 spec.input_mapping.contains(phrase),
                 "release_and_close input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-567: permissionless subscription-period crank through
+    // the TWAP gate. Same fixture as AV-564
+    // (`gated_subscription_twap_escrow`: 4 periods x 250_000,
+    // period_secs 1_000, 250 bps protocol fee, period i due at
+    // PERIOD_TWAP_DUE0 + i * 1_000) — the crank leg of the same
+    // schedule the AV-564 push routing gates.
+
+    #[test]
+    fn crank_period_twap_gate_passes_and_pays_period_exactly() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(100_000, S0 - 100, PERIOD_TWAP_DUE0);
+        // A stranger cranks — no party signature needed.
+        let (payout, fee) = e
+            .crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed)
+            .unwrap();
+        // Identical to the plain crank / push period release: fee
+        // floor(250_000 * 250 / 10_000) = 6_250 slices the period,
+        // and payout + fee == per_period leaves nothing for the
+        // cranker.
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(payout + fee, 250_000);
+        assert_eq!(e.taker(), BOB, "payout stays pinned to the taker");
+        assert_eq!(e.subscription_next_period(), 1);
+        assert_eq!(e.subscription_released_periods(), 0b0001);
+        assert_eq!(e.released_amount(), 250_000);
+        assert_eq!(e.fees_paid(), 6_250);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_failure_consumes_nothing_and_retries() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let low = constant_feed(99_999, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.subscription_released_periods(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same period still settles once the average holds —
+        // cranked by a different keeper, with the plain crank's
+        // exact payout/fee.
+        let keeper = [0xDD; 32];
+        let feed = constant_feed(150_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = e
+            .crank_release_period_twap_gated(keeper, PERIOD_TWAP_DUE0, S0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_spot_spike_cannot_unlock_period() {
+        // The manipulation case AV-567 exists for: spot is 10x the
+        // target but held for one slot of the 100-slot window, so
+        // the average stays below the floor and the crank refuses —
+        // a single-point spike cannot trigger the permissionless
+        // crank and drain the table tranche by tranche.
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 1_000_000,
+                observed_at: PERIOD_TWAP_DUE0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 1_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_thin_history_refuses() {
+        // History starting inside the window leaves the prefix
+        // uncovered — fail closed even at a high price.
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(500_000, S0 - 50, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_dark_or_stale_feed_refuses() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale = constant_feed(200_000, S0 - 100, PERIOD_TWAP_DUE0 - 301);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &stale),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn crank_period_twap_and_price_gates_both_enforced() {
+        // Both gates configured: TWAP first, then the single-point
+        // gate — either refusal blocks the crank.
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_twap_gate_and_staleness(100, 100_000, PriceDirection::AtOrAbove, 300)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_subscription(1_000, 4, 250_000)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        // TWAP satisfied (120k average), spot below the price floor.
+        let feed = constant_feed(120_000, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Spot above the price floor, TWAP below its floor: the
+        // TWAP refusal reports first.
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 250_000,
+                observed_at: PERIOD_TWAP_DUE0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 250_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+        // Both satisfied: the period settles exactly.
+        let feed = constant_feed(250_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = e
+            .crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_price_only_degrades_to_price_gate() {
+        // No TWAP gate, only the AV-113 price gate: the twap entry
+        // point degrades to the AV-566 price-gated crank (the
+        // require_twap_gate no-op) — a low spot still refuses, a
+        // satisfying spot settles with no history at all.
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_subscription(1_000, 4, 250_000)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        let low = constant_feed(99_999, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 150_000,
+                observed_at: PERIOD_TWAP_DUE0,
+            },
+            Vec::new(),
+        );
+        let (payout, fee) = e
+            .crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_ungated_degrades_to_plain() {
+        let mut e = gated_subscription_twap_escrow(None);
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee) = e
+            .crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_runs_before_period_not_due() {
+        // Gate-first ordering (the crank_release_period_price_gated
+        // rationale): one second before the period is due, an
+        // unsatisfied gate answers TwapGateNotSatisfied, not
+        // PeriodNotDue; under a satisfied gate the due-date
+        // refusal still applies unchanged.
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let low = constant_feed(1, S0 - 100, PERIOD_TWAP_DUE0 - 1);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0 - 1, S0, None, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let high = constant_feed(200_000, S0 - 100, PERIOD_TWAP_DUE0 - 1);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0 - 1, S0, None, &high),
+            Err(EscrowError::PeriodNotDue)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_final_period_releases_escrow() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        for i in 0..3u64 {
+            let due = PERIOD_TWAP_DUE0 + i * 1_000;
+            let feed = constant_feed(150_000, S0 - 100, due);
+            e.crank_release_period_twap_gated(MALLORY, due, S0, None, &feed)
+                .unwrap();
+        }
+        assert_eq!(e.subscription_next_period(), 3);
+        // Gate still enforced on the final period.
+        let low = constant_feed(1, S0 - 100, EXPIRES_AT);
+        assert_eq!(
+            e.crank_release_period_twap_gated(MALLORY, EXPIRES_AT, S0, None, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let feed = constant_feed(150_000, S0 - 100, EXPIRES_AT);
+        let (payout, fee) = e
+            .crank_release_period_twap_gated(MALLORY, EXPIRES_AT, S0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn crank_period_twap_gate_indexed_mirror_emits_period_released() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(
+            [0xEA; 32],
+            gated_subscription_twap_escrow(Some(floor_gate())),
+        );
+        let low = constant_feed(1, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            ix.crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = constant_feed(120_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = ix
+            .crank_release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::SubscriptionPeriodReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 250_000, "gross per-period amount");
+        assert_eq!(ev.amounts.fee, 6_250);
+        assert_eq!(ev.caller, Some(MALLORY), "the event marks the cranker");
+    }
+
+    #[test]
+    fn crank_period_twap_gate_handler_spec_pinned() {
+        // AV-567: no new instruction — the existing
+        // `crank_release_period` handler routing is TWAP > price
+        // (AV-566) > plain, with the oracle account as
+        // remaining_accounts[0] feeding quote + history and a
+        // missing oracle/history failing closed; the ungated
+        // wiring is unchanged. (The Anchor handler itself needs a
+        // live Context, so the wiring contract is pinned here in
+        // the instruction spec, the AV-564 handler-test
+        // precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "crank_release_period")
+            .expect("INSTRUCTIONS carries crank_release_period");
+        assert_eq!(spec.method, "Escrow::crank_release_period");
+        assert_eq!(spec.params.len(), 0);
+        for phrase in [
+            "AV-567",
+            "crank_release_period_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "SubscriptionPeriodReleased",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "crank_release_period input_mapping must mention {phrase}"
             );
         }
     }

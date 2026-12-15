@@ -16418,6 +16418,66 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Crank a due subscription period permissionlessly through
+    /// the AV-128 TWAP price gate (mirrors
+    /// [`Escrow::crank_release_period_twap_gated`], AV-567).
+    /// Emits `SubscriptionPeriodReleased` with the gross
+    /// per-period amount in `amounts.payout` exactly like
+    /// [`IndexedEscrow::crank_release_period`]; `from == Funded`,
+    /// `to == Funded` — or `to == Released` on the last period.
+    /// The event's `caller` (and history actor) is the cranker's
+    /// key, so the indexer distinguishes crank-driven period
+    /// releases from the initializer's push path; the payout
+    /// itself is pinned to the taker and the cranker receives
+    /// zero. A gate failure (TWAP first, then the single-point
+    /// price gate when configured) emits nothing and consumes
+    /// nothing — `subscription_next` does not advance. `at` is
+    /// both the event timestamp and the state machine's `now`
+    /// (due-date, AV-27 timelock and gate staleness see the same
+    /// clock); `now_slot` is the TWAP window's evaluation slot.
+    pub fn crank_release_period_twap_gated(
+        &mut self,
+        caller: [u8; 32],
+        at: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .crank_release_period_twap_gated(caller, at, now_slot, mint, feed);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the gross per-period amount
+        // (`== per_period` by construction); no overflow possible.
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            Some(caller),
+            Some(caller),
+        );
+        Ok((payout, fee))
+    }
+
     /// Crank a due subscription period permissionlessly,
     /// settled in the settlement mint at a dual-signed rate
     /// (mirrors [`Escrow::crank_release_period_with_settlement_rate`],
