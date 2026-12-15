@@ -38211,6 +38211,56 @@ let fee = self.charge_protocol_fee(net_tranche)?;
         self.release_period_locked(None, now, self.subscription_next, mint, payout_to)
     }
 
+    /// Permissionless subscription-period crank through the
+    /// AV-113 oracle price gate (AV-566; mirrors
+    /// [`Escrow::crank_release_period`]). The price gate is
+    /// evaluated *first*, before the crank settlement — same
+    /// gate-first ordering and rationale as
+    /// [`Escrow::release_period_price_gated`] (AV-562, the
+    /// initializer's push path): the oracle quote is the most
+    /// failure-prone external input, and the gate's existence is
+    /// already public in the vault account bytes, so an
+    /// unsatisfied gate answers
+    /// [`EscrowError::PriceGateNotSatisfied`] even when no period
+    /// is due yet. A gate failure consumes nothing —
+    /// `subscription_next`, the released bitmap, `released` and
+    /// `fees_paid` stay untouched, so any keeper can retry the
+    /// same period once the market condition holds; without this
+    /// entry point a price-gated escrow carrying a subscription
+    /// schedule could pay out period by period around the market
+    /// condition by taking the permissionless crank leg the
+    /// AV-562 routing already gates on the push path, draining
+    /// the whole table one tranche at a time with no party
+    /// signature at all. Once the gate passes, the full crank
+    /// check order applies unchanged (pause, reentrancy, state,
+    /// schedule, due timing, mint, the pinned payout
+    /// destination, quorum, timelock — still no party-membership
+    /// check), so payout/fee are exactly the plain crank's, the
+    /// payout stays pinned to the taker, the cranker still
+    /// receives zero (deliberately no keeper bounty), and the
+    /// last period still moves `Funded -> Released`. With no
+    /// gate configured this is exactly `crank_release_period`
+    /// (the `require_price_gate` no-op) — the Anchor
+    /// `crank_release_period` handler routes here only when
+    /// `price_gate` is `Some`, feeding the oracle account's
+    /// quote through `remaining_accounts[0]` exactly like
+    /// `release_period`.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::SubscriptionPeriodReleased`](crate::EscrowEventKind::SubscriptionPeriodReleased)
+    /// exactly like a plain crank, with the cranker's key as
+    /// caller — the gate is a check, not a lifecycle move.
+    pub fn crank_release_period_price_gated(
+        &mut self,
+        caller: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.crank_release_period(caller, now, mint)
+    }
+
     /// Permissionless subscription-period crank settled in the
     /// settlement mint at a dual-signed rate (AV-548 — Solana /
     /// payment fintech: the AV-160 keeper crank meets the AV-544
@@ -45585,7 +45635,7 @@ pub(crate) mod anchor_idl_tests {
                             receives zero — no keeper bounty on this crank \
                             (anti-MEV); returns (taker_payout, fee); emits \
                             the SubscriptionPeriodReleased indexer event \
-                            with the cranker's key as caller",
+                            with the cranker's key as caller; AV-566: when an AV-113 price gate is configured the handler auto-routes through Escrow::crank_release_period_price_gated — the price gate runs first, before the crank settlement (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so any keeper retries the same period once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by taking the permissionless crank leg the AV-562 initializer push routing already gates; the payout stays pinned to the taker and the cranker still receives zero; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain crank_release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-548: the permissionless attested settled
@@ -118771,6 +118821,230 @@ mod price_gate_tests {
             assert!(
                 spec.input_mapping.contains(phrase),
                 "release_period input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-566: permissionless subscription-period crank through
+    // the price gate. Same fixture as AV-562
+    // (`gated_subscription_escrow`: 4 periods x 250_000,
+    // period_secs 1_000, 250 bps protocol fee, period i due at
+    // PERIOD_DUE0 + i * 1_000) — the crank leg of the same
+    // schedule the AV-562 push routing gates.
+
+    #[test]
+    fn crank_period_price_gate_passes_and_pays_period_exactly() {
+        let mut e = gated_subscription_escrow(Some(floor_gate()));
+        let feed = StaticPriceFeed::new(100_000, PERIOD_DUE0);
+        // A stranger cranks — no party signature needed.
+        let (payout, fee) = e
+            .crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &feed)
+            .unwrap();
+        // Identical to the plain crank / push period release: fee
+        // floor(250_000 * 250 / 10_000) = 6_250 slices the period,
+        // and payout + fee == per_period leaves nothing for the
+        // cranker.
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(payout + fee, 250_000);
+        assert_eq!(e.subscription_next_period(), 1);
+        assert_eq!(e.subscription_released_periods(), 0b0001);
+        assert_eq!(e.released_amount(), 250_000);
+        assert_eq!(e.fees_paid(), 6_250);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn crank_period_price_gate_failure_consumes_nothing_and_retries() {
+        let mut e = gated_subscription_escrow(Some(floor_gate()));
+        let low = StaticPriceFeed::new(99_999, PERIOD_DUE0);
+        assert_eq!(
+            e.crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.subscription_released_periods(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same period still settles once the gate holds —
+        // cranked by a different keeper, with the plain crank's
+        // exact payout/fee.
+        let keeper = [0xDD; 32];
+        let feed = StaticPriceFeed::new(150_000, PERIOD_DUE0);
+        let (payout, fee) = e
+            .crank_release_period_price_gated(keeper, PERIOD_DUE0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_period_price_gate_dark_oracle_refuses() {
+        let mut e = gated_subscription_escrow(Some(floor_gate()));
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &dark),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn crank_period_price_gate_stale_quote_refuses() {
+        let mut e = gated_subscription_escrow(Some(floor_gate()));
+        let stale = StaticPriceFeed::new(200_000, PERIOD_DUE0 - 301);
+        assert_eq!(
+            e.crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &stale),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn crank_period_price_gate_ungated_degrades_to_plain() {
+        let mut e = gated_subscription_escrow(None);
+        let dark = StaticPriceFeed::empty();
+        let (payout, fee) = e
+            .crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn crank_period_price_gate_runs_before_period_not_due() {
+        // Gate-first ordering (the release_period_price_gated
+        // rationale): one second before the period is due, an
+        // unsatisfied gate answers PriceGateNotSatisfied, not
+        // PeriodNotDue; under a satisfied gate the due-date
+        // refusal still applies unchanged.
+        let mut e = gated_subscription_escrow(Some(floor_gate()));
+        let low = StaticPriceFeed::new(1, PERIOD_DUE0 - 1);
+        assert_eq!(
+            e.crank_release_period_price_gated(MALLORY, PERIOD_DUE0 - 1, None, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let high = StaticPriceFeed::new(200_000, PERIOD_DUE0 - 1);
+        assert_eq!(
+            e.crank_release_period_price_gated(MALLORY, PERIOD_DUE0 - 1, None, &high),
+            Err(EscrowError::PeriodNotDue)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn crank_period_price_gate_final_period_releases_escrow() {
+        let mut e = gated_subscription_escrow(Some(floor_gate()));
+        for i in 0..3u64 {
+            let due = PERIOD_DUE0 + i * 1_000;
+            let feed = StaticPriceFeed::new(150_000, due);
+            e.crank_release_period_price_gated(MALLORY, due, None, &feed)
+                .unwrap();
+        }
+        assert_eq!(e.subscription_next_period(), 3);
+        // Gate still enforced on the final period.
+        let low = StaticPriceFeed::new(1, EXPIRES_AT);
+        assert_eq!(
+            e.crank_release_period_price_gated(MALLORY, EXPIRES_AT, None, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let feed = StaticPriceFeed::new(150_000, EXPIRES_AT);
+        let (payout, fee) = e
+            .crank_release_period_price_gated(MALLORY, EXPIRES_AT, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn crank_period_price_gate_payout_pin_unchanged() {
+        // The gated crank settles exactly like the gated push
+        // path: the payout destination is pinned to the taker
+        // inside the state machine (the crank names no
+        // destination at all), so the cranker cannot redirect
+        // the tranche or skim a bounty — identical legs and
+        // counters on both entry points.
+        let feed = StaticPriceFeed::new(150_000, PERIOD_DUE0);
+        let mut pushed = gated_subscription_escrow(Some(floor_gate()));
+        let push_legs = pushed
+            .release_period_price_gated(ALICE, PERIOD_DUE0, 0, None, BOB, &feed)
+            .unwrap();
+        let mut cranked = gated_subscription_escrow(Some(floor_gate()));
+        let crank_legs = cranked
+            .crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &feed)
+            .unwrap();
+        assert_eq!(crank_legs, push_legs);
+        assert_eq!(crank_legs, (243_750, 6_250));
+        assert_eq!(cranked.taker(), BOB);
+        assert_eq!(cranked.released_amount(), pushed.released_amount());
+        assert_eq!(cranked.fees_paid(), pushed.fees_paid());
+        assert_eq!(
+            cranked.subscription_next_period(),
+            pushed.subscription_next_period()
+        );
+    }
+
+    #[test]
+    fn crank_period_price_gate_indexed_mirror_emits_period_released() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(
+            [0xEA; 32],
+            gated_subscription_escrow(Some(floor_gate())),
+        );
+        let low = StaticPriceFeed::new(1, PERIOD_DUE0);
+        assert_eq!(
+            ix.crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = StaticPriceFeed::new(120_000, PERIOD_DUE0);
+        let (payout, fee) = ix
+            .crank_release_period_price_gated(MALLORY, PERIOD_DUE0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::SubscriptionPeriodReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 250_000, "gross per-period amount");
+        assert_eq!(ev.amounts.fee, 6_250);
+        assert_eq!(ev.caller, Some(MALLORY), "the event marks the cranker");
+    }
+
+    #[test]
+    fn crank_period_price_gate_handler_spec_pinned() {
+        // AV-566: no new instruction — the existing
+        // `crank_release_period` handler auto-routes through the
+        // price gate when one is configured, with the oracle
+        // account as remaining_accounts[0] and a missing oracle
+        // failing closed; the ungated wiring is unchanged. (The
+        // Anchor handler itself needs a live Context, so the
+        // wiring contract is pinned here in the instruction
+        // spec, the AV-562 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "crank_release_period")
+            .expect("INSTRUCTIONS carries crank_release_period");
+        assert_eq!(spec.method, "Escrow::crank_release_period");
+        assert_eq!(spec.params.len(), 0);
+        for phrase in [
+            "AV-566",
+            "crank_release_period_price_gated",
+            "PriceGateNotSatisfied",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "SubscriptionPeriodReleased",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "crank_release_period input_mapping must mention {phrase}"
             );
         }
     }

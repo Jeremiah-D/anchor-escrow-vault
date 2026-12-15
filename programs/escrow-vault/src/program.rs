@@ -8584,6 +8584,23 @@ pub mod escrow_vault {
     /// so the indexer distinguishes crank-driven releases from the
     /// initializer's push path. Returns `(taker_payout, fee)` so the
     /// real build can size the taker's transfer and the protocol fee.
+    ///
+    /// AV-566: when an AV-113 price gate is configured, the crank
+    /// routes through `Escrow::crank_release_period_price_gated`
+    /// and the oracle account travels as the first remaining
+    /// account — `ctx.remaining_accounts[0]` — feeding the quote
+    /// via `read_oracle_quote` (a missing or short oracle account
+    /// fails closed with `PriceGateNotSatisfied`, exactly like the
+    /// gated `release_period`), so a price-gated escrow cannot be
+    /// paid out period by period around the market condition by
+    /// taking the permissionless crank leg the AV-562 routing
+    /// already gates on the initializer's push path. Ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — no oracle account expected or
+    /// read. No new instruction: the gate is a check inside this
+    /// handler, not a lifecycle move, so the IDL instruction
+    /// count and the `SubscriptionPeriodReleased` event kind are
+    /// unchanged.
     pub fn crank_release_period(ctx: Context<CrankReleasePeriod>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -8596,13 +8613,33 @@ pub mod escrow_vault {
             ctx.accounts.payout_to.key() == ctx.accounts.vault.taker,
             ErrorCode::PayoutNotAllowlisted
         );
-        let (payout, fee) = escrow
-            .crank_release_period(
-                ctx.accounts.cranker.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-566: when a price gate is configured, route through
+        // the price gate — the oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_quote` convention as the gated
+        // `release_period` (missing/short oracle data is
+        // `PriceGateNotSatisfied`). Ungated escrows take the plain
+        // path exactly as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .crank_release_period_price_gated(
+                    ctx.accounts.cranker.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .crank_release_period(
+                    ctx.accounts.cranker.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` — see `release` (the
         // period payout settles as one payout + one fee leg, to the
