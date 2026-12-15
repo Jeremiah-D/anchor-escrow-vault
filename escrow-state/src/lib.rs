@@ -37787,6 +37787,62 @@ let fee = self.charge_protocol_fee(net_tranche)?;
         self.release_period(authority, now, period_index, mint, payout_to)
     }
 
+    /// Release the next due subscription period through the AV-128
+    /// TWAP price gate (AV-564; mirrors [`Escrow::release_period`]).
+    /// Same dual-gate ordering as [`Escrow::release_twap_gated`]: the
+    /// TWAP gate first, then the AV-113 single-point price gate when
+    /// also configured — both configured conditions must hold, so a
+    /// period cannot settle on a momentarily spiked spot price the
+    /// window average contradicts, nor on a satisfied average under
+    /// a spot price the single-point gate refuses. Both gates run
+    /// before the `release_period` guard chain (gate-first rationale
+    /// as in [`Escrow::release_twap_gated`]: the oracle history is
+    /// the most failure-prone external input, and the gate's
+    /// existence is already public in the vault account bytes); a
+    /// gate failure ([`EscrowError::TwapGateNotSatisfied`] /
+    /// [`EscrowError::PriceGateNotSatisfied`]) consumes nothing —
+    /// `subscription_next`, the released bitmap, `released` and
+    /// `fees_paid` stay untouched, so the same period can settle
+    /// once the market condition holds. Without this entry point a
+    /// TWAP-gated escrow carrying a subscription schedule could pay
+    /// out period by period around the manipulation-resistant
+    /// condition the plain release path enforces, draining the whole
+    /// table one tranche at a time on spiked spot prints. Once the
+    /// gates pass, the full `release_period` check order applies
+    /// unchanged (pause, reentrancy, authority, state, schedule,
+    /// strict in-order sequence, due date, mint, payout policy,
+    /// quorum, timelock), so payout/fee are exactly the plain period
+    /// release's and the last period still moves
+    /// `Funded -> Released`. With no TWAP gate configured this
+    /// degrades to [`Escrow::release_period_price_gated`] (the
+    /// `require_twap_gate` no-op), and with neither gate to plain
+    /// `release_period` — the Anchor `release_period` handler routes
+    /// here only when `twap_gate` is `Some`, feeding the oracle
+    /// account's quote and history through `remaining_accounts[0]`
+    /// exactly like `release`, with the evaluation slot read from
+    /// the Clock sysvar, never an instruction param.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::SubscriptionPeriodReleased`](crate::EscrowEventKind::SubscriptionPeriodReleased)
+    /// exactly like a plain period release — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_period_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        period_index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.release_period(authority, now, period_index, mint, payout_to)
+    }
+
     /// Release the next due subscription period to the taker in
     /// the settlement mint at a dual-signed rate (AV-544 — Solana
     /// / payment fintech: the AV-56 periodic tranche settled in
@@ -45366,7 +45422,7 @@ pub(crate) mod anchor_idl_tests {
                             the SubscriptionPeriodReleased indexer event \\
                             (from == Funded, to == Funded — or Released \\
                             on the last period; payout = gross \\
-                            per-period amount, fee, refund = 0); AV-562: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_price_gated — the price gate runs first, before the period settlement (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the same period retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by taking the subscription leg; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
+                            per-period amount, fee, refund = 0); AV-562: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_price_gated — the price gate runs first, before the period settlement (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the same period retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by taking the subscription leg; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-564: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_period_twap_gated first (TWAP > price > plain, the release routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the period settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the same period retries once the window average holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history (a missing or short oracle account fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by taking the subscription leg; with no TWAP gate the AV-562 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-544: the attested settled subscription-period
@@ -122105,6 +122161,388 @@ mod twap_gate_tests {
         assert_eq!(ix.events()[0].kind, EscrowEventKind::MilestoneReleased);
     }
 
+
+    // AV-564: subscription period release through the TWAP gate.
+    // 4 periods x 250_000, period_secs 1_000, back-scheduled from
+    // EXPIRES_AT: period i is due at EXPIRES_AT - (3 - i) * 1_000.
+    const PERIOD_TWAP_DUE0: u64 = EXPIRES_AT - 3_000;
+
+    fn gated_subscription_twap_escrow(gate: Option<TwapGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = gate {
+            e = e
+                .with_twap_gate_and_staleness(
+                    gate.window_slots,
+                    gate.target,
+                    gate.direction,
+                    gate.max_staleness_secs,
+                )
+                .unwrap();
+        }
+        let mut e = e
+            .with_protocol_fee(250) // 2.5%
+            .unwrap()
+            .with_subscription(1_000, 4, 250_000)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    #[test]
+    fn period_twap_gate_passes_and_pays_period_exactly() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(100_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = e
+            .release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed)
+            .unwrap();
+        // Identical to the plain period release: fee
+        // floor(250_000 * 250 / 10_000) = 6_250 slices the period.
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+        assert_eq!(e.subscription_released_periods(), 0b0001);
+        assert_eq!(e.released_amount(), 250_000);
+        assert_eq!(e.fees_paid(), 6_250);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn period_twap_gate_failure_consumes_nothing_and_retries() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let low = constant_feed(99_999, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.subscription_released_periods(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same period still settles once the average holds, with
+        // the plain period release's exact payout/fee.
+        let feed = constant_feed(150_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = e
+            .release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_twap_gate_spot_spike_cannot_unlock_period() {
+        // The manipulation case AV-564 exists for: spot is 10x the
+        // target but held for one slot of the 100-slot window, so
+        // the average stays below the floor and the period refuses —
+        // slicing the payout into periods cannot dodge the average.
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 1_000_000,
+                observed_at: PERIOD_TWAP_DUE0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 1_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn period_twap_gate_thin_history_refuses() {
+        // History starting inside the window leaves the prefix
+        // uncovered — fail closed even at a high price.
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(500_000, S0 - 50, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn period_twap_gate_dark_or_stale_feed_refuses() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale = constant_feed(200_000, S0 - 100, PERIOD_TWAP_DUE0 - 301);
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &stale),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn period_twap_and_price_gates_both_enforced() {
+        // Both gates configured: TWAP first, then the single-point
+        // gate — either refusal blocks the period.
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_twap_gate_and_staleness(100, 100_000, PriceDirection::AtOrAbove, 300)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_subscription(1_000, 4, 250_000)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        // TWAP satisfied (120k average), spot below the price floor.
+        let feed = constant_feed(120_000, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Spot above the price floor, TWAP below its floor: the
+        // TWAP refusal reports first.
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 250_000,
+                observed_at: PERIOD_TWAP_DUE0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 250_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+        // Both satisfied: the period settles exactly.
+        let feed = constant_feed(250_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = e
+            .release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_twap_gate_price_only_degrades_to_price_gate() {
+        // No TWAP gate, only the AV-113 price gate: the twap entry
+        // point degrades to the price-gated period release (the
+        // require_twap_gate no-op) — a low spot still refuses, a
+        // satisfying spot settles with no history at all.
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_subscription(1_000, 4, 250_000)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        let low = constant_feed(99_999, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 150_000,
+                observed_at: PERIOD_TWAP_DUE0,
+            },
+            Vec::new(),
+        );
+        let (payout, fee) = e
+            .release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_twap_gate_ungated_degrades_to_plain() {
+        let mut e = gated_subscription_twap_escrow(None);
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee) = e
+            .release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_twap_gate_runs_before_authority() {
+        // Gate-first ordering (the release_twap_gated rationale): a
+        // stranger under an unsatisfied gate learns the gate, not
+        // Unauthorized; under a satisfied gate the initializer-only
+        // authority check still refuses.
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let low = constant_feed(1, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let high = constant_feed(200_000, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.release_period_twap_gated(MALLORY, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &high),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn period_twap_gate_final_period_releases_escrow() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        for i in 0..3u8 {
+            let due = PERIOD_TWAP_DUE0 + i as u64 * 1_000;
+            let feed = constant_feed(150_000, S0 - 100, due);
+            e.release_period_twap_gated(ALICE, due, S0, i, None, BOB, &feed)
+                .unwrap();
+        }
+        assert_eq!(e.subscription_next_period(), 3);
+        // Gate still enforced on the final period.
+        let low = constant_feed(1, S0 - 100, EXPIRES_AT);
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, EXPIRES_AT, S0, 3, None, BOB, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let feed = constant_feed(150_000, S0 - 100, EXPIRES_AT);
+        let (payout, fee) = e
+            .release_period_twap_gated(ALICE, EXPIRES_AT, S0, 3, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn period_twap_gate_skip_and_replay_still_period_not_due() {
+        let mut e = gated_subscription_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(150_000, S0 - 100, PERIOD_TWAP_DUE0);
+        // Skip-ahead under a satisfied gate: sequence refusal
+        // unchanged.
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 1, None, BOB, &feed),
+            Err(EscrowError::PeriodNotDue)
+        );
+        e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed)
+            .unwrap();
+        // Replay of the settled period likewise.
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &feed),
+            Err(EscrowError::PeriodNotDue)
+        );
+        assert_eq!(e.subscription_next_period(), 1);
+        assert_eq!(e.released_amount(), 250_000);
+    }
+
+    #[test]
+    fn period_twap_gate_ceiling_direction() {
+        let mut e = gated_subscription_twap_escrow(Some(ceiling_gate()));
+        let expensive = constant_feed(50_001, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            e.release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &expensive),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let cheap = constant_feed(50_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = e
+            .release_period_twap_gated(ALICE, PERIOD_TWAP_DUE0, S0, 0, None, BOB, &cheap)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_twap_gate_indexed_mirror_emits_period_released() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(
+            [0xEA; 32],
+            gated_subscription_twap_escrow(Some(floor_gate())),
+        );
+        let low = constant_feed(1, S0 - 100, PERIOD_TWAP_DUE0);
+        assert_eq!(
+            ix.release_period_twap_gated(ALICE, 0, None, BOB, PERIOD_TWAP_DUE0, S0, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let feed = constant_feed(120_000, S0 - 100, PERIOD_TWAP_DUE0);
+        let (payout, fee) = ix
+            .release_period_twap_gated(ALICE, 0, None, BOB, PERIOD_TWAP_DUE0, S0, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::SubscriptionPeriodReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 250_000, "gross per-period amount");
+        assert_eq!(ev.amounts.fee, 6_250);
+    }
+
+    #[test]
+    fn period_twap_gate_handler_spec_pinned() {
+        // AV-564: no new instruction — the existing
+        // `release_period` handler routing is TWAP > price
+        // (AV-562) > plain, with the oracle account as
+        // remaining_accounts[0] feeding quote + history and a
+        // missing oracle/history failing closed; the ungated
+        // wiring is unchanged. (The Anchor handler itself needs a
+        // live Context, so the wiring contract is pinned here in
+        // the instruction spec, the AV-562 handler-test
+        // precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_period")
+            .expect("INSTRUCTIONS carries release_period");
+        assert_eq!(spec.method, "Escrow::release_period");
+        assert_eq!(spec.params.len(), 1);
+        for phrase in [
+            "AV-564",
+            "release_period_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "SubscriptionPeriodReleased",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "release_period input_mapping must mention {phrase}"
+            );
+        }
+    }
 
     // AV-555: milestone tranche slices through the TWAP gate.
     #[test]

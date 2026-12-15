@@ -16097,6 +16097,63 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release a subscription period through the AV-128 TWAP price
+    /// gate (mirrors [`Escrow::release_period_twap_gated`],
+    /// AV-564). Emits `SubscriptionPeriodReleased` with the gross
+    /// per-period amount in `amounts.payout` exactly like
+    /// [`IndexedEscrow::release_period`]; `from == Funded`, `to ==
+    /// Funded` — or `to == Released` on the last period. A gate
+    /// failure (TWAP first, then the single-point price gate when
+    /// configured) emits nothing and consumes nothing —
+    /// `subscription_next` does not advance. `at` is both the event
+    /// timestamp and the state machine's `now` (due-date, AV-27
+    /// timelock and gate staleness see the same clock); `now_slot`
+    /// is the TWAP window's evaluation slot.
+    pub fn release_period_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_period_twap_gated(authority, at, now_slot, index, mint, payout_to, feed);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the gross per-period amount
+        // (`== per_period` by construction); no overflow possible.
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee))
+    }
+
     /// Release a subscription period to the taker in the
     /// settlement mint at a dual-signed rate (mirrors
     /// [`Escrow::release_period_with_settlement_rate`], AV-544 —

@@ -8225,8 +8225,23 @@ pub mod escrow_vault {
     /// — or `Released` on the last period; payout = gross per-period
     /// amount, fee, refund = 0).
     ///
-    /// AV-562: when an AV-113 price gate is configured, the period
-    /// release routes through `Escrow::release_period_price_gated`
+    /// AV-564: when an AV-128 TWAP gate is configured, the period
+    /// release routes through `Escrow::release_period_twap_gated`
+    /// first (TWAP > price > plain, the `release` routing
+    /// priority) and the oracle account travels as the first
+    /// remaining account feeding quote + history via
+    /// `read_oracle_quote` / `read_oracle_history` (a missing or
+    /// short oracle account, or history that does not cover the
+    /// full window, fails closed with `TwapGateNotSatisfied`,
+    /// exactly like the gated `release`; the evaluation slot is
+    /// read from the Clock sysvar, never an instruction param), so
+    /// a TWAP-gated escrow cannot be paid out period by period
+    /// around the manipulation-resistant condition by taking the
+    /// subscription leg — and a configured AV-113 single-point gate
+    /// is enforced next, inside the same entry point.
+    /// AV-562: when only an AV-113 price gate is configured, the
+    /// period release routes through
+    /// `Escrow::release_period_price_gated`
     /// and the oracle account travels as the first remaining
     /// account — `ctx.remaining_accounts[0]` — feeding the quote via
     /// `read_oracle_quote` (a missing or short oracle account fails
@@ -8245,14 +8260,41 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar (see
         // `release`).
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        // AV-562: route through the price gate when one is
+        // AV-564: route through the TWAP gate when one is
         // configured — the oracle account is the first remaining
-        // account, read with the same `read_oracle_quote`
+        // account, read with the same `read_oracle_quote` /
+        // `read_oracle_history` convention as the gated `release`
+        // (missing/short oracle data or thin history fails closed
+        // with `TwapGateNotSatisfied`, a dark oracle fails the gate,
+        // never passes silently), and the evaluation slot comes
+        // from the Clock sysvar — never an instruction param, so
+        // the initializer cannot pick a friendlier window. The
+        // twap-gated entry point also enforces the AV-113
+        // single-point gate when both are configured, so the TWAP
+        // gate takes precedence in routing.
+        // AV-562: when only a price gate is configured, route
+        // through the price gate — the oracle account is the first
+        // remaining account, read with the same `read_oracle_quote`
         // convention as the gated `release` (missing/short oracle
-        // data is `PriceGateNotSatisfied`, a dark oracle fails the
-        // gate, never passes silently). Ungated escrows take the
+        // data is `PriceGateNotSatisfied`). Ungated escrows take the
         // plain path exactly as before.
-        let (payout, fee) = if escrow.price_gate().is_some() {
+        let (payout, fee) = if escrow.twap_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .release_period_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    period_index,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
@@ -21447,11 +21489,16 @@ pub struct ReleasePeriod<'info> {
     /// build reads its `mint` for the state machine's `MintMismatch`
     /// check; unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
-    // AV-562: when an AV-113 price gate is configured, one further
+    // AV-564: when an AV-128 TWAP gate is configured, one further
     // account travels as `remaining_accounts[0]` — the oracle
-    // account feeding `read_oracle_quote` (missing/short oracle
-    // data fails closed with `PriceGateNotSatisfied`); ungated
-    // escrows carry no remaining accounts, as before.
+    // account feeding `read_oracle_quote` + `read_oracle_history`
+    // (missing/short oracle data or thin history fails closed with
+    // `TwapGateNotSatisfied`); the evaluation slot is read from the
+    // Clock sysvar. AV-562: when only an AV-113 price gate is
+    // configured, the same remaining account feeds
+    // `read_oracle_quote` (missing/short oracle data fails closed
+    // with `PriceGateNotSatisfied`); ungated escrows carry no
+    // remaining accounts, as before.
 }
 
 /// AV-544: accounts for `release_period_with_settlement_rate` —
