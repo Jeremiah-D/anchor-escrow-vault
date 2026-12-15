@@ -34979,6 +34979,68 @@ let fee = self.charge_protocol_fee(taker_amount)?;
         self.release_and_close(authority, now, mint, payout_to)
     }
 
+    /// Release the full remaining lockup to the taker and close the
+    /// vault account through the AV-128 TWAP price gate (AV-565;
+    /// mirrors [`Escrow::release_and_close`]). Same dual-gate
+    /// ordering as [`Escrow::release_twap_gated`]: the TWAP gate
+    /// first, then the AV-113 single-point price gate when also
+    /// configured — both configured conditions must hold, so the
+    /// terminal close cannot settle on a momentarily spiked spot
+    /// price the window average contradicts, nor on a satisfied
+    /// average under a spot price the single-point gate refuses.
+    /// Both gates run before the `release_and_close` guard chain
+    /// (gate-first rationale as in [`Escrow::release_twap_gated`]:
+    /// the oracle history is the most failure-prone external
+    /// input, and the gate's existence is already public in the
+    /// vault account bytes); a gate failure
+    /// ([`EscrowError::TwapGateNotSatisfied`] /
+    /// [`EscrowError::PriceGateNotSatisfied`]) settles nothing and
+    /// closes nothing — `released`, `fees_paid` and `state` stay
+    /// untouched (the vault stays `Funded`, no rent is reclaimed),
+    /// so the same terminal step can retry once the market
+    /// condition holds. Without this entry point a TWAP-gated
+    /// escrow could pay out the full remainder and reclaim the
+    /// rent in one signature around the manipulation-resistant
+    /// condition the plain release path enforces, closing the
+    /// vault — irreversibly, with no retry or correction path —
+    /// before the window average ever held. Once the gates pass,
+    /// the full `release_and_close` check order applies unchanged
+    /// (pause, reentrancy, authority, state, mint, payout policy,
+    /// milestone plan, quorum, timelock, amount math, then the
+    /// close leg with its snapshot rollback), so the
+    /// `(taker_payout, fee, rent_reclaimed)` legs are exactly the
+    /// plain atomic close's and the vault still moves
+    /// `Funded -> Released -> Closed`. With no TWAP gate
+    /// configured this degrades to
+    /// [`Escrow::release_and_close_price_gated`] (the
+    /// `require_twap_gate` no-op), and with neither gate to plain
+    /// `release_and_close` — the Anchor `release_and_close`
+    /// handler routes here only when `twap_gate` is `Some`,
+    /// feeding the oracle account's quote and history through
+    /// `remaining_accounts[0]` exactly like `release`, with the
+    /// evaluation slot read from the Clock sysvar, never an
+    /// instruction param.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// the `Released` then `VaultClosed` event pair in the same
+    /// fixed order as a plain atomic close — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_and_close_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.release_and_close(authority, now, mint, payout_to)
+    }
+
     /// Release the full remaining lockup to the taker in the
     /// settlement mint at a dual-signed rate and close the vault
     /// account in the same atomic instruction (AV-546 — Solana /
@@ -44565,7 +44627,7 @@ pub(crate) mod anchor_idl_tests {
                             (AV-18); no instruction params — the release \
                             always covers the full remainder (a \
                             caller-supplied tranche would leave the vault \
-                            unclosable); AV-563: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_and_close_price_gated — the price gate runs first, before the atomic close (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing and closes nothing: released, fees_paid and state stay untouched, the vault stays Funded and no rent is reclaimed, so the same terminal step retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot pay out the full remainder and reclaim the rent in one signature around the market condition by taking the close leg; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_and_close path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released then VaultClosed pair is unchanged)",
+                            unclosable); AV-563: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_and_close_price_gated — the price gate runs first, before the atomic close (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing and closes nothing: released, fees_paid and state stay untouched, the vault stays Funded and no rent is reclaimed, so the same terminal step retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot pay out the full remainder and reclaim the rent in one signature around the market condition by taking the close leg; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_and_close path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released then VaultClosed pair is unchanged); AV-565: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_and_close_twap_gated first (TWAP > price > plain, the release routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the atomic close (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied and settles nothing and closes nothing: released, fees_paid and state stay untouched, the vault stays Funded and no rent is reclaimed, so the same terminal step retries once the window average holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history (a missing or short oracle account fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot pay out the full remainder and reclaim the rent in one signature around the manipulation-resistant condition by taking the close leg; with no TWAP gate the AV-563 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_and_close path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released then VaultClosed pair is unchanged)",
         },
         InstructionSpec {
             // AV-546: the attested settled atomic release-and-close
@@ -122540,6 +122602,381 @@ mod twap_gate_tests {
             assert!(
                 spec.input_mapping.contains(phrase),
                 "release_period input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-565: full release-and-close through the TWAP gate.
+    // 250 bps protocol fee, so the plain atomic close of the full
+    // 1_000_000 pays (975_000, 25_000, vault_close_rent_reclaimed()).
+    fn gated_and_close_twap_escrow(gate: Option<TwapGate>) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        if let Some(gate) = gate {
+            e = e
+                .with_twap_gate_and_staleness(
+                    gate.window_slots,
+                    gate.target,
+                    gate.direction,
+                    gate.max_staleness_secs,
+                )
+                .unwrap();
+        }
+        let mut e = e.with_protocol_fee(250).unwrap(); // 2.5%
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    #[test]
+    fn and_close_twap_gate_passes_and_closes_exactly() {
+        let mut e = gated_and_close_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(100_000, S0 - 100, T0);
+        let (payout, fee, rent) = e
+            .release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed)
+            .unwrap();
+        // Identical to the plain atomic close on all three legs.
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_twap_gate_failure_closes_nothing_and_retries() {
+        let mut e = gated_and_close_twap_escrow(Some(floor_gate()));
+        let low = constant_feed(99_999, S0 - 100, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same terminal step still settles once the average
+        // holds, with the plain atomic close's exact three legs.
+        let feed = constant_feed(150_000, S0 - 100, T0);
+        let (payout, fee, rent) = e
+            .release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_twap_gate_spot_spike_cannot_unlock_close() {
+        // The manipulation case AV-565 exists for: spot is 10x the
+        // target but held for one slot of the 100-slot window, so
+        // the average stays below the floor and the terminal close
+        // refuses — one signature cannot cash out and reclaim the
+        // rent on a spiked print.
+        let mut e = gated_and_close_twap_escrow(Some(floor_gate()));
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 1_000_000,
+                observed_at: T0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 1_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn and_close_twap_gate_thin_history_refuses() {
+        // History starting inside the window leaves the prefix
+        // uncovered — fail closed even at a high price, and the
+        // vault does not close.
+        let mut e = gated_and_close_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(500_000, S0 - 50, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn and_close_twap_gate_dark_or_stale_feed_refuses() {
+        let mut e = gated_and_close_twap_escrow(Some(floor_gate()));
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale = constant_feed(200_000, S0 - 100, T0 - 301);
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &stale),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn and_close_twap_and_price_gates_both_enforced() {
+        // Both gates configured: TWAP first, then the single-point
+        // gate — either refusal blocks the close.
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_twap_gate_and_staleness(100, 100_000, PriceDirection::AtOrAbove, 300)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        // TWAP satisfied (120k average), spot below the price floor.
+        let feed = constant_feed(120_000, S0 - 100, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Spot above the price floor, TWAP below its floor: the
+        // TWAP refusal reports first.
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 250_000,
+                observed_at: T0,
+            },
+            vec![
+                PriceSample {
+                    slot: S0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: S0 - 1,
+                    price: 250_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // Both satisfied: the close settles exactly.
+        let feed = constant_feed(250_000, S0 - 100, T0);
+        let (payout, fee, rent) = e
+            .release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_twap_gate_price_only_degrades_to_price_gate() {
+        // No TWAP gate, only the AV-113 price gate: the twap entry
+        // point degrades to the price-gated atomic close (the
+        // require_twap_gate no-op) — a low spot still refuses, a
+        // satisfying spot closes with no history at all.
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        let low = constant_feed(99_999, S0 - 100, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 150_000,
+                observed_at: T0,
+            },
+            Vec::new(),
+        );
+        let (payout, fee, rent) = e
+            .release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_twap_gate_ungated_degrades_to_plain() {
+        let mut e = gated_and_close_twap_escrow(None);
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee, rent) = e
+            .release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_twap_gate_runs_before_authority() {
+        // Gate-first ordering (the release_twap_gated rationale): a
+        // stranger under an unsatisfied gate learns the gate, not
+        // Unauthorized; under a satisfied gate the initializer-only
+        // authority check still refuses and nothing closes.
+        let mut e = gated_and_close_twap_escrow(Some(floor_gate()));
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(MALLORY, T0, S0, None, BOB, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let high = constant_feed(200_000, S0 - 100, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(MALLORY, T0, S0, None, BOB, &high),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn and_close_twap_gate_settles_remainder_after_partial() {
+        // A gated partial release first, then the gated atomic
+        // close settles only the 600_000 remainder: fee
+        // floor(600_000 * 250 / 10_000) = 15_000 slices it, and the
+        // rent leg is still the full vault rent.
+        let mut e = gated_and_close_twap_escrow(Some(floor_gate()));
+        let feed = constant_feed(150_000, S0 - 100, T0);
+        let (payout, fee) = e
+            .release_twap_gated(ALICE, T0, S0, 400_000, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        // Gate still enforced on the terminal step.
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (payout, fee, rent) = e
+            .release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (585_000, 15_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.released_amount(), AMOUNT);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_twap_gate_ceiling_direction() {
+        let mut e = gated_and_close_twap_escrow(Some(ceiling_gate()));
+        let expensive = constant_feed(50_001, S0 - 100, T0);
+        assert_eq!(
+            e.release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &expensive),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        let cheap = constant_feed(50_000, S0 - 100, T0);
+        let (payout, fee, rent) = e
+            .release_and_close_twap_gated(ALICE, T0, S0, None, BOB, &cheap)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        assert_eq!(e.state(), EscrowState::Closed);
+    }
+
+    #[test]
+    fn and_close_twap_gate_indexed_mirror_dual_events_in_order() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(
+            [0xEB; 32],
+            gated_and_close_twap_escrow(Some(floor_gate())),
+        );
+        let low = constant_feed(1, S0 - 100, T0);
+        assert_eq!(
+            ix.release_and_close_twap_gated(ALICE, None, BOB, T0, S0, &low),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().state(), EscrowState::Funded);
+        let feed = constant_feed(120_000, S0 - 100, T0);
+        let (payout, fee, rent) = ix
+            .release_and_close_twap_gated(ALICE, None, BOB, T0, S0, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (975_000, 25_000));
+        assert_eq!(rent, vault_close_rent_reclaimed());
+        // Exactly the plain atomic close's pair, in fixed order:
+        // Released (gross payout + fee) then VaultClosed (rent).
+        assert_eq!(ix.events().len(), 2);
+        let released = &ix.events()[0];
+        assert_eq!(released.kind, EscrowEventKind::Released);
+        assert_eq!(
+            (released.from, released.to),
+            (EscrowState::Funded, EscrowState::Released)
+        );
+        assert_eq!(released.amounts.payout, AMOUNT, "gross remainder");
+        assert_eq!(released.amounts.fee, 25_000);
+        assert_eq!(released.amounts.rent_reclaimed, 0);
+        let closed = &ix.events()[1];
+        assert_eq!(closed.kind, EscrowEventKind::VaultClosed);
+        assert_eq!(
+            (closed.from, closed.to),
+            (EscrowState::Released, EscrowState::Closed)
+        );
+        assert_eq!(closed.amounts.rent_reclaimed, vault_close_rent_reclaimed());
+        assert_eq!(closed.amounts.payout, 0);
+        assert_eq!(closed.amounts.fee, 0);
+        assert_eq!(closed.seq, released.seq + 1);
+    }
+
+    #[test]
+    fn and_close_twap_gate_handler_spec_pinned() {
+        // AV-565: no new instruction — the existing
+        // `release_and_close` handler routing is TWAP > price
+        // (AV-563) > plain, with the oracle account as
+        // remaining_accounts[0] feeding quote + history and a
+        // missing oracle/history failing closed (the vault does
+        // not close); the ungated wiring is unchanged. (The Anchor
+        // handler itself needs a live Context, so the wiring
+        // contract is pinned here in the instruction spec, the
+        // AV-564 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_and_close")
+            .expect("INSTRUCTIONS carries release_and_close");
+        assert_eq!(spec.method, "Escrow::release_and_close");
+        assert_eq!(spec.params.len(), 0);
+        for phrase in [
+            "AV-565",
+            "release_and_close_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "VaultClosed",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "release_and_close input_mapping must mention {phrase}"
             );
         }
     }
