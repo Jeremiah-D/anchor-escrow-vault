@@ -8767,6 +8767,26 @@ pub mod escrow_vault {
     /// bundles the AV-107 interest yield, the fee leg folds the
     /// AV-17 protocol fee and the AV-100 streaming slice, and
     /// the penalty leg is zero on this path).
+    /// AV-568: when an AV-113 price gate is configured, the
+    /// crank routes through
+    /// `Escrow::crank_release_period_with_settlement_rate_price_gated`
+    /// and the gate oracle account travels as the first
+    /// remaining account — `ctx.remaining_accounts[0]`, a slot
+    /// this leg previously left unused — feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, exactly like the gated `crank_release_period`), so a
+    /// price-gated escrow cannot be paid out period by period
+    /// around the market condition by switching denomination to
+    /// the settlement crank leg the AV-566 routing does not
+    /// cover. The gate runs before the AV-544 rate gate and a
+    /// gate failure does not consume the attestation. Ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — no oracle account expected or
+    /// read. No new instruction: the gate is a check inside this
+    /// handler, not a lifecycle move, so the IDL instruction
+    /// count and the `SubscriptionPeriodReleased` event kind are
+    /// unchanged.
     pub fn crank_release_period_with_settlement_rate(
         ctx: Context<CrankReleasePeriodWithSettlementRate>,
         settle_mint: Pubkey,
@@ -8806,14 +8826,40 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        let settled = escrow
-            .crank_release_period_with_settlement_rate(
-                ctx.accounts.cranker.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                &attestation,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-568: when an AV-113 price gate is configured, route
+        // through the price gate first — the gate oracle account
+        // is the first remaining account (this leg previously
+        // took no remaining account), read with the same
+        // `read_oracle_quote` convention as the gated
+        // `crank_release_period` (missing/short gate oracle data
+        // is `PriceGateNotSatisfied`, code 175), so a price-gated
+        // escrow cannot be paid out period by period around the
+        // market condition by switching denomination to this
+        // settlement crank leg. A gate failure does not consume
+        // the attestation. Ungated escrows take the plain path
+        // exactly as before.
+        let settled = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .crank_release_period_with_settlement_rate_price_gated(
+                    ctx.accounts.cranker.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .crank_release_period_with_settlement_rate(
+                    ctx.accounts.cranker.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &attestation,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` — see
         // `crank_release_period` (the period payout settles as one
@@ -8906,6 +8952,28 @@ pub mod escrow_vault {
     /// the fee leg folds the AV-17 protocol fee and the AV-100
     /// streaming slice, and the penalty leg is zero on this
     /// path).
+    /// AV-568: when an AV-113 price gate is configured, the
+    /// crank routes through
+    /// `Escrow::crank_release_period_with_settlement_rate_oracle_price_gated`
+    /// — the rate oracle stays at `ctx.remaining_accounts[0]`
+    /// decoded by `read_oracle_settlement_rate` exactly as
+    /// before, and the gate oracle account travels as
+    /// `ctx.remaining_accounts[1]` feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, before the rate decode; the two accounts are never
+    /// the same read, because `read_oracle_quote`'s keeper
+    /// 16-byte layout would misread a Pyth rate account's magic
+    /// header as a price), so a price-gated escrow cannot be
+    /// paid out period by period around the market condition by
+    /// switching denomination to this oracle-rated settlement
+    /// crank leg, which needs no signature at all. Ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — only the rate oracle at
+    /// `remaining_accounts[0]`. No new instruction: the gate is
+    /// a check inside this handler, not a lifecycle move, so the
+    /// IDL instruction count and the
+    /// `SubscriptionPeriodReleased` event kind are unchanged.
     pub fn crank_release_period_with_settlement_rate_oracle(
         ctx: Context<CrankReleasePeriodWithSettlementRateOracle>,
     ) -> Result<(u64, u64, u64)> {
@@ -8930,15 +8998,48 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing and
         // the period does not advance, whoever cranks.
+        // AV-568: when an AV-113 price gate is configured, read
+        // the gate quote first — the gate oracle account is the
+        // SECOND remaining account, while the rate oracle stays
+        // at `remaining_accounts[0]` exactly as before. The two
+        // accounts are never the same read: `read_oracle_quote`'s
+        // keeper 16-byte layout would misread a Pyth rate
+        // account's magic header as a price. A missing or short
+        // gate oracle account fails closed with
+        // `PriceGateNotSatisfied` (code 175) before the rate
+        // decode, so a price-gated escrow cannot be paid out
+        // period by period around the market condition by
+        // switching denomination to this oracle-rated settlement
+        // crank leg, which needs no signature at all. Ungated
+        // escrows keep the wiring byte-identical to before.
+        let gate_feed = if escrow.price_gate().is_some() {
+            let quote =
+                read_oracle_quote(ctx.remaining_accounts.get(1..).unwrap_or(&[]))?;
+            Some(QuoteFeed(quote))
+        } else {
+            None
+        };
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = escrow
-            .crank_release_period_with_settlement_rate_oracle(
-                ctx.accounts.cranker.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                rate,
-            )
-            .map_err(|e| escrow_error(e))?;
+        let settled = if let Some(feed) = &gate_feed {
+            escrow
+                .crank_release_period_with_settlement_rate_oracle_price_gated(
+                    ctx.accounts.cranker.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .crank_release_period_with_settlement_rate_oracle(
+                    ctx.accounts.cranker.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    rate,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` — see
         // `crank_release_period` (the period payout settles as one

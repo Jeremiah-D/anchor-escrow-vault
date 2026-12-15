@@ -16637,6 +16637,137 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Crank a due subscription period permissionlessly,
+    /// settled in the settlement mint at a dual-signed rate,
+    /// through the AV-113 oracle price gate (mirrors
+    /// [`Escrow::crank_release_period_with_settlement_rate_price_gated`],
+    /// AV-568). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::crank_release_period_with_settlement_rate`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. The event's `caller` is the
+    /// cranker's key; the payout itself is pinned to the taker
+    /// and the cranker receives zero. A gate failure emits
+    /// nothing, consumes nothing and does not consume the
+    /// attestation — `subscription_next` does not advance.
+    /// `at` is both the event timestamp and the state machine's
+    /// `now` (due-date, AV-27 timelock and price-gate staleness
+    /// see the same clock).
+    ///
+    /// [`Escrow::crank_release_period_with_settlement_rate_price_gated`]: super::Escrow::crank_release_period_with_settlement_rate_price_gated
+    pub fn crank_release_period_with_settlement_rate_price_gated(
+        &mut self,
+        caller: [u8; 32],
+        mint: Option<[u8; 32]>,
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.crank_release_period_with_settlement_rate_price_gated(
+            caller,
+            at,
+            mint,
+            attestation,
+            feed,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled crank's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            Some(caller),
+            Some(caller),
+        );
+        Ok(settled)
+    }
+
+    /// Crank a due subscription period permissionlessly,
+    /// settled in the settlement mint at a live on-chain oracle
+    /// rate, through the AV-113 oracle price gate (mirrors
+    /// [`Escrow::crank_release_period_with_settlement_rate_oracle_price_gated`],
+    /// AV-568). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::crank_release_period_with_settlement_rate_oracle`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. The event's `caller` is the
+    /// cranker's key; the payout itself is pinned to the taker
+    /// and the cranker receives zero. A gate failure emits
+    /// nothing and consumes nothing — `subscription_next` does
+    /// not advance. `at` is both the event timestamp and the
+    /// state machine's `now` (due-date, AV-27 timelock and
+    /// price-gate staleness see the same clock).
+    ///
+    /// [`Escrow::crank_release_period_with_settlement_rate_oracle_price_gated`]: super::Escrow::crank_release_period_with_settlement_rate_oracle_price_gated
+    pub fn crank_release_period_with_settlement_rate_oracle_price_gated(
+        &mut self,
+        caller: [u8; 32],
+        mint: Option<[u8; 32]>,
+        rate: crate::SettlementRate,
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .crank_release_period_with_settlement_rate_oracle_price_gated(
+                caller, at, mint, rate, feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled crank's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            Some(caller),
+            Some(caller),
+        );
+        Ok(settled)
+    }
+
     /// Skip a milestone by mutual agreement (mirrors
     /// [`Escrow::skip_milestone`]). Emits `MilestoneSkipped` only when
     /// the skip executes (both approvals present); a lone approval emits
