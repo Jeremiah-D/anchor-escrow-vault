@@ -6676,6 +6676,75 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Release `amount` in the settlement mint at a dual-signed
+    /// rate, through the AV-113 oracle price gate (mirrors
+    /// [`Escrow::release_with_settlement_rate_price_gated`],
+    /// AV-572). Emits `Released` with the settle-unit gross
+    /// exactly like [`IndexedEscrow::release_with_settlement_rate`];
+    /// a partial release carries `from == to == Funded`, the
+    /// closing one `to == Released`. A gate failure emits
+    /// nothing, consumes nothing and does not consume the
+    /// attestation. `at` is both the event timestamp and the
+    /// state machine's `now` (AV-27 timelock and price-gate
+    /// staleness see the same clock).
+    ///
+    /// [`Escrow::release_with_settlement_rate_price_gated`]: super::Escrow::release_with_settlement_rate_price_gated
+    pub fn release_with_settlement_rate_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_with_settlement_rate_price_gated(
+            authority,
+            at,
+            amount,
+            mint,
+            payout_to,
+            attestation,
+            feed,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event exactly
+        // like the plain settled release's, saturating rather than
+        // wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount — in
+        // settle units here, like the event above.
+        self.stamp_memo(MemoTransition::Release, gross);
+        Ok(settled)
+    }
+
     /// Release a milestone's tranche in the settlement mint at a
     /// dual-signed rate (mirrors
     /// [`Escrow::release_milestone_with_settlement_rate`], AV-527
@@ -7228,6 +7297,70 @@ impl IndexedEscrow {
         // AV-182: the memo note pins the gross moved amount — in
         // settle units here, like the event above (the funded-unit
         // gross is `amount` by construction, recorded in `released`).
+        self.stamp_memo(MemoTransition::Release, gross);
+        Ok(settled)
+    }
+
+    /// Release `amount` in the settlement mint at a live
+    /// on-chain oracle rate, through the AV-113 oracle price
+    /// gate (mirrors
+    /// [`Escrow::release_with_settlement_rate_oracle_price_gated`],
+    /// AV-572). Emits `Released` with the settle-unit gross
+    /// exactly like
+    /// [`IndexedEscrow::release_with_settlement_rate_oracle`]; a
+    /// partial release carries `from == to == Funded`, the
+    /// closing one `to == Released`. A gate failure emits
+    /// nothing and consumes nothing. `at` is both the event
+    /// timestamp and the state machine's `now` (AV-27 timelock
+    /// and price-gate staleness see the same clock).
+    ///
+    /// [`Escrow::release_with_settlement_rate_oracle_price_gated`]: super::Escrow::release_with_settlement_rate_oracle_price_gated
+    pub fn release_with_settlement_rate_oracle_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: crate::SettlementRate,
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_with_settlement_rate_oracle_price_gated(
+            authority, at, amount, mint, payout_to, rate, feed,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event exactly
+        // like the plain settled release's, saturating rather than
+        // wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount — in
+        // settle units here, like the event above.
         self.stamp_memo(MemoTransition::Release, gross);
         Ok(settled)
     }
