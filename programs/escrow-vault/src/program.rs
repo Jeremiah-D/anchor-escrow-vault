@@ -16161,7 +16161,28 @@ pub mod escrow_vault {
     /// counter untouched. Emits `Released` (from == Funded, to ==
     /// Released, settle-unit gross) then `VaultClosed` (from ==
     /// Released, to == Closed, rent_reclaimed) in fixed order —
-    /// no new event kind.
+    /// no new event kind. AV-573: when an AV-113 price gate is
+    /// configured, the close routes through
+    /// `Escrow::release_and_close_with_settlement_rate_price_gated`
+    /// and the gate oracle account travels as the first
+    /// remaining account — `ctx.remaining_accounts[0]`, a slot
+    /// this leg previously left unused — feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, exactly like the gated `release_and_close`), so a
+    /// price-gated escrow cannot pay out the full remainder in
+    /// the settlement mint, reclaim the rent and close the
+    /// account in one signature around the market condition by
+    /// taking the settled close leg the plain `release_and_close`
+    /// routing does not cover. The gate runs before the AV-525
+    /// rate gate and a gate failure settles nothing, closes
+    /// nothing and does not consume the attestation. Ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — no oracle account expected or
+    /// read. No new instruction: the gate is a check inside this
+    /// handler, not a lifecycle move, so the IDL instruction
+    /// count and the `Released` then `VaultClosed` event pair
+    /// are unchanged.
     pub fn release_and_close_with_settlement_rate(
         ctx: Context<ReleaseAndCloseWithSettlementRate>,
         settle_mint: Pubkey,
@@ -16194,15 +16215,43 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        let (settled, rent) = escrow
-            .release_and_close_with_settlement_rate(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-                &attestation,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-573: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated
+        // `release_and_close` (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a price-gated
+        // escrow cannot pay out the full remainder, reclaim the
+        // rent and close the account around the market condition
+        // by switching denomination to this settled close leg. A
+        // gate failure settles nothing, closes nothing and does
+        // not consume the attestation. Ungated escrows take the
+        // plain path exactly as before.
+        let (settled, rent) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_and_close_with_settlement_rate_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_and_close_with_settlement_rate(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &attestation,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`)
         // for the (payout, fee) legs, in settle units here — then
@@ -16299,6 +16348,29 @@ pub mod escrow_vault {
     /// Funded, to == Released, settle-unit gross) then
     /// `VaultClosed` (from == Released, to == Closed,
     /// rent_reclaimed) in fixed order — no new event kind.
+    /// AV-573: when an AV-113 price gate is configured, the
+    /// close routes through
+    /// `Escrow::release_and_close_with_settlement_rate_oracle_price_gated`
+    /// — the rate oracle stays at `ctx.remaining_accounts[0]`
+    /// decoded by `read_oracle_settlement_rate` exactly as
+    /// before, and the gate oracle account travels as
+    /// `ctx.remaining_accounts[1]` feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, before the rate decode; the two accounts are never
+    /// the same read, because `read_oracle_quote`'s keeper
+    /// 16-byte layout would misread a Pyth rate account's magic
+    /// header as a price), so a price-gated escrow cannot pay
+    /// out the full remainder in the settlement mint, reclaim
+    /// the rent and close the account in one signature around
+    /// the market condition by taking this oracle-rated settled
+    /// close leg, which needs no attestation at all. Ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — only the rate oracle at
+    /// `remaining_accounts[0]`. No new instruction: the gate is
+    /// a check inside this handler, not a lifecycle move, so
+    /// the IDL instruction count and the `Released` then
+    /// `VaultClosed` event pair are unchanged.
     pub fn release_and_close_with_settlement_rate_oracle(
         ctx: Context<ReleaseAndCloseWithSettlementRateOracle>,
     ) -> Result<(u64, u64, u64, u64)> {
@@ -16316,16 +16388,47 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing and
         // closes nothing.
+        // AV-573: when a price gate is configured, read the gate
+        // quote first — the gate oracle account is the SECOND
+        // remaining account, fed as the `remaining_accounts[1..]`
+        // slice to `read_oracle_quote` (a missing or short gate
+        // oracle account fails closed with
+        // `PriceGateNotSatisfied`, code 175, before the rate
+        // decode), while the rate oracle stays at
+        // `remaining_accounts[0]` exactly as before. The two
+        // accounts are never the same read: `read_oracle_quote`'s
+        // keeper 16-byte layout would misread a Pyth rate
+        // account's magic header as a price. Ungated escrows keep
+        // the wiring byte-identical to before.
+        let gate_feed = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts.get(1..).unwrap_or(&[]))?;
+            Some(QuoteFeed(quote))
+        } else {
+            None
+        };
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let (settled, rent) = escrow
-            .release_and_close_with_settlement_rate_oracle(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-                rate,
-            )
-            .map_err(|e| escrow_error(e))?;
+        let (settled, rent) = if let Some(feed) = &gate_feed {
+            escrow
+                .release_and_close_with_settlement_rate_oracle_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_and_close_with_settlement_rate_oracle(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    rate,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`)
         // for the (payout, fee) legs, in settle units here — then
