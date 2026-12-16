@@ -16443,6 +16443,145 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Release a subscription period to the taker in the
+    /// settlement mint at a dual-signed rate, through the AV-128
+    /// TWAP price gate (mirrors
+    /// [`Escrow::release_period_with_settlement_rate_twap_gated`],
+    /// AV-571). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::release_period_with_settlement_rate`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. A gate failure (TWAP first, then the
+    /// single-point price gate when configured) emits nothing,
+    /// consumes nothing and does not consume the attestation —
+    /// `subscription_next` does not advance. `at` is both the
+    /// event timestamp and the state machine's `now` (due-date,
+    /// AV-27 timelock and gate staleness see the same clock);
+    /// `now_slot` is the TWAP window's evaluation slot.
+    ///
+    /// [`Escrow::release_period_with_settlement_rate_twap_gated`]: super::Escrow::release_period_with_settlement_rate_twap_gated
+    pub fn release_period_with_settlement_rate_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_period_with_settlement_rate_twap_gated(
+            authority,
+            at,
+            now_slot,
+            index,
+            mint,
+            payout_to,
+            attestation,
+            feed,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled push's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok(settled)
+    }
+
+    /// Release a subscription period to the taker in the
+    /// settlement mint at a live on-chain oracle rate, through
+    /// the AV-128 TWAP price gate (mirrors
+    /// [`Escrow::release_period_with_settlement_rate_oracle_twap_gated`],
+    /// AV-571). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::release_period_with_settlement_rate_oracle`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. A gate failure (TWAP first, then the
+    /// single-point price gate when configured) emits nothing
+    /// and consumes nothing — `subscription_next` does not
+    /// advance. `at` is both the event timestamp and the state
+    /// machine's `now` (due-date, AV-27 timelock and gate
+    /// staleness see the same clock); `now_slot` is the TWAP
+    /// window's evaluation slot.
+    ///
+    /// [`Escrow::release_period_with_settlement_rate_oracle_twap_gated`]: super::Escrow::release_period_with_settlement_rate_oracle_twap_gated
+    pub fn release_period_with_settlement_rate_oracle_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: crate::SettlementRate,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_period_with_settlement_rate_oracle_twap_gated(
+                authority, at, now_slot, index, mint, payout_to, rate, feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled push's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok(settled)
+    }
+
     /// Crank a due subscription period permissionlessly (mirrors
     /// [`Escrow::crank_release_period`], AV-160; the subscription
     /// analogue of `IndexedEscrow::crank_expired`). Emits
