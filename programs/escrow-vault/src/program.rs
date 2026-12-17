@@ -1905,6 +1905,29 @@ pub mod escrow_vault {
     /// (mirroring `IndexedEscrow::release_split_with_settlement_rate`'s
     /// roster stamp), so indexers read the exact transfer sizes from
     /// the log.
+    /// AV-580: when an AV-128 TWAP gate is configured, the
+    /// split routes through
+    /// `Escrow::release_split_with_settlement_rate_twap_gated`
+    /// first (TWAP > price > plain, the `release_split` routing
+    /// priority) and the gate oracle account trails the
+    /// recipient accounts — `ctx.remaining_accounts[recipients.len()]`,
+    /// the AV-556 trailing-oracle convention — feeding quote +
+    /// history via `read_oracle_quote` / `read_oracle_history`
+    /// over the `remaining_accounts[recipients.len()..]` slice
+    /// (history read before the quote, so a missing or short
+    /// gate oracle account, or history that does not cover the
+    /// full window, fails closed with `TwapGateNotSatisfied`,
+    /// code 186, exactly like the gated `release_split`; more
+    /// than one trailing account is `InvalidReleaseSplit`; the
+    /// evaluation slot is read from the Clock sysvar, never an
+    /// instruction param), so a TWAP-gated escrow cannot be
+    /// fanned out to several recipients around the
+    /// manipulation-resistant condition by switching denomination
+    /// to the settled split leg — a single-point spike cannot
+    /// unlock the split — and a configured AV-113 single-point
+    /// gate is enforced next, inside the same entry point. The
+    /// gates run before the AV-525 rate gate, and a gate failure
+    /// consumes neither the attestation nor any leg.
     /// AV-578: when an AV-113 price gate is configured, the
     /// split routes through
     /// `Escrow::release_split_with_settlement_rate_price_gated`
@@ -1954,14 +1977,17 @@ pub mod escrow_vault {
         // oracle account trailing the recipients, so the gated wiring
         // accepts exactly one extra account — or none, in which case
         // `read_oracle_quote` on the empty trailing slice fails closed
-        // below. Ungated escrows keep the exact-length wiring
-        // byte-identical to before.
+        // below. AV-580: a TWAP-gated escrow carries the same
+        // trailing gate oracle account (quote + history), so either
+        // gate takes the gated wiring. Ungated escrows keep the
+        // exact-length wiring byte-identical to before.
+        let twap_gated = escrow.twap_gate().is_some();
         let price_gated = escrow.price_gate().is_some();
         require!(
             recipients.len() == bps.len(),
             ErrorCode::InvalidReleaseSplit
         );
-        if price_gated {
+        if twap_gated || price_gated {
             require!(
                 ctx.remaining_accounts.len() >= recipients.len()
                     && ctx.remaining_accounts.len() <= recipients.len() + 1,
@@ -1999,9 +2025,24 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        // AV-578: when a price gate is configured, route through
-        // the price gate first — the gate oracle account trails
-        // the recipient accounts, read with the same
+        // AV-580: route through the TWAP gate when one is
+        // configured — the gate oracle account trails the
+        // recipient accounts, read with the same
+        // `read_oracle_quote` / `read_oracle_history` convention
+        // as the gated `release_split` over the trailing slice
+        // (history before quote, so a missing or short gate
+        // oracle account or thin history fails closed with
+        // `TwapGateNotSatisfied`, code 186, not the price gate's
+        // error), and the evaluation slot comes from the Clock
+        // sysvar — never an instruction param, so the initializer
+        // cannot pick a friendlier window. The twap-gated entry
+        // point also enforces the AV-113 single-point gate when
+        // both are configured, so the TWAP gate takes precedence
+        // in routing. A gate failure consumes neither the
+        // attestation nor any leg.
+        // AV-578: when only a price gate is configured, route
+        // through the price gate first — the gate oracle account
+        // trails the recipient accounts, read with the same
         // `read_oracle_quote` convention as the gated
         // `release_split` (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so a price-gated
@@ -2010,7 +2051,25 @@ pub mod escrow_vault {
         // gate failure consumes neither the attestation nor any
         // leg. Ungated escrows take the plain path exactly as
         // before.
-        let settled = if price_gated {
+        let settled = if twap_gated {
+            let gate_accounts = &ctx.remaining_accounts[recipients.len()..];
+            let history = read_oracle_history(gate_accounts)?;
+            let quote = read_oracle_quote(gate_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .release_split_with_settlement_rate_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &shares,
+                    &rate_attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if price_gated {
             let quote = read_oracle_quote(&ctx.remaining_accounts[recipients.len()..])?;
             let feed = QuoteFeed(quote);
             escrow
@@ -2103,6 +2162,37 @@ pub mod escrow_vault {
     /// `IndexedEscrow::release_split_with_settlement_rate_oracle`'s
     /// roster stamp), so indexers read the exact transfer sizes from
     /// the log.
+    /// AV-580: when an AV-128 TWAP gate is configured, the
+    /// split routes through
+    /// `Escrow::release_split_with_settlement_rate_oracle_twap_gated`
+    /// first (TWAP > price > plain, the `release_split` routing
+    /// priority) — the rate oracle stays at
+    /// `ctx.remaining_accounts[0]` decoded by
+    /// `read_oracle_settlement_rate` exactly as before, the legs
+    /// keep occupying
+    /// `ctx.remaining_accounts[1..1 + recipients.len()]`, and the
+    /// gate oracle account trails the legs as
+    /// `ctx.remaining_accounts[1 + recipients.len()]` feeding
+    /// quote + history via `read_oracle_quote` /
+    /// `read_oracle_history` over the
+    /// `remaining_accounts[1 + recipients.len()..]` slice (history
+    /// read before the quote and both before the rate decode, so
+    /// a missing or short gate oracle account, or history that
+    /// does not cover the full window, fails closed with
+    /// `TwapGateNotSatisfied`, code 186; more than one trailing
+    /// account is `InvalidReleaseSplit`; the two oracle accounts
+    /// are never the same read, because `read_oracle_quote`'s
+    /// keeper 16-byte layout would misread a Pyth rate account's
+    /// magic header as a price; the evaluation slot is read from
+    /// the Clock sysvar, never an instruction param), so a
+    /// TWAP-gated escrow cannot be fanned out to several
+    /// recipients around the manipulation-resistant condition by
+    /// switching denomination to this oracle-rated settled split
+    /// leg, which needs no attestation at all — a single-point
+    /// spike cannot unlock the split — and a configured AV-113
+    /// single-point gate is enforced next, inside the same entry
+    /// point. The gates run before the AV-528 oracle rate gate,
+    /// and a gate failure settles nothing.
     /// AV-578: when an AV-113 price gate is configured, the
     /// split routes through
     /// `Escrow::release_split_with_settlement_rate_oracle_price_gated`
@@ -2152,15 +2242,18 @@ pub mod escrow_vault {
         // oracle account trailing the legs, so the gated wiring
         // accepts exactly one extra account beyond the rate oracle
         // plus legs — or none, in which case `read_oracle_quote` on
-        // the empty trailing slice fails closed below. Ungated
-        // escrows keep the exact-length wiring byte-identical to
-        // before.
+        // the empty trailing slice fails closed below. AV-580: a
+        // TWAP-gated escrow carries the same trailing gate oracle
+        // account (quote + history), so either gate takes the gated
+        // wiring. Ungated escrows keep the exact-length wiring
+        // byte-identical to before.
+        let twap_gated = escrow.twap_gate().is_some();
         let price_gated = escrow.price_gate().is_some();
         require!(
             recipients.len() == bps.len(),
             ErrorCode::InvalidReleaseSplit
         );
-        if price_gated {
+        if twap_gated || price_gated {
             require!(
                 ctx.remaining_accounts.len() >= recipients.len() + 1
                     && ctx.remaining_accounts.len() <= recipients.len() + 2,
@@ -2183,9 +2276,29 @@ pub mod escrow_vault {
             .zip(bps.iter())
             .map(|(r, b)| (r.to_bytes(), *b))
             .collect();
-        // AV-578: when a price gate is configured, read the gate
-        // quote first — the gate oracle account trails the legs,
-        // fed as the `remaining_accounts[1 + recipients.len()..]`
+        // AV-580: when a TWAP gate is configured, read the gate
+        // history + quote first — the gate oracle account trails
+        // the legs, fed as the
+        // `remaining_accounts[1 + recipients.len()..]` slice to
+        // `read_oracle_history` / `read_oracle_quote` (history
+        // before quote, so a missing or short gate oracle account
+        // or thin history fails closed with
+        // `TwapGateNotSatisfied`, code 186, not the price gate's
+        // error, before the rate decode), while the rate oracle
+        // stays at `remaining_accounts[0]` and the legs at
+        // `remaining_accounts[1..1 + recipients.len()]` exactly as
+        // before. The two oracle accounts are never the same
+        // read: `read_oracle_quote`'s keeper 16-byte layout would
+        // misread a Pyth rate account's magic header as a price.
+        // The twap-gated entry point also enforces the AV-113
+        // single-point gate when both are configured, so the TWAP
+        // gate takes precedence in routing, and the evaluation
+        // slot comes from the Clock sysvar — never an instruction
+        // param, so the initializer cannot pick a friendlier
+        // window.
+        // AV-578: when only a price gate is configured, read the
+        // gate quote first — the gate oracle account trails the
+        // legs, fed as the `remaining_accounts[1 + recipients.len()..]`
         // slice to `read_oracle_quote` (a missing or short gate
         // oracle account fails closed with
         // `PriceGateNotSatisfied`, code 175, before the rate
@@ -2197,7 +2310,18 @@ pub mod escrow_vault {
         // misread a Pyth rate account's magic header as a price.
         // Ungated escrows keep the wiring byte-identical to
         // before.
-        let gate_feed = if price_gated {
+        let twap_feed = if twap_gated {
+            let gate_accounts = ctx
+                .remaining_accounts
+                .get(1 + recipients.len()..)
+                .unwrap_or(&[]);
+            let history = read_oracle_history(gate_accounts)?;
+            let quote = read_oracle_quote(gate_accounts)?;
+            Some(TwapFeed { quote, history })
+        } else {
+            None
+        };
+        let gate_feed = if twap_feed.is_none() && price_gated {
             let quote = read_oracle_quote(
                 ctx.remaining_accounts
                     .get(1 + recipients.len()..)
@@ -2214,7 +2338,21 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = if let Some(feed) = &gate_feed {
+        let settled = if let Some(feed) = &twap_feed {
+            let slot = Clock::get()?.slot;
+            escrow
+                .release_split_with_settlement_rate_oracle_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &shares,
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if let Some(feed) = &gate_feed {
             escrow
                 .release_split_with_settlement_rate_oracle_price_gated(
                     ctx.accounts.initializer.key().to_bytes(),
