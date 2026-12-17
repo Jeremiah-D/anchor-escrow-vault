@@ -1412,6 +1412,32 @@ pub mod escrow_vault {
     /// instruction: the gate is a check inside this handler,
     /// not a lifecycle move, so the IDL instruction count and
     /// the `MilestonePartiallyClaimed` event kind are unchanged.
+    /// AV-583: when an AV-128 TWAP gate is configured, the
+    /// release routes through
+    /// `Escrow::release_milestone_partial_with_settlement_rate_oracle_twap_gated`
+    /// first (TWAP > price > plain) — the rate oracle stays at
+    /// `ctx.remaining_accounts[0]` decoded by
+    /// `read_oracle_settlement_rate` exactly as before, and the
+    /// gate oracle account travels as
+    /// `ctx.remaining_accounts[1]` feeding the quote and history
+    /// via `read_oracle_quote` + `read_oracle_history` over the
+    /// `remaining_accounts[1..]` slice (history read before the
+    /// quote; a missing or short gate oracle account, or
+    /// history that does not cover the full window, fails
+    /// closed with `TwapGateNotSatisfied`, code 186, before the
+    /// rate decode; the two accounts are never the same read,
+    /// because `read_oracle_quote`'s keeper 16-byte layout
+    /// would misread a Pyth rate account's magic header as a
+    /// price), and the evaluation slot is read from the Clock
+    /// sysvar, never an instruction param. The TWAP gate runs
+    /// first, then the AV-113 single-point price gate when also
+    /// configured, both before the milestone gates and the rate
+    /// gate, so a single-point spike cannot unlock the tranche
+    /// and a gate failure consumes nothing — the slice is not
+    /// claimed. With no TWAP gate the AV-582 price routing
+    /// applies; ungated escrows take the plain path with the
+    /// account wiring byte-identical to before. No new
+    /// instruction and no new event kind.
     pub fn release_milestone_partial_with_settlement_rate_oracle(
         ctx: Context<ReleaseMilestonePartialWithSettlementRateOracle>,
         index: u8,
@@ -1430,19 +1456,43 @@ pub mod escrow_vault {
         if !escrow.is_slot_unlock_eligible(slot) {
             return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
         }
-        // AV-582: when a price gate is configured, read the gate
-        // quote first — the gate oracle account is the SECOND
-        // remaining account, fed as the `remaining_accounts[1..]`
-        // slice to `read_oracle_quote` (a missing or short gate
-        // oracle account fails closed with
-        // `PriceGateNotSatisfied`, code 175, before the rate
-        // decode), while the rate oracle stays at
-        // `remaining_accounts[0]` exactly as before. The two
-        // accounts are never the same read: `read_oracle_quote`'s
-        // keeper 16-byte layout would misread a Pyth rate
-        // account's magic header as a price. Ungated escrows keep
-        // the wiring byte-identical to before.
-        let gate_feed = if escrow.price_gate().is_some() {
+        // AV-583: when a TWAP gate is configured, read the gate
+        // history + quote first — the gate oracle account is the
+        // SECOND remaining account, fed as the
+        // `remaining_accounts[1..]` slice to
+        // `read_oracle_history` / `read_oracle_quote` (history
+        // before quote, so a missing or short gate oracle
+        // account or thin history fails closed with
+        // `TwapGateNotSatisfied`, code 186, not the price gate's
+        // error, before the rate decode), while the rate oracle
+        // stays at `remaining_accounts[0]` exactly as before.
+        // The two accounts are never the same read:
+        // `read_oracle_quote`'s keeper 16-byte layout would
+        // misread a Pyth rate account's magic header as a price.
+        // The twap-gated entry point also enforces the AV-113
+        // single-point gate when both are configured, so the
+        // TWAP gate takes precedence in routing, and the
+        // evaluation slot comes from the Clock sysvar — never an
+        // instruction param, so the initializer cannot pick a
+        // friendlier window.
+        // AV-582: when only a price gate is configured, read the
+        // gate quote first — the gate oracle account is the
+        // SECOND remaining account, fed as the
+        // `remaining_accounts[1..]` slice to `read_oracle_quote`
+        // (a missing or short gate oracle account fails closed
+        // with `PriceGateNotSatisfied`, code 175, before the
+        // rate decode), while the rate oracle stays at
+        // `remaining_accounts[0]` exactly as before. Ungated
+        // escrows keep the wiring byte-identical to before.
+        let twap_feed = if escrow.twap_gate().is_some() {
+            let gate_accounts = ctx.remaining_accounts.get(1..).unwrap_or(&[]);
+            let history = read_oracle_history(gate_accounts)?;
+            let quote = read_oracle_quote(gate_accounts)?;
+            Some(TwapFeed { quote, history })
+        } else {
+            None
+        };
+        let gate_feed = if twap_feed.is_none() && escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts.get(1..).unwrap_or(&[]))?;
             Some(QuoteFeed(quote))
         } else {
@@ -1455,7 +1505,21 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = if let Some(feed) = &gate_feed {
+        let settled = if let Some(feed) = &twap_feed {
+            escrow
+                .release_milestone_partial_with_settlement_rate_oracle_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if let Some(feed) = &gate_feed {
             escrow
                 .release_milestone_partial_with_settlement_rate_oracle_price_gated(
                     ctx.accounts.initializer.key().to_bytes(),
@@ -1579,6 +1643,27 @@ pub mod escrow_vault {
     /// instruction: the gate is a check inside this handler,
     /// not a lifecycle move, so the IDL instruction count and
     /// the `MilestonePartiallyClaimed` event kind are unchanged.
+    /// AV-583: when an AV-128 TWAP gate is configured, the
+    /// release routes through
+    /// `Escrow::release_milestone_partial_with_settlement_rate_twap_gated`
+    /// first (TWAP > price > plain) and the gate oracle account
+    /// travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]`, a slot this leg previously
+    /// left unused — feeding the quote and history via
+    /// `read_oracle_quote` + `read_oracle_history` (history
+    /// read before the quote; a missing or short gate oracle
+    /// account, or history that does not cover the full window,
+    /// fails closed with `TwapGateNotSatisfied`, code 186), and
+    /// the evaluation slot is read from the Clock sysvar, never
+    /// an instruction param. The TWAP gate runs first, then the
+    /// AV-113 single-point price gate when also configured,
+    /// both before the rate gate and the milestone attestation
+    /// block, so a single-point spike cannot unlock the tranche
+    /// and a gate failure consumes neither attestation nor the
+    /// slice. With no TWAP gate the AV-582 price routing
+    /// applies; ungated escrows take the plain path with the
+    /// account wiring byte-identical to before. No new
+    /// instruction and no new event kind.
     pub fn release_milestone_partial_with_settlement_rate(
         ctx: Context<ReleaseMilestonePartialWithSettlementRate>,
         index: u8,
@@ -1644,10 +1729,25 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        // AV-582: when a price gate is configured, route through
-        // the price gate first — the gate oracle account is the
-        // first remaining account (this leg previously took no
+        // AV-583: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account (this leg previously took no
         // remaining account), read with the same
+        // `read_oracle_quote` / `read_oracle_history` convention
+        // as the gated `release_milestone` (history before
+        // quote, so a missing or short gate oracle account or
+        // thin history fails closed with
+        // `TwapGateNotSatisfied`, code 186, not the price gate's
+        // error), and the evaluation slot comes from the Clock
+        // sysvar — never an instruction param, so the initializer
+        // cannot pick a friendlier window. The twap-gated entry
+        // point also enforces the AV-113 single-point gate when
+        // both are configured, so the TWAP gate takes precedence
+        // in routing. A gate failure consumes neither attestation
+        // nor the slice.
+        // AV-582: when only a price gate is configured, route
+        // through the price gate first — the gate oracle account
+        // is the first remaining account, read with the same
         // `read_oracle_quote` convention as the gated
         // `release_milestone` (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so a price-gated
@@ -1656,7 +1756,26 @@ pub mod escrow_vault {
         // settled partial milestone leg. A gate failure consumes
         // neither attestation nor the slice. Ungated escrows
         // take the plain path exactly as before.
-        let settled = if escrow.price_gate().is_some() {
+        let settled = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            escrow
+                .release_milestone_partial_with_settlement_rate_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    vault_key.to_bytes(),
+                    &milestone_attestation,
+                    &rate_attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
