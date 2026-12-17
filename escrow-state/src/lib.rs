@@ -18587,6 +18587,146 @@ let fee = self.charge_protocol_fee(amount)?;
         self.release_payout_split_with_settlement_rate_oracle(authority, now, mint, rate)
     }
 
+    /// Release the full lockup across the initializer-declared
+    /// multi-recipient payout-split table, in the settlement mint
+    /// at a dual-signed rate, through the AV-128 TWAP price gate
+    /// (AV-581; mirrors
+    /// [`Escrow::release_payout_split_with_settlement_rate`],
+    /// AV-542). Same dual-gate ordering as
+    /// [`Escrow::release_split_with_settlement_rate_twap_gated`]
+    /// (AV-580, the settled split release): the TWAP gate first,
+    /// then the AV-113 single-point price gate when also
+    /// configured — both configured conditions must hold, so the
+    /// table cannot settle in stablecoin on a momentarily spiked
+    /// spot price the window average contradicts, nor on a
+    /// satisfied average under a spot price the single-point
+    /// gate refuses. Both gates run before the AV-525 rate gate
+    /// — same gate-first ordering and rationale as
+    /// [`Escrow::release_payout_split_with_settlement_rate_price_gated`]
+    /// (AV-579): the oracle history is the most failure-prone
+    /// external input, and the gate's existence is already public
+    /// in the vault account bytes, so an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when the
+    /// settlement mint is unbound, the caller is neither the
+    /// initializer nor their RELEASE-scoped operator, or the rate
+    /// attestation is expired. A gate failure consumes nothing —
+    /// `released` and `fees_paid` stay untouched, the state stays
+    /// `Funded`, no leg is sized, and the attestation is not
+    /// consumed, so the same table can settle under the same
+    /// attestation once the window average holds; without this
+    /// entry point a TWAP-gated (or dual-gated) escrow bound to
+    /// a settlement mint could fan the whole lockup out across
+    /// the pre-declared table around the manipulation-resistant
+    /// condition by switching denomination on the settled
+    /// fixed-table leg the plain `release_payout_split` routing
+    /// does not cover and the AV-579 single-point gate cannot
+    /// hold against a spike. Once the gates pass, the full
+    /// AV-542 check order applies unchanged (settlement-mint
+    /// binding, allowlist, rate verification, then the shared
+    /// table settlement), so the settle-unit legs, fee, and
+    /// penalty are exactly the plain settled table release's and
+    /// the full-table settle still moves `Funded -> Released`.
+    /// With no TWAP gate configured this degrades to
+    /// [`Escrow::release_payout_split_with_settlement_rate_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate to
+    /// plain `release_payout_split_with_settlement_rate` — the
+    /// Anchor `release_payout_split_with_settlement_rate` handler
+    /// routes here only when `twap_gate` is `Some`, with the
+    /// legs occupying `remaining_accounts[0..table.len()]` and
+    /// the gate oracle account trailing them, feeding the quote
+    /// and history through the `remaining_accounts[table.len()..]`
+    /// slice (the AV-578 trailing-oracle convention, not the
+    /// plain payout path's oracle-first wiring, so no leg index
+    /// shifts), with the evaluation slot read from the Clock
+    /// sysvar, never an instruction param.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleasedSplit`](crate::EscrowEventKind::ReleasedSplit)
+    /// exactly like a plain settled table release, roster stamp
+    /// included — the gate is a check, not a lifecycle move.
+    pub fn release_payout_split_with_settlement_rate_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        attestation: &SettlementRateAttestation,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledSplitRelease, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.release_payout_split_with_settlement_rate(authority, now, mint, attestation)
+    }
+
+    /// Release the full lockup across the initializer-declared
+    /// multi-recipient payout-split table, in the settlement mint
+    /// at a live on-chain oracle rate, through the AV-128 TWAP
+    /// price gate (AV-581; mirrors
+    /// [`Escrow::release_payout_split_with_settlement_rate_oracle`],
+    /// AV-543). Same dual-gate ordering as
+    /// [`Escrow::release_payout_split_with_settlement_rate_twap_gated`]:
+    /// the TWAP gate first, then the AV-113 single-point price
+    /// gate when also configured, both before the AV-528 oracle
+    /// rate gate — an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when the
+    /// settlement mint is unbound or the caller is neither the
+    /// initializer nor their RELEASE-scoped operator, and a gate
+    /// failure consumes nothing — `released` and `fees_paid`
+    /// stay untouched, the state stays `Funded`, and no leg is
+    /// sized, so the same table can settle once the window
+    /// average holds. Without this entry point a TWAP-gated (or
+    /// dual-gated) escrow bound to a settlement mint could fan
+    /// the whole lockup out across the pre-declared table around
+    /// the manipulation-resistant condition by switching
+    /// denomination on the oracle-rated settled fixed-table leg
+    /// — which needs no attestation at all, so a single-point
+    /// spike would unlock the table. Once the gates pass, the
+    /// full AV-543 check order applies unchanged
+    /// (settlement-mint binding, allowlist, rate sanity, then
+    /// the shared table settlement), so the settle-unit legs,
+    /// fee, and penalty are exactly the plain oracle-rated
+    /// settled table release's and the full-table settle still
+    /// moves `Funded -> Released`. With no TWAP gate configured
+    /// this degrades to
+    /// [`Escrow::release_payout_split_with_settlement_rate_oracle_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate to
+    /// plain `release_payout_split_with_settlement_rate_oracle`
+    /// — the Anchor
+    /// `release_payout_split_with_settlement_rate_oracle` handler
+    /// routes here only when `twap_gate` is `Some`, keeping the
+    /// rate oracle at `remaining_accounts[0]`, the legs at
+    /// `remaining_accounts[1..1 + table.len()]`, and feeding the
+    /// gate oracle account's quote and history through the
+    /// trailing `remaining_accounts[1 + table.len()..]` slice,
+    /// read before the rate decode, with the evaluation slot
+    /// read from the Clock sysvar, never an instruction param;
+    /// the two oracle accounts are never the same read, because
+    /// `read_oracle_quote`'s keeper 16-byte layout would misread
+    /// a Pyth rate account's magic header as a price.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleasedSplit`](crate::EscrowEventKind::ReleasedSplit)
+    /// exactly like a plain oracle-rated settled table release,
+    /// roster stamp included — the gate is a check, not a
+    /// lifecycle move.
+    pub fn release_payout_split_with_settlement_rate_oracle_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        rate: SettlementRate,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledSplitRelease, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.release_payout_split_with_settlement_rate_oracle(authority, now, mint, rate)
+    }
+
     /// Require one split-table recipient to satisfy the escrow's payout
     /// policy (AV-108): the AV-96 denylist takes precedence (a denied
     /// address fails here even when it is also allowlisted —
@@ -48509,7 +48649,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_payout_split_with_settlement_rate",
-            input_mapping: "authority <- accounts.authority (signer) — the initializer or their RELEASE-scoped AV-104 operator, along the release_payout_split scoped-authority shape (the grant authorizes the *action* and the split table pins the destinations, so an operator cannot redirect funds; NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount, no recipients and no bps param — the pre-declared payout-split table pins the destinations and the release total is always the full locked amount (Σ shares == amount, pinned at setup), so no partial release exists on this path; now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the caller cannot fast-forward the quote's expiry); mint <- the vault token account's mint, pinned exactly like release_payout_split; the legs travel as remaining_accounts in payout_split() table order — the handler asserts the account keys match the declared table leg for leg via require_keys_eq (a swapped, missing or extra recipient account fails closed with InvalidPayoutSplit, code 167, before any settlement runs); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, the AV-104 scoped authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, a configured table — no table is InvalidPayoutSplit, code 167 — every split recipient pinned against the AV-96 denylist and, when configured, the AV-49 payout allowlist (PayoutDenied / PayoutNotAllowlisted), the milestone / subscription / quorum / timelock gates, then the amount math — the AV-205 per-call cap and the AV-208 operator spend cap bind the full gross table total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release_payout_split`), then the net splits per leg as floor(share_i * net / amount) and the dust lands on the first recipient, so Σ legs == net exactly — and each funded-unit leg is then converted at the verified rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the table order; the fee leg is the `fees_paid` delta across the shared settlement (release_payout_split returns only the legs, so the fee charged once on the gross is read off the counter, never re-derived) converted at the same rate; `released` accumulates the full funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-540 precedent) — zero on this path, because `release_payout_split` prices no late-delivery penalty; Funded -> Released (the table settles the full lockup in one call); the real build transfers leg i to accounts.remaining_accounts[i] (must key-match the payout_split() table order); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint, allowlist and split table are already stored); AV-579: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_payout_split_with_settlement_rate_price_gated (price > plain routing priority) — the price gate runs first, before the AV-525 rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched, the state stays Funded and the attestation is not consumed, so the caller retries the same table under the same attestation once the market condition holds), the legs keep occupying accounts.remaining_accounts[0..table.len()] exactly as on the ungated path and the gate oracle account trails them as accounts.remaining_accounts[table.len()] feeding read_oracle_quote over the remaining_accounts[table.len()..] slice (the AV-578 trailing-oracle convention, not the plain payout path oracle-first wiring, so no leg index shifts; a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidPayoutSplit, code 167), so a price-gated escrow cannot fan the whole lockup out across the pre-declared table around the market condition by switching denomination to the settled fixed-table leg the plain release_payout_split routing does not cover; ungated escrows keep the remaining-accounts wiring byte-identical to before (exactly table.len() leg accounts, no gate account expected or read) and take the plain release_payout_split_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
+            input_mapping: "authority <- accounts.authority (signer) — the initializer or their RELEASE-scoped AV-104 operator, along the release_payout_split scoped-authority shape (the grant authorizes the *action* and the split table pins the destinations, so an operator cannot redirect funds; NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount, no recipients and no bps param — the pre-declared payout-split table pins the destinations and the release total is always the full locked amount (Σ shares == amount, pinned at setup), so no partial release exists on this path; now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the caller cannot fast-forward the quote's expiry); mint <- the vault token account's mint, pinned exactly like release_payout_split; the legs travel as remaining_accounts in payout_split() table order — the handler asserts the account keys match the declared table leg for leg via require_keys_eq (a swapped, missing or extra recipient account fails closed with InvalidPayoutSplit, code 167, before any settlement runs); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, the AV-104 scoped authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, a configured table — no table is InvalidPayoutSplit, code 167 — every split recipient pinned against the AV-96 denylist and, when configured, the AV-49 payout allowlist (PayoutDenied / PayoutNotAllowlisted), the milestone / subscription / quorum / timelock gates, then the amount math — the AV-205 per-call cap and the AV-208 operator spend cap bind the full gross table total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release_payout_split`), then the net splits per leg as floor(share_i * net / amount) and the dust lands on the first recipient, so Σ legs == net exactly — and each funded-unit leg is then converted at the verified rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the table order; the fee leg is the `fees_paid` delta across the shared settlement (release_payout_split returns only the legs, so the fee charged once on the gross is read off the counter, never re-derived) converted at the same rate; `released` accumulates the full funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-540 precedent) — zero on this path, because `release_payout_split` prices no late-delivery penalty; Funded -> Released (the table settles the full lockup in one call); the real build transfers leg i to accounts.remaining_accounts[i] (must key-match the payout_split() table order); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint, allowlist and split table are already stored); AV-579: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_payout_split_with_settlement_rate_price_gated (price > plain routing priority) — the price gate runs first, before the AV-525 rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched, the state stays Funded and the attestation is not consumed, so the caller retries the same table under the same attestation once the market condition holds), the legs keep occupying accounts.remaining_accounts[0..table.len()] exactly as on the ungated path and the gate oracle account trails them as accounts.remaining_accounts[table.len()] feeding read_oracle_quote over the remaining_accounts[table.len()..] slice (the AV-578 trailing-oracle convention, not the plain payout path oracle-first wiring, so no leg index shifts; a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidPayoutSplit, code 167), so a price-gated escrow cannot fan the whole lockup out across the pre-declared table around the market condition by switching denomination to the settled fixed-table leg the plain release_payout_split routing does not cover; AV-581: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_payout_split_with_settlement_rate_twap_gated first (TWAP > price > plain, the release_payout_split routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-525 rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched, the state stays Funded and the attestation is not consumed, so the caller retries the same table under the same attestation once the window average holds — a single-point spike cannot unlock the table), the legs keep occupying accounts.remaining_accounts[0..table.len()] exactly as on the ungated path and the gate oracle account trails them as accounts.remaining_accounts[table.len()] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[table.len()..] slice (the AV-578 trailing-oracle convention, not the plain payout path oracle-first wiring, so no leg index shifts; history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, and more than one trailing account is InvalidPayoutSplit, code 167) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot fan the whole lockup out across the pre-declared table around the manipulation-resistant condition by switching denomination to the settled fixed-table leg; with no TWAP gate the AV-579 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (exactly table.len() leg accounts, no gate account expected or read) and take the plain release_payout_split_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
         },
         InstructionSpec {
             // AV-543: the oracle-rated settled fixed-table split
@@ -48529,7 +48669,7 @@ pub(crate) mod anchor_idl_tests {
             name: "release_payout_split_with_settlement_rate_oracle",
             params: &[],
             method: "Escrow::release_payout_split_with_settlement_rate_oracle",
-            input_mapping: "no params — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; authority <- accounts.authority (signer) — the initializer or their RELEASE-scoped AV-104 operator, along the release_payout_split scoped-authority shape (the grant authorizes the *action* and the split table pins the destinations, so an operator cannot redirect funds; NOT dual-signed at the transaction level — no attestation is signed here at all: the rate comes from the oracle account, the AV-542 dual-signed quote is the other rate source, never mixed into this path); there is no amount, no recipients and no bps param — the pre-declared payout-split table pins the destinations and the release total is always the full locked amount (Σ shares == amount, pinned at setup), so no partial release exists on this path; now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the caller cannot fast-forward the quote's freshness); mint <- the vault token account's mint, pinned exactly like release_payout_split; the legs travel as remaining_accounts in payout_split() table order AFTER the oracle account — remaining_accounts[0] is the oracle, remaining_accounts[1..] are the legs — the handler asserts the account keys match the declared table leg for leg via require_keys_eq (a swapped, missing or extra recipient account fails closed with InvalidPayoutSplit, code 167, before any settlement runs); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, the AV-104 scoped authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, a configured table — no table is InvalidPayoutSplit, code 167 — every split recipient pinned against the AV-96 denylist and, when configured, the AV-49 payout allowlist (PayoutDenied / PayoutNotAllowlisted), the milestone / subscription / quorum / timelock gates, then the amount math — the AV-205 per-call cap and the AV-208 operator spend cap bind the full gross table total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release_payout_split`), then the net splits per leg as floor(share_i * net / amount) and the dust lands on the first recipient, so Σ legs == net exactly — and each funded-unit leg is then converted at the oracle rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the table order; the fee leg is the `fees_paid` delta across the shared settlement (release_payout_split returns only the legs, so the fee charged once on the gross is read off the counter, never re-derived) converted at the same rate; `released` accumulates the full funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-542 precedent) — zero on this path, because `release_payout_split` prices no late-delivery penalty; Funded -> Released (the table settles the full lockup in one call); the real build transfers leg i to accounts.remaining_accounts[i + 1] (must key-match the payout_split() table order, the oracle account occupying remaining_accounts[0]); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint, allowlist and split table are already stored); AV-579: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_payout_split_with_settlement_rate_oracle_price_gated (price > plain routing priority) — the price gate runs first, before the AV-528 oracle rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched and the state stays Funded, so the caller retries the same table once the market condition holds), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the legs keep occupying accounts.remaining_accounts[1..1 + table.len()] and the gate oracle account trails them as accounts.remaining_accounts[1 + table.len()] feeding read_oracle_quote over the remaining_accounts[1 + table.len()..] slice, read before the rate decode (a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidPayoutSplit, code 167; the two oracle accounts are never the same read — read_oracle_quote keeper 16-byte layout would misread a Pyth rate account magic header as a price), so a price-gated escrow cannot fan the whole lockup out across the pre-declared table around the market condition by switching denomination to the oracle-rated settled fixed-table leg, which needs no attestation at all; ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0] plus the leg accounts, no gate account expected or read) and take the plain release_payout_split_with_settlement_rate_oracle path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
+            input_mapping: "no params — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; authority <- accounts.authority (signer) — the initializer or their RELEASE-scoped AV-104 operator, along the release_payout_split scoped-authority shape (the grant authorizes the *action* and the split table pins the destinations, so an operator cannot redirect funds; NOT dual-signed at the transaction level — no attestation is signed here at all: the rate comes from the oracle account, the AV-542 dual-signed quote is the other rate source, never mixed into this path); there is no amount, no recipients and no bps param — the pre-declared payout-split table pins the destinations and the release total is always the full locked amount (Σ shares == amount, pinned at setup), so no partial release exists on this path; now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the caller cannot fast-forward the quote's freshness); mint <- the vault token account's mint, pinned exactly like release_payout_split; the legs travel as remaining_accounts in payout_split() table order AFTER the oracle account — remaining_accounts[0] is the oracle, remaining_accounts[1..] are the legs — the handler asserts the account keys match the declared table leg for leg via require_keys_eq (a swapped, missing or extra recipient account fails closed with InvalidPayoutSplit, code 167, before any settlement runs); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, the AV-104 scoped authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, a configured table — no table is InvalidPayoutSplit, code 167 — every split recipient pinned against the AV-96 denylist and, when configured, the AV-49 payout allowlist (PayoutDenied / PayoutNotAllowlisted), the milestone / subscription / quorum / timelock gates, then the amount math — the AV-205 per-call cap and the AV-208 operator spend cap bind the full gross table total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release_payout_split`), then the net splits per leg as floor(share_i * net / amount) and the dust lands on the first recipient, so Σ legs == net exactly — and each funded-unit leg is then converted at the oracle rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the table order; the fee leg is the `fees_paid` delta across the shared settlement (release_payout_split returns only the legs, so the fee charged once on the gross is read off the counter, never re-derived) converted at the same rate; `released` accumulates the full funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-542 precedent) — zero on this path, because `release_payout_split` prices no late-delivery penalty; Funded -> Released (the table settles the full lockup in one call); the real build transfers leg i to accounts.remaining_accounts[i + 1] (must key-match the payout_split() table order, the oracle account occupying remaining_accounts[0]); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint, allowlist and split table are already stored); AV-579: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_payout_split_with_settlement_rate_oracle_price_gated (price > plain routing priority) — the price gate runs first, before the AV-528 oracle rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched and the state stays Funded, so the caller retries the same table once the market condition holds), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the legs keep occupying accounts.remaining_accounts[1..1 + table.len()] and the gate oracle account trails them as accounts.remaining_accounts[1 + table.len()] feeding read_oracle_quote over the remaining_accounts[1 + table.len()..] slice, read before the rate decode (a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidPayoutSplit, code 167; the two oracle accounts are never the same read — read_oracle_quote keeper 16-byte layout would misread a Pyth rate account magic header as a price), so a price-gated escrow cannot fan the whole lockup out across the pre-declared table around the market condition by switching denomination to the oracle-rated settled fixed-table leg, which needs no attestation at all; AV-581: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_payout_split_with_settlement_rate_oracle_twap_gated first (TWAP > price > plain, the release_payout_split routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-528 oracle rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and the state stays Funded, so the caller retries the same table once the window average holds — a single-point spike cannot unlock the table), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the legs keep occupying accounts.remaining_accounts[1..1 + table.len()] and the gate oracle account trails them as accounts.remaining_accounts[1 + table.len()] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[1 + table.len()..] slice, read before the rate decode (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, and more than one trailing account is InvalidPayoutSplit, code 167; the two oracle accounts are never the same read — read_oracle_quote keeper 16-byte layout would misread a Pyth rate account magic header as a price) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot fan the whole lockup out across the pre-declared table around the manipulation-resistant condition by switching denomination to the oracle-rated settled fixed-table leg, which needs no attestation at all; with no TWAP gate the AV-579 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0] plus the leg accounts, no gate account expected or read) and take the plain release_payout_split_with_settlement_rate_oracle path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
         },
         InstructionSpec {
             // AV-399: revise the payout-split shares after funding —
@@ -113406,6 +113546,924 @@ pub(crate) mod anchor_idl_tests {
             "remaining_accounts[1..1 + recipients.len()]",
             "remaining_accounts[1 + recipients.len()]",
             "remaining_accounts[1 + recipients.len()..]",
+            "read_oracle_history",
+            "history read before the quote",
+            "history that does not cover the full window",
+            "before the rate decode",
+            "Clock sysvar",
+            "fails closed",
+            "byte-identical",
+            "ReleasedSplit",
+            "magic header",
+            "single-point spike cannot unlock",
+        ] {
+            assert!(
+                oracle.input_mapping.contains(phrase),
+                "oracle input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-581: settled fixed-table split release (both rate
+    // sources) through the TWAP gate. Fixture: the AV-579
+    // settled payout-split escrow (1_000_000 lockup, settlement
+    // mint bound when `bound`, 250 bps protocol fee, declared
+    // table taker 600_000 / SPLIT_CAROL 400_000) plus the
+    // AV-128 floor TWAP gate (100-slot window, 100_000 target,
+    // 300s staleness) when `twap` and the AV-113 floor price
+    // gate when `price`. The full-table settle prices funded
+    // fee 25_000 / net legs 585_000 / 390_000, converting at
+    // 3/2 to legs 877_500 / 585_000 with fee 37_500, and moves
+    // Funded -> Released in one call.
+    fn twap_gated_settled_payout_split_escrow(
+        twap: bool,
+        price: bool,
+        bound: bool,
+    ) -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT).unwrap();
+        if price {
+            e = e.with_price_gate(floor_gate()).unwrap();
+        }
+        if twap {
+            e = e
+                .with_twap_gate_and_staleness(
+                    100,
+                    100_000,
+                    PriceDirection::AtOrAbove,
+                    300,
+                )
+                .unwrap();
+        }
+        if bound {
+            e = e.with_settlement_mint(SETTLE_MINT).unwrap();
+        }
+        let mut e = e
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_payout_split(&[(tak, 600_000), (SPLIT_CAROL, 400_000)])
+            .unwrap();
+        e.fund(init, EXPIRES_AT - 3_600).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, init_key, taker_key)
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_attested_passes_and_settles_exactly() {
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let now = 1_750_000_000;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let feed = settlement_twap_constant_feed(100_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let settled = e
+            .release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_attested_failure_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let now = 1_750_000_000;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let low = settlement_twap_constant_feed(99_999, SETTLEMENT_TWAP_SLOT - 100, now);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::TwapGateNotSatisfied.code(), 186);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The attestation was not consumed: the same quote
+        // settles the same table once the window average holds.
+        let feed = settlement_twap_constant_feed(150_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let settled = e
+            .release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_oracle_passes_and_settles_exactly() {
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let now = 1_750_000_000;
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let feed = settlement_twap_constant_feed(100_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let settled = e
+            .release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 25_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_oracle_failure_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let now = 1_750_000_000;
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let low = settlement_twap_constant_feed(99_999, SETTLEMENT_TWAP_SLOT - 100, now);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let feed = settlement_twap_constant_feed(150_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let settled = e
+            .release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_thin_history_dark_and_stale_refuse() {
+        // The logic-level equivalent of a missing gate oracle
+        // account: the handler's `read_oracle_history` /
+        // `read_oracle_quote` fail closed on a missing/short
+        // trailing account before this call, and a thin, dark or
+        // stale feed refuses here the same way, on both legs.
+        let now = 1_750_000_000;
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        // History starting inside the window leaves the prefix
+        // uncovered — fail closed even at a high price.
+        let thin = settlement_twap_constant_feed(500_000, SETTLEMENT_TWAP_SLOT - 50, now);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &thin,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &dark,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale =
+            settlement_twap_constant_feed(200_000, SETTLEMENT_TWAP_SLOT - 100, now - 301);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &stale,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_and_price_gates_both_enforced() {
+        // Both gates configured: TWAP first, then the
+        // single-point gate — either refusal blocks the settled
+        // table on both legs.
+        let now = 1_750_000_000;
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        // TWAP satisfied (120k window average), spot below the
+        // 100k price floor.
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 90_000,
+                observed_at: now,
+            },
+            vec![PriceSample {
+                slot: SETTLEMENT_TWAP_SLOT - 100,
+                price: 120_000,
+            }],
+        );
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        // Both satisfied: the table settles exactly.
+        let feed = settlement_twap_constant_feed(150_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let settled = e
+            .release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        // Oracle leg, same dual refusal.
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, true, true);
+        let init = init_key.public_key();
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 90_000,
+                observed_at: now,
+            },
+            vec![PriceSample {
+                slot: SETTLEMENT_TWAP_SLOT - 100,
+                price: 120_000,
+            }],
+        );
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &feed,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_single_point_spike_cannot_unlock() {
+        // Spot above both floors, window average below the TWAP
+        // floor: the TWAP refusal reports first on both legs —
+        // a single-point spike cannot unlock the table.
+        let now = 1_750_000_000;
+        let spike = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 250_000,
+                observed_at: now,
+            },
+            vec![
+                PriceSample {
+                    slot: SETTLEMENT_TWAP_SLOT - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: SETTLEMENT_TWAP_SLOT - 1,
+                    price: 250_000,
+                },
+            ],
+        );
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, true, true);
+        let init = init_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, true, true);
+        let init = init_key.public_key();
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_degrades_to_price_and_plain() {
+        let now = 1_750_000_000;
+        // No TWAP gate, only the AV-113 price gate: the twap
+        // entry points degrade to the AV-579 price-gated settled
+        // fixed-table releases (the require_twap_gate no-op) — a low
+        // spot still refuses, a satisfying spot settles with no
+        // history at all.
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(false, true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let low = settlement_twap_constant_feed(99_999, SETTLEMENT_TWAP_SLOT - 100, now);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 150_000,
+                observed_at: now,
+            },
+            Vec::new(),
+        );
+        let settled = e
+            .release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        // Neither gate: both twap entry points degrade to the
+        // plain settled fixed-table releases, dark feed and all.
+        let dark = ScriptedPriceFeed::empty();
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(false, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(false, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let settled = e
+            .release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(e.released_amount(), 1_000_000);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_runs_before_mint_authority_and_expiry() {
+        // Gate-first ordering: an unsatisfied gate answers
+        // TwapGateNotSatisfied even when the settlement mint is
+        // unbound, the caller is neither the initializer nor
+        // their RELEASE-scoped operator, or the attestation is
+        // expired; under a satisfied gate all three
+        // refusals still apply unchanged, on both legs.
+        let now = 1_750_000_000;
+        let low = settlement_twap_constant_feed(1, SETTLEMENT_TWAP_SLOT - 100, now);
+        let high = settlement_twap_constant_feed(200_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, false);
+        let init = init_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &high,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &high,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                MALLORY,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                MALLORY,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &high,
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        let expired =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, now - 1);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &expired,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &expired,
+                &high,
+            ),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_twin_plain_legs_identical() {
+        // The gated settled table settles exactly like the plain
+        // one on a twin escrow — identical legs and counters on
+        // both rate sources.
+        let now = 1_750_000_000;
+        let feed = settlement_twap_constant_feed(150_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let (mut plain, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(false, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let plain_legs = plain
+            .release_payout_split_with_settlement_rate(
+                init,
+                now,
+                None,
+                &quote,
+            )
+            .unwrap();
+        let (mut gated, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let gated_legs = gated
+            .release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(gated_legs.legs, plain_legs.legs);
+        assert_eq!(
+            (gated_legs.fee, gated_legs.penalty),
+            (plain_legs.fee, plain_legs.penalty)
+        );
+        assert_eq!(gated.released_amount(), plain.released_amount());
+        assert_eq!(gated.fees_paid(), plain.fees_paid());
+        let (mut plain, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(false, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let plain_legs = plain
+            .release_payout_split_with_settlement_rate_oracle(
+                init,
+                now,
+                None,
+                rate,
+            )
+            .unwrap();
+        let (mut gated, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let gated_legs = gated
+            .release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                rate,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(gated_legs.legs, plain_legs.legs);
+        assert_eq!(
+            (gated_legs.fee, gated_legs.penalty),
+            (plain_legs.fee, plain_legs.penalty)
+        );
+        assert_eq!(gated.released_amount(), plain.released_amount());
+        assert_eq!(gated.fees_paid(), plain.fees_paid());
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_operator_settles_stranger_refused() {
+        // The AV-108 scoped authority survives the gate: a
+        // stranger is refused under a satisfied gate, the
+        // RELEASE-scoped operator is refused under an unsatisfied
+        // one, and the operator settles the table once the gate
+        // holds (the grant authorizes the action; the table pins
+        // the destinations).
+        const OPERATOR: [u8; 32] = [0x0E; 32];
+        let now = 1_750_000_000;
+        let low = settlement_twap_constant_feed(1, SETTLEMENT_TWAP_SLOT - 100, now);
+        let feed = settlement_twap_constant_feed(150_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        let (mut e, init_key, taker_key) =
+            twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                MALLORY,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        e.delegate_authority(init, OPERATOR, DELEGATION_SCOPE_RELEASE)
+            .unwrap();
+        assert_eq!(
+            e.release_payout_split_with_settlement_rate_twap_gated(
+                OPERATOR,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let settled = e
+            .release_payout_split_with_settlement_rate_twap_gated(
+                OPERATOR,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                None,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(settled.fee, 37_500);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_indexed_mirrors_emit_same_kind() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let now = 1_750_000_000;
+        let low = settlement_twap_constant_feed(1, SETTLEMENT_TWAP_SLOT - 100, now);
+        let feed = settlement_twap_constant_feed(120_000, SETTLEMENT_TWAP_SLOT - 100, now);
+        // Attested leg mirror: `ReleasedSplit` with the roster
+        // stamp, as the plain leg.
+        let (e, init_key, taker_key) = twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut ix = IndexedEscrow::wrap(VAULT, e);
+        assert_eq!(
+            ix.release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                None,
+                &quote,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().released_amount(), 0);
+        let settled = ix
+            .release_payout_split_with_settlement_rate_twap_gated(
+                init,
+                None,
+                &quote,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!(
+            (ev.from, ev.to),
+            (EscrowState::Funded, EscrowState::Released)
+        );
+        assert_eq!(ev.amounts.payout, 1_500_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 37_500);
+        let (roster, count) = ev.release_split.as_ref().unwrap();
+        assert_eq!(*count, 2);
+        assert_eq!((roster[0].recipient, roster[0].net_share), (tak, 877_500));
+        assert_eq!(
+            (roster[1].recipient, roster[1].net_share),
+            (SPLIT_CAROL, 585_000)
+        );
+        // Oracle leg mirror: same kind, same roster stamp.
+        let (e, init_key, taker_key) = twap_gated_settled_payout_split_escrow(true, false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let mut ix = IndexedEscrow::wrap(VAULT, e);
+        assert_eq!(
+            ix.release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                None,
+                rate,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                &low,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().released_amount(), 0);
+        let settled = ix
+            .release_payout_split_with_settlement_rate_oracle_twap_gated(
+                init,
+                None,
+                rate,
+                now,
+                SETTLEMENT_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 877_500), (SPLIT_CAROL, 585_000)]);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!(
+            (ev.from, ev.to),
+            (EscrowState::Funded, EscrowState::Released)
+        );
+        assert_eq!(ev.amounts.payout, 1_500_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 37_500);
+        let (roster, count) = ev.release_split.as_ref().unwrap();
+        assert_eq!(*count, 2);
+        assert_eq!((roster[0].recipient, roster[0].net_share), (tak, 877_500));
+        assert_eq!(
+            (roster[1].recipient, roster[1].net_share),
+            (SPLIT_CAROL, 585_000)
+        );
+    }
+
+    #[test]
+    fn payout_split_settlement_twap_gate_handler_specs_pinned() {
+        // AV-581: no new instruction — the existing settled
+        // fixed-table split handlers auto-route through the TWAP
+        // gate first when one is configured (TWAP > price >
+        // plain). The attested leg keeps the legs at
+        // remaining_accounts[0..table.len()] and takes the gate
+        // oracle trailing them, feeding quote + history; the
+        // oracle leg keeps the rate oracle at
+        // remaining_accounts[0] and the legs at
+        // remaining_accounts[1..1 + table.len()], taking the gate
+        // oracle trailing the legs, read before the rate decode,
+        // never reusing one account for both reads. A missing
+        // gate oracle account, or history that does not cover
+        // the full window, fails closed on both legs; the
+        // ungated wiring is unchanged. (The Anchor handlers
+        // themselves need a live Context, so the wiring contract
+        // is pinned here in the instruction specs, the AV-580
+        // handler-test precedent.)
+        let attested = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_payout_split_with_settlement_rate")
+            .expect("INSTRUCTIONS carries release_payout_split_with_settlement_rate");
+        assert_eq!(
+            attested.method,
+            "Escrow::release_payout_split_with_settlement_rate"
+        );
+        assert_eq!(attested.params.len(), 6);
+        for phrase in [
+            "AV-581",
+            "release_payout_split_with_settlement_rate_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > price > plain",
+            "remaining_accounts[0..table.len()]",
+            "remaining_accounts[table.len()]",
+            "remaining_accounts[table.len()..]",
+            "read_oracle_history",
+            "history read before the quote",
+            "history that does not cover the full window",
+            "Clock sysvar",
+            "fails closed",
+            "byte-identical",
+            "ReleasedSplit",
+            "attestation is not consumed",
+            "single-point spike cannot unlock",
+        ] {
+            assert!(
+                attested.input_mapping.contains(phrase),
+                "attested input_mapping must mention {phrase}"
+            );
+        }
+        let oracle = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_payout_split_with_settlement_rate_oracle")
+            .expect("INSTRUCTIONS carries release_payout_split_with_settlement_rate_oracle");
+        assert_eq!(
+            oracle.method,
+            "Escrow::release_payout_split_with_settlement_rate_oracle"
+        );
+        assert_eq!(oracle.params.len(), 0);
+        for phrase in [
+            "AV-581",
+            "release_payout_split_with_settlement_rate_oracle_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > price > plain",
+            "remaining_accounts[0]",
+            "remaining_accounts[1..1 + table.len()]",
+            "remaining_accounts[1 + table.len()]",
+            "remaining_accounts[1 + table.len()..]",
             "read_oracle_history",
             "history read before the quote",
             "history that does not cover the full window",
