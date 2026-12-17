@@ -1386,6 +1386,32 @@ pub mod escrow_vault {
     /// is not a tranche release, so it never emits
     /// `MilestoneReleased`) with the settle-unit gross in
     /// `payout + fee`.
+    /// AV-582: when an AV-113 price gate is configured, the
+    /// release routes through
+    /// `Escrow::release_milestone_partial_with_settlement_rate_oracle_price_gated`
+    /// (price > plain) — the rate oracle stays at
+    /// `ctx.remaining_accounts[0]` decoded by
+    /// `read_oracle_settlement_rate` exactly as before, and the
+    /// gate oracle account travels as
+    /// `ctx.remaining_accounts[1]` feeding the quote via
+    /// `read_oracle_quote` over the `remaining_accounts[1..]`
+    /// slice (a missing or short gate oracle account fails
+    /// closed with `PriceGateNotSatisfied`, code 175, before
+    /// the rate decode; the two accounts are never the same
+    /// read, because `read_oracle_quote`'s keeper 16-byte
+    /// layout would misread a Pyth rate account's magic header
+    /// as a price), so a price-gated escrow cannot be drawn
+    /// down slice by slice around the market condition by
+    /// switching denomination to this oracle-rated settled
+    /// partial milestone leg, which needs no attestation at
+    /// all. The gate runs before the milestone gates and the
+    /// rate gate, and a gate failure consumes nothing — the
+    /// slice is not claimed. Ungated escrows take the plain
+    /// path with the account wiring byte-identical to before —
+    /// only the rate oracle at `remaining_accounts[0]`. No new
+    /// instruction: the gate is a check inside this handler,
+    /// not a lifecycle move, so the IDL instruction count and
+    /// the `MilestonePartiallyClaimed` event kind are unchanged.
     pub fn release_milestone_partial_with_settlement_rate_oracle(
         ctx: Context<ReleaseMilestonePartialWithSettlementRateOracle>,
         index: u8,
@@ -1404,6 +1430,24 @@ pub mod escrow_vault {
         if !escrow.is_slot_unlock_eligible(slot) {
             return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
         }
+        // AV-582: when a price gate is configured, read the gate
+        // quote first — the gate oracle account is the SECOND
+        // remaining account, fed as the `remaining_accounts[1..]`
+        // slice to `read_oracle_quote` (a missing or short gate
+        // oracle account fails closed with
+        // `PriceGateNotSatisfied`, code 175, before the rate
+        // decode), while the rate oracle stays at
+        // `remaining_accounts[0]` exactly as before. The two
+        // accounts are never the same read: `read_oracle_quote`'s
+        // keeper 16-byte layout would misread a Pyth rate
+        // account's magic header as a price. Ungated escrows keep
+        // the wiring byte-identical to before.
+        let gate_feed = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts.get(1..).unwrap_or(&[]))?;
+            Some(QuoteFeed(quote))
+        } else {
+            None
+        };
         // AV-538: the oracle rate is decoded from the first
         // remaining account — a Pyth price account validated by
         // the AV-193 adapter, or the keeper 16-byte quote layout
@@ -1411,17 +1455,32 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = escrow
-            .release_milestone_partial_with_settlement_rate_oracle(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                index,
-                amount,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-                rate,
-            )
-            .map_err(|e| escrow_error(e))?;
+        let settled = if let Some(feed) = &gate_feed {
+            escrow
+                .release_milestone_partial_with_settlement_rate_oracle_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_milestone_partial_with_settlement_rate_oracle(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    rate,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
         // AV-18: `settled.payout + settled.fee` is the settle-unit gross;
@@ -1498,6 +1557,28 @@ pub mod escrow_vault {
     /// is not a tranche release, so it never emits
     /// `MilestoneReleased` or `Released`) with the settle-unit
     /// gross in `payout + fee`.
+    /// AV-582: when an AV-113 price gate is configured, the
+    /// release routes through
+    /// `Escrow::release_milestone_partial_with_settlement_rate_price_gated`
+    /// (price > plain) and the gate oracle account travels as
+    /// the first remaining account —
+    /// `ctx.remaining_accounts[0]`, a slot this leg previously
+    /// left unused — feeding the quote via `read_oracle_quote`
+    /// (a missing or short gate oracle account fails closed
+    /// with `PriceGateNotSatisfied`, code 175, exactly like the
+    /// gated `release_milestone`), so a price-gated escrow
+    /// cannot be drawn down slice by slice around the market
+    /// condition by switching denomination to the settled
+    /// partial milestone leg the plain
+    /// `release_milestone_partial` routing does not cover. The
+    /// gate runs before the rate gate and the milestone
+    /// attestation block, and a gate failure consumes neither
+    /// attestation nor the slice. Ungated escrows take the
+    /// plain path with the account wiring byte-identical to
+    /// before — no oracle account expected or read. No new
+    /// instruction: the gate is a check inside this handler,
+    /// not a lifecycle move, so the IDL instruction count and
+    /// the `MilestonePartiallyClaimed` event kind are unchanged.
     pub fn release_milestone_partial_with_settlement_rate(
         ctx: Context<ReleaseMilestonePartialWithSettlementRate>,
         index: u8,
@@ -1563,19 +1644,50 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        let settled = escrow
-            .release_milestone_partial_with_settlement_rate(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                index,
-                amount,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                ctx.accounts.payout_to.key().to_bytes(),
-                vault_key.to_bytes(),
-                &milestone_attestation,
-                &rate_attestation,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-582: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated
+        // `release_milestone` (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a price-gated
+        // escrow cannot be drawn down slice by slice around the
+        // market condition by switching denomination to this
+        // settled partial milestone leg. A gate failure consumes
+        // neither attestation nor the slice. Ungated escrows
+        // take the plain path exactly as before.
+        let settled = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_milestone_partial_with_settlement_rate_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    vault_key.to_bytes(),
+                    &milestone_attestation,
+                    &rate_attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_milestone_partial_with_settlement_rate(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    vault_key.to_bytes(),
+                    &milestone_attestation,
+                    &rate_attestation,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
         // AV-18: `settled.payout + settled.fee` is the settle-unit gross;
