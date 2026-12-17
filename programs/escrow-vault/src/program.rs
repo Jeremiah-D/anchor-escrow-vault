@@ -4382,6 +4382,32 @@ pub mod escrow_vault {
     /// `IndexedEscrow::release_payout_split_with_settlement_rate`'s
     /// roster stamp), so indexers read the exact transfer sizes
     /// from the log.
+    /// AV-579: when an AV-113 price gate is configured, the
+    /// table release routes through
+    /// `Escrow::release_payout_split_with_settlement_rate_price_gated`
+    /// (price > plain) and the gate oracle account trails the
+    /// leg accounts — `ctx.remaining_accounts[table.len()]`, the
+    /// AV-578 trailing-oracle convention (not the plain payout
+    /// path's oracle-first wiring, so no leg index shifts) —
+    /// feeding the quote via `read_oracle_quote` on the
+    /// `remaining_accounts[table.len()..]` slice (a missing or
+    /// short gate oracle account fails closed with
+    /// `PriceGateNotSatisfied`, code 175, exactly like the gated
+    /// settled split; more than one trailing account is
+    /// `InvalidPayoutSplit`), so a price-gated escrow cannot fan
+    /// the whole lockup out across the pre-declared table around
+    /// the market condition by switching denomination to the
+    /// settled fixed-table leg the plain `release_payout_split`
+    /// routing does not cover. The gate runs before the AV-525
+    /// rate gate, and a gate failure consumes neither the
+    /// attestation nor any leg. The leg pairing is asserted on
+    /// the leading `table.len()` accounts exactly as on the
+    /// ungated path; ungated escrows take the plain path with
+    /// the account wiring byte-identical to before — no oracle
+    /// account expected or read. No new instruction: the gate is
+    /// a check inside this handler, not a lifecycle move, so the
+    /// IDL instruction count and the `ReleasedSplit` event kind
+    /// are unchanged.
     pub fn release_payout_split_with_settlement_rate(
         ctx: Context<ReleasePayoutSplitWithSettlementRate>,
         settle_mint: Pubkey,
@@ -4403,11 +4429,29 @@ pub mod escrow_vault {
         // immutable destinations, and the settled legs keep its
         // order.
         let table = escrow.payout_split().as_slice();
-        require!(
-            ctx.remaining_accounts.len() == table.len(),
-            ErrorCode::InvalidPayoutSplit
-        );
-        for (account, (recipient, _)) in ctx.remaining_accounts.iter().zip(table.iter()) {
+        // AV-579: a price-gated escrow additionally carries the
+        // gate oracle account trailing the legs, so the gated
+        // wiring accepts exactly one extra account — or none, in
+        // which case `read_oracle_quote` on the empty trailing
+        // slice fails closed below. Ungated escrows keep the
+        // exact-length wiring byte-identical to before.
+        let price_gated = escrow.price_gate().is_some();
+        if price_gated {
+            require!(
+                ctx.remaining_accounts.len() >= table.len()
+                    && ctx.remaining_accounts.len() <= table.len() + 1,
+                ErrorCode::InvalidPayoutSplit
+            );
+        } else {
+            require!(
+                ctx.remaining_accounts.len() == table.len(),
+                ErrorCode::InvalidPayoutSplit
+            );
+        }
+        for (account, (recipient, _)) in ctx.remaining_accounts[..table.len()]
+            .iter()
+            .zip(table.iter())
+        {
             require_keys_eq!(
                 account.key(),
                 Pubkey::new_from_array(*recipient),
@@ -4429,14 +4473,40 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        let settled = escrow
-            .release_payout_split_with_settlement_rate(
-                ctx.accounts.authority.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                &rate_attestation,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-579: when a price gate is configured, route through
+        // the price gate first — the gate oracle account trails
+        // the leg accounts, read with the same
+        // `read_oracle_quote` convention as the gated settled
+        // split (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a price-gated
+        // escrow cannot fan the whole lockup out across the
+        // pre-declared table around the market condition by
+        // switching denomination to this settled fixed-table
+        // leg. A gate failure consumes neither the attestation
+        // nor any leg. Ungated escrows take the plain path
+        // exactly as before.
+        let settled = if price_gated {
+            let quote = read_oracle_quote(&ctx.remaining_accounts[table.len()..])?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_payout_split_with_settlement_rate_price_gated(
+                    ctx.accounts.authority.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &rate_attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_payout_split_with_settlement_rate(
+                    ctx.accounts.authority.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &rate_attestation,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: the settle-unit gross (Σ settle legs + settle
         // fee) rides the `ReleasedSplit` event exactly like the
@@ -4510,6 +4580,36 @@ pub mod escrow_vault {
     /// `IndexedEscrow::release_payout_split_with_settlement_rate_oracle`'s
     /// roster stamp), so indexers read the exact transfer sizes
     /// from the log.
+    /// AV-579: when an AV-113 price gate is configured, the
+    /// table release routes through
+    /// `Escrow::release_payout_split_with_settlement_rate_oracle_price_gated`
+    /// (price > plain) — the rate oracle stays at
+    /// `ctx.remaining_accounts[0]` decoded by
+    /// `read_oracle_settlement_rate` exactly as before, the legs
+    /// keep occupying
+    /// `ctx.remaining_accounts[1..1 + table.len()]`, and the
+    /// gate oracle account trails the legs as
+    /// `ctx.remaining_accounts[1 + table.len()]` feeding the
+    /// quote via `read_oracle_quote` on the
+    /// `remaining_accounts[1 + table.len()..]` slice (a missing
+    /// or short gate oracle account fails closed with
+    /// `PriceGateNotSatisfied`, code 175, before the rate
+    /// decode; more than one trailing account is
+    /// `InvalidPayoutSplit`; the two oracle accounts are never
+    /// the same read, because `read_oracle_quote`'s keeper
+    /// 16-byte layout would misread a Pyth rate account's magic
+    /// header as a price), so a price-gated escrow cannot fan
+    /// the whole lockup out across the pre-declared table around
+    /// the market condition by switching denomination to this
+    /// oracle-rated settled fixed-table leg, which needs no
+    /// attestation at all. The leg pairing is asserted on the
+    /// leg accounts exactly as on the ungated path; ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — only the rate oracle at
+    /// `remaining_accounts[0]` plus the legs. No new
+    /// instruction: the gate is a check inside this handler, not
+    /// a lifecycle move, so the IDL instruction count and the
+    /// `ReleasedSplit` event kind are unchanged.
     pub fn release_payout_split_with_settlement_rate_oracle(
         ctx: Context<ReleasePayoutSplitWithSettlementRateOracle>,
     ) -> Result<(Vec<([u8; 32], u64)>, u64, u64)> {
@@ -4526,17 +4626,57 @@ pub mod escrow_vault {
         // settlement: it is immutable destinations, and the
         // settled legs keep its order.
         let table = escrow.payout_split().as_slice();
-        require!(
-            ctx.remaining_accounts.len() == table.len() + 1,
-            ErrorCode::InvalidPayoutSplit
-        );
-        for (account, (recipient, _)) in ctx.remaining_accounts[1..].iter().zip(table.iter()) {
+        // AV-579: a price-gated escrow additionally carries the
+        // gate oracle account trailing the legs, so the gated
+        // wiring accepts exactly one extra account beyond the
+        // rate oracle plus legs — or none, in which case
+        // `read_oracle_quote` on the empty trailing slice fails
+        // closed below. Ungated escrows keep the exact-length
+        // wiring byte-identical to before.
+        let price_gated = escrow.price_gate().is_some();
+        if price_gated {
+            require!(
+                ctx.remaining_accounts.len() >= table.len() + 1
+                    && ctx.remaining_accounts.len() <= table.len() + 2,
+                ErrorCode::InvalidPayoutSplit
+            );
+        } else {
+            require!(
+                ctx.remaining_accounts.len() == table.len() + 1,
+                ErrorCode::InvalidPayoutSplit
+            );
+        }
+        for (account, (recipient, _)) in ctx.remaining_accounts[1..1 + table.len()]
+            .iter()
+            .zip(table.iter())
+        {
             require_keys_eq!(
                 account.key(),
                 Pubkey::new_from_array(*recipient),
                 ErrorCode::InvalidPayoutSplit
             );
         }
+        // AV-579: when a price gate is configured, read the gate
+        // quote first — the gate oracle account trails the legs,
+        // fed as the `remaining_accounts[1 + table.len()..]`
+        // slice to `read_oracle_quote` (a missing or short gate
+        // oracle account fails closed with
+        // `PriceGateNotSatisfied`, code 175, before the rate
+        // decode), while the rate oracle stays at
+        // `remaining_accounts[0]` and the legs at
+        // `remaining_accounts[1..1 + table.len()]` exactly as
+        // before. The two oracle accounts are never the same
+        // read: `read_oracle_quote`'s keeper 16-byte layout would
+        // misread a Pyth rate account's magic header as a price.
+        // Ungated escrows keep the wiring byte-identical to
+        // before.
+        let gate_feed = if price_gated {
+            let quote =
+                read_oracle_quote(ctx.remaining_accounts.get(1 + table.len()..).unwrap_or(&[]))?;
+            Some(QuoteFeed(quote))
+        } else {
+            None
+        };
         // AV-543: the oracle rate is decoded from the first
         // remaining account — a Pyth price account validated by
         // the AV-193 adapter, or the keeper 16-byte quote layout
@@ -4544,14 +4684,26 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = escrow
-            .release_payout_split_with_settlement_rate_oracle(
-                ctx.accounts.authority.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-                rate,
-            )
-            .map_err(|e| escrow_error(e))?;
+        let settled = if let Some(feed) = &gate_feed {
+            escrow
+                .release_payout_split_with_settlement_rate_oracle_price_gated(
+                    ctx.accounts.authority.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_payout_split_with_settlement_rate_oracle(
+                    ctx.accounts.authority.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    rate,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: the settle-unit gross (Σ settle legs + settle
         // fee) rides the `ReleasedSplit` event exactly like the
