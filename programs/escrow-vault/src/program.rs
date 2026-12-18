@@ -17781,25 +17781,41 @@ pub mod escrow_vault {
     /// protocol fee is charged on the leg's gross remainder.
     /// Returns `(payout, fee)` so the real build can size the leg's
     /// token transfer to the taker and the fee transfer.
-    /// AV-584: when an AV-113 price gate is configured, the
+    /// AV-585: when an AV-128 TWAP gate is configured, the
     /// release routes through
+    /// `Escrow::release_basket_twap_gated` first (twap > price
+    /// > plain) and the gate oracle account travels as the
+    /// first remaining account — `ctx.remaining_accounts[0]`,
+    /// the slot AV-584 claimed for the price gate — feeding
+    /// quote + history via `read_oracle_quote` /
+    /// `read_oracle_history` (history read before the quote, so
+    /// a missing or short gate oracle account or thin history
+    /// fails closed with `TwapGateNotSatisfied`, code 186, not
+    /// the price gate's error; the evaluation slot is read
+    /// from the Clock sysvar, never an instruction param), so
+    /// a TWAP-gated escrow cannot pay out multi-mint assets
+    /// leg by leg around the manipulation-resistant average by
+    /// taking basket shape — a single-point spike cannot
+    /// unlock a leg, and a configured AV-113 single-point gate
+    /// is enforced next inside the same entry point.
+    /// AV-584: when only an AV-113 price gate is configured,
+    /// the release routes through
     /// `Escrow::release_basket_price_gated` (price > plain) and
     /// the gate oracle account travels as the first remaining
-    /// account — `ctx.remaining_accounts[0]`, a slot this leg
-    /// previously left unused — feeding the quote via
-    /// `read_oracle_quote` (a missing or short gate oracle
-    /// account fails closed with `PriceGateNotSatisfied`, code
-    /// 175, exactly like the gated `release`), so a price-gated
-    /// escrow cannot pay out multi-mint assets leg by leg
-    /// around the market condition by taking basket shape. The
-    /// gate runs before the basket presence, leg lookup, quorum
-    /// and timelock chain, and a gate failure consumes nothing
-    /// — no leg settles. Ungated escrows take the plain path
-    /// with the account wiring byte-identical to before — no
-    /// oracle account expected or read. No new instruction: the
-    /// gate is a check inside this handler, not a lifecycle
-    /// move, so the IDL instruction count and the
-    /// `BasketReleased` event kind are unchanged.
+    /// account feeding the quote via `read_oracle_quote` (a
+    /// missing or short gate oracle account fails closed with
+    /// `PriceGateNotSatisfied`, code 175, exactly like the
+    /// gated `release`), so a price-gated escrow cannot pay
+    /// out multi-mint assets leg by leg around the market
+    /// condition by taking basket shape. The gates run before
+    /// the basket presence, leg lookup, quorum and timelock
+    /// chain, and a gate failure consumes nothing — no leg
+    /// settles. Ungated escrows take the plain path with the
+    /// account wiring byte-identical to before — no oracle
+    /// account expected or read. No new instruction: the gates
+    /// are checks inside this handler, not lifecycle moves, so
+    /// the IDL instruction count and the `BasketReleased`
+    /// event kind are unchanged.
     pub fn release_basket(ctx: Context<ReleaseBasket>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -17807,10 +17823,23 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        // AV-584: when a price gate is configured, route through
-        // the price gate first — the gate oracle account is the
-        // first remaining account (this leg previously took no
-        // remaining account), read with the same
+        // AV-585: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_quote` / `read_oracle_history` convention
+        // as the gated `release` (history before quote, so a
+        // missing or short gate oracle account or thin history
+        // fails closed with `TwapGateNotSatisfied`, code 186,
+        // not the price gate's error), and the evaluation slot
+        // comes from the Clock sysvar — never an instruction
+        // param, so the initializer cannot pick a friendlier
+        // window. The twap-gated entry point also enforces the
+        // AV-113 single-point gate when both are configured, so
+        // the TWAP gate takes precedence in routing. A gate
+        // failure settles no leg.
+        // AV-584: when only a price gate is configured, route
+        // through the price gate — the gate oracle account is
+        // the first remaining account, read with the same
         // `read_oracle_quote` convention as the gated `release`
         // (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so a price-gated
@@ -17818,7 +17847,21 @@ pub mod escrow_vault {
         // around the market condition by taking basket shape. A
         // gate failure settles no leg. Ungated escrows take the
         // plain path exactly as before.
-        let (payout, fee) = if escrow.price_gate().is_some() {
+        let (payout, fee) = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .release_basket_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
@@ -17983,24 +18026,41 @@ pub mod escrow_vault {
     /// protocol fee — so the real build can size the per-mint
     /// transfers (the per-leg `(mint, payout_to, net)` table comes
     /// from the state machine's `BasketSettlement`).
-    /// AV-584: when an AV-113 price gate is configured, the
+    /// AV-585: when an AV-128 TWAP gate is configured, the
     /// release routes through
+    /// `Escrow::release_basket_all_twap_gated` first (twap >
+    /// price > plain) and the gate oracle account travels as
+    /// the first remaining account —
+    /// `ctx.remaining_accounts[0]`, the slot AV-584 claimed
+    /// for the price gate — feeding quote + history via
+    /// `read_oracle_quote` / `read_oracle_history` (history
+    /// read before the quote, so a missing or short gate
+    /// oracle account or thin history fails closed with
+    /// `TwapGateNotSatisfied`, code 186, not the price gate's
+    /// error; the evaluation slot is read from the Clock
+    /// sysvar, never an instruction param), so a TWAP-gated
+    /// escrow cannot settle its whole multi-mint table in one
+    /// transition around the manipulation-resistant average by
+    /// taking basket shape — a single-point spike cannot
+    /// unlock the table, and a configured AV-113 single-point
+    /// gate is enforced next inside the same entry point.
+    /// AV-584: when only an AV-113 price gate is configured,
+    /// the release routes through
     /// `Escrow::release_basket_all_price_gated` (price > plain)
     /// and the gate oracle account travels as the first
-    /// remaining account — `ctx.remaining_accounts[0]`, a slot
-    /// this leg previously left unused — feeding the quote via
+    /// remaining account feeding the quote via
     /// `read_oracle_quote` (a missing or short gate oracle
     /// account fails closed with `PriceGateNotSatisfied`, code
     /// 175, exactly like the gated `release`), so a price-gated
     /// escrow cannot settle its whole multi-mint table in one
     /// transition around the market condition by taking basket
-    /// shape. The gate runs before the basket presence, payout
+    /// shape. The gates run before the basket presence, payout
     /// pin, quorum and timelock chain, and a gate failure
     /// consumes nothing — no leg settles. Ungated escrows take
     /// the plain path with the account wiring byte-identical to
     /// before — no oracle account expected or read. No new
-    /// instruction: the gate is a check inside this handler,
-    /// not a lifecycle move, so the IDL instruction count and
+    /// instruction: the gates are checks inside this handler,
+    /// not lifecycle moves, so the IDL instruction count and
     /// the `BasketReleased` event kind are unchanged.
     pub fn release_basket_all(
         ctx: Context<ReleaseBasketAll>,
@@ -18012,10 +18072,23 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        // AV-584: when a price gate is configured, route through
-        // the price gate first — the gate oracle account is the
-        // first remaining account (this leg previously took no
-        // remaining account), read with the same
+        // AV-585: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_quote` / `read_oracle_history` convention
+        // as the gated `release` (history before quote, so a
+        // missing or short gate oracle account or thin history
+        // fails closed with `TwapGateNotSatisfied`, code 186,
+        // not the price gate's error), and the evaluation slot
+        // comes from the Clock sysvar — never an instruction
+        // param, so the initializer cannot pick a friendlier
+        // window. The twap-gated entry point also enforces the
+        // AV-113 single-point gate when both are configured, so
+        // the TWAP gate takes precedence in routing. A gate
+        // failure settles no leg.
+        // AV-584: when only a price gate is configured, route
+        // through the price gate — the gate oracle account is
+        // the first remaining account, read with the same
         // `read_oracle_quote` convention as the gated `release`
         // (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so a price-gated
@@ -18023,7 +18096,21 @@ pub mod escrow_vault {
         // transition around the market condition by taking
         // basket shape. A gate failure settles no leg. Ungated
         // escrows take the plain path exactly as before.
-        let settlement = if escrow.price_gate().is_some() {
+        let settlement = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .release_basket_all_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    payout_to.to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow

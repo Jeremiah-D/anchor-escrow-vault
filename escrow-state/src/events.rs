@@ -11213,6 +11213,55 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Settle one basket leg to the taker through the AV-128
+    /// TWAP price gate (mirrors
+    /// [`Escrow::release_basket_twap_gated`], AV-585). Emits
+    /// `BasketReleased` (`from == Funded`, `to == Funded` while
+    /// legs remain, `to == Released` on the last leg) exactly
+    /// like [`IndexedEscrow::release_basket`] — the gates are
+    /// checks, not lifecycle moves, so no new event kind; `now`
+    /// doubles as the event's `at` and the gates' staleness
+    /// clock, `now_slot` ends the TWAP window. Amounts follow
+    /// the `Released` shape (`payout` = the leg's gross
+    /// remainder, `fee` = the AV-17 protocol fee on the leg).
+    /// Returns the `(payout, fee)` split so the caller can size
+    /// the token transfer. A gate failure emits nothing and
+    /// moves nothing, exactly like a failed plain leg release.
+    ///
+    /// [`Escrow::release_basket_twap_gated`]: super::Escrow::release_basket_twap_gated
+    pub fn release_basket_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected` (`now` doubles as the event's `at`).
+        let result = self
+            .inner
+            .release_basket_twap_gated(authority, now, now_slot, mint, feed);
+        let (payout, fee) = self.map_reentrant(result, now)?;
+        let to = self.inner.state();
+        // `payout + fee == gross` by construction; it cannot overflow
+        // u64 addition.
+        self.push_event(
+            EscrowEventKind::BasketReleased,
+            from,
+            to,
+            EventAmounts::payout(payout + fee, fee),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee))
+    }
+
     /// Refund one basket leg to the escrow's refund recipient (mirrors
     /// [`Escrow::cancel_basket`], AV-95b). Emits `BasketCancelled`
     /// (`from == Funded`, `to == Funded` while legs remain, `to ==
@@ -11354,6 +11403,54 @@ impl IndexedEscrow {
         let result = self
             .inner
             .release_basket_all_price_gated(authority, now, payout_to, feed);
+        let settlement = self.map_reentrant(result, now)?;
+        let to = self.inner.state();
+        self.push_event(
+            EscrowEventKind::BasketReleased,
+            from,
+            to,
+            EventAmounts::payout(settlement.total_gross(), settlement.fee),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok(settlement)
+    }
+
+    /// Release every unsettled basket leg atomically to
+    /// `payout_to` through the AV-128 TWAP price gate (mirrors
+    /// [`Escrow::release_basket_all_twap_gated`], AV-585).
+    /// Emits a single `BasketReleased` (`from == Funded`, `to
+    /// == Released`) with the Σ amounts (`payout` = Σ leg
+    /// gross, `fee` = Σ protocol fee) exactly like
+    /// [`IndexedEscrow::release_basket_all`] — the gates are
+    /// checks, not lifecycle moves, so no new event kind, and
+    /// the event-sourced fold (AV-94) books it bit-identically
+    /// to the per-leg event sequence it replaces; `now` doubles
+    /// as the event's `at` and the gates' staleness clock,
+    /// `now_slot` ends the TWAP window. Returns the
+    /// [`BasketSettlement`] so the caller can size the per-mint
+    /// transfers. A gate failure emits nothing and moves
+    /// nothing, exactly like a failed plain all-legs release.
+    ///
+    /// [`Escrow::release_basket_all_twap_gated`]: super::Escrow::release_basket_all_twap_gated
+    pub fn release_basket_all_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        payout_to: [u8; 32],
+        feed: &dyn PriceFeed,
+    ) -> Result<BasketSettlement, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected` (`now` doubles as the event's `at`).
+        let result = self
+            .inner
+            .release_basket_all_twap_gated(authority, now, now_slot, payout_to, feed);
         let settlement = self.map_reentrant(result, now)?;
         let to = self.inner.state();
         self.push_event(
