@@ -13405,6 +13405,76 @@ impl IndexedEscrow {
     }
 
     /// Claim the vested-but-unreleased portion in the settlement
+    /// mint at a dual-signed rate, through the AV-128 TWAP price gate
+    /// (mirrors [`Escrow::claim_with_settlement_rate_twap_gated`], AV-587). Emits `Claimed`
+    /// with the settle-unit gross exactly like the plain settled
+    /// claim; a partial claim carries `from == to == Funded`,
+    /// the closing one `to == Released`. A gate failure (TWAP
+    /// first, then the single-point price gate when configured)
+    /// emits nothing and consumes nothing. `at` is both the
+    /// event timestamp and the state machine's `now` (AV-27
+    /// timelock and gate staleness see the same clock);
+    /// `now_slot` is the TWAP window's evaluation slot.
+    ///
+    /// [`Escrow::claim_with_settlement_rate_twap_gated`]: super::Escrow::claim_with_settlement_rate_twap_gated
+    pub fn claim_with_settlement_rate_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.claim_with_settlement_rate_twap_gated(
+            authority,
+            at,
+            now_slot,
+            mint,
+            payout_to,
+            attestation,
+            feed,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Claimed` event exactly
+        // like the plain settled claim's, saturating rather than
+        // wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross claimed amount — in
+        // settle units here, like the event above.
+        self.stamp_memo(MemoTransition::Claim, gross);
+        Ok(settled)
+    }
+
+    /// Claim the vested-but-unreleased portion in the settlement
     /// mint at a live on-chain oracle rate (mirrors
     /// [`Escrow::claim_with_settlement_rate_oracle`], AV-533 —
     /// the program side of the oracle-rated settled claim: the
@@ -13524,6 +13594,76 @@ impl IndexedEscrow {
         let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
         let result = self.inner.claim_with_settlement_rate_oracle_price_gated(
             authority, at, mint, payout_to, rate, feed,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Claimed` event exactly
+        // like the plain settled claim's, saturating rather than
+        // wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross claimed amount — in
+        // settle units here, like the event above.
+        self.stamp_memo(MemoTransition::Claim, gross);
+        Ok(settled)
+    }
+
+    /// Claim the vested-but-unreleased portion in the settlement
+    /// mint at a live on-chain oracle rate, through the AV-128 TWAP price gate
+    /// (mirrors [`Escrow::claim_with_settlement_rate_oracle_twap_gated`], AV-587). Emits `Claimed`
+    /// with the settle-unit gross exactly like the plain settled
+    /// claim; a partial claim carries `from == to == Funded`,
+    /// the closing one `to == Released`. A gate failure (TWAP
+    /// first, then the single-point price gate when configured)
+    /// emits nothing and consumes nothing. `at` is both the
+    /// event timestamp and the state machine's `now` (AV-27
+    /// timelock and gate staleness see the same clock);
+    /// `now_slot` is the TWAP window's evaluation slot.
+    ///
+    /// [`Escrow::claim_with_settlement_rate_oracle_twap_gated`]: super::Escrow::claim_with_settlement_rate_oracle_twap_gated
+    pub fn claim_with_settlement_rate_oracle_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: crate::SettlementRate,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.claim_with_settlement_rate_oracle_twap_gated(
+            authority,
+            at,
+            now_slot,
+            mint,
+            payout_to,
+            rate,
+            feed,
         );
         let settled = match result {
             Ok(v) => v,
