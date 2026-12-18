@@ -17781,6 +17781,25 @@ pub mod escrow_vault {
     /// protocol fee is charged on the leg's gross remainder.
     /// Returns `(payout, fee)` so the real build can size the leg's
     /// token transfer to the taker and the fee transfer.
+    /// AV-584: when an AV-113 price gate is configured, the
+    /// release routes through
+    /// `Escrow::release_basket_price_gated` (price > plain) and
+    /// the gate oracle account travels as the first remaining
+    /// account — `ctx.remaining_accounts[0]`, a slot this leg
+    /// previously left unused — feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, exactly like the gated `release`), so a price-gated
+    /// escrow cannot pay out multi-mint assets leg by leg
+    /// around the market condition by taking basket shape. The
+    /// gate runs before the basket presence, leg lookup, quorum
+    /// and timelock chain, and a gate failure consumes nothing
+    /// — no leg settles. Ungated escrows take the plain path
+    /// with the account wiring byte-identical to before — no
+    /// oracle account expected or read. No new instruction: the
+    /// gate is a check inside this handler, not a lifecycle
+    /// move, so the IDL instruction count and the
+    /// `BasketReleased` event kind are unchanged.
     pub fn release_basket(ctx: Context<ReleaseBasket>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -17788,13 +17807,37 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        let (payout, fee) = escrow
-            .release_basket(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                vault_token_mint(&ctx.accounts.vault_token_account),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-584: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated `release`
+        // (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a price-gated
+        // escrow cannot pay out multi-mint assets leg by leg
+        // around the market condition by taking basket shape. A
+        // gate failure settles no leg. Ungated escrows take the
+        // plain path exactly as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_basket_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_basket(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`)
         // — the real build transfers the leg's net payout to the
@@ -17940,6 +17983,25 @@ pub mod escrow_vault {
     /// protocol fee — so the real build can size the per-mint
     /// transfers (the per-leg `(mint, payout_to, net)` table comes
     /// from the state machine's `BasketSettlement`).
+    /// AV-584: when an AV-113 price gate is configured, the
+    /// release routes through
+    /// `Escrow::release_basket_all_price_gated` (price > plain)
+    /// and the gate oracle account travels as the first
+    /// remaining account — `ctx.remaining_accounts[0]`, a slot
+    /// this leg previously left unused — feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, exactly like the gated `release`), so a price-gated
+    /// escrow cannot settle its whole multi-mint table in one
+    /// transition around the market condition by taking basket
+    /// shape. The gate runs before the basket presence, payout
+    /// pin, quorum and timelock chain, and a gate failure
+    /// consumes nothing — no leg settles. Ungated escrows take
+    /// the plain path with the account wiring byte-identical to
+    /// before — no oracle account expected or read. No new
+    /// instruction: the gate is a check inside this handler,
+    /// not a lifecycle move, so the IDL instruction count and
+    /// the `BasketReleased` event kind are unchanged.
     pub fn release_basket_all(
         ctx: Context<ReleaseBasketAll>,
         payout_to: Pubkey,
@@ -17950,13 +18012,37 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        let settlement = escrow
-            .release_basket_all(
-                ctx.accounts.initializer.key().to_bytes(),
-                now,
-                payout_to.to_bytes(),
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-584: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated `release`
+        // (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a price-gated
+        // escrow cannot settle its whole multi-mint table in one
+        // transition around the market condition by taking
+        // basket shape. A gate failure settles no leg. Ungated
+        // escrows take the plain path exactly as before.
+        let settlement = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_basket_all_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    payout_to.to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_basket_all(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    payout_to.to_bytes(),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`)
         // — the real build transfers each leg's net payout to

@@ -48458,7 +48458,7 @@ pub(crate) mod anchor_idl_tests {
             name: "release_basket",
             params: &[],
             method: "Escrow::release_basket",
-            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); mint <- the leg's SPL token account mint (accounts.vault_token_account — the real build reads the token account's mint; a mint outside the leg table is InvalidBasket, code 152 — there is no single bound mint on a basket escrow, and None never matches a leg); the check order mirrors `release`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> leg lookup -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on the leg's gross remainder (u128 math, no overflow) after every gate passes; the leg's `released` counter accumulates the gross and the escrow-level `released` accumulates the Σ (a re-settled leg is AmountMismatch — single-leg no-over-release); the last settled leg moves Funded -> Released; the payout goes to the taker (always AV-49-allowed); returns (payout, fee) — the leg's net taker payout and fee — so the real build can size the token transfer; emits the BasketReleased indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the leg's gross remainder, fee = the protocol fee)",
+            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); mint <- the leg's SPL token account mint (accounts.vault_token_account — the real build reads the token account's mint; a mint outside the leg table is InvalidBasket, code 152 — there is no single bound mint on a basket escrow, and None never matches a leg); the check order mirrors `release`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> leg lookup -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on the leg's gross remainder (u128 math, no overflow) after every gate passes; the leg's `released` counter accumulates the gross and the escrow-level `released` accumulates the Σ (a re-settled leg is AmountMismatch — single-leg no-over-release); the last settled leg moves Funded -> Released; the payout goes to the taker (always AV-49-allowed); returns (payout, fee) — the leg's net taker payout and fee — so the real build can size the token transfer; emits the BasketReleased indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the leg's gross remainder, fee = the protocol fee); AV-584: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_basket_price_gated (price > plain routing priority) — the price gate runs first, before the basket presence, leg lookup, quorum and timelock chain (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the same leg once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot pay out multi-mint assets leg by leg around the market condition by taking basket shape; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_basket path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the BasketReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-95b: refund one basket leg to the escrow's refund
@@ -48488,7 +48488,7 @@ pub(crate) mod anchor_idl_tests {
             name: "release_basket_all",
             params: &[("payout_to", "Pubkey", "instruction param")],
             method: "Escrow::release_basket_all",
-            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); payout_to <- param (Pubkey; the single destination every leg pays — checked against the AV-49 payout policy, PayoutNotAllowlisted, code 127, on a denied destination; one destination means one check *is* the per-leg application); the check order mirrors `release_basket`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> payout pin -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on each leg's remainder independently (floored per leg — no dust carried across legs); atomic — every gate and every leg's fee math runs before any mutation, so any leg failure rolls the whole settlement back; legs with a zero remainder are skipped (AmountMismatch when none); each settled leg's `released` accumulates its gross remainder and the escrow-level `released` accumulates the Σ; Funded -> Released; returns the BasketSettlement (per-leg (mint, payout_to, net) in leg-table order + Σ fee) so the real build can size the per-mint transfers; emits one BasketReleased indexer event with Σ amounts (from == Funded, to == Released; payout = Σ leg gross, fee = Σ protocol fee — the event-sourced fold books it bit-identically to the per-leg event sequence)",
+            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); payout_to <- param (Pubkey; the single destination every leg pays — checked against the AV-49 payout policy, PayoutNotAllowlisted, code 127, on a denied destination; one destination means one check *is* the per-leg application); the check order mirrors `release_basket`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> payout pin -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on each leg's remainder independently (floored per leg — no dust carried across legs); atomic — every gate and every leg's fee math runs before any mutation, so any leg failure rolls the whole settlement back; legs with a zero remainder are skipped (AmountMismatch when none); each settled leg's `released` accumulates its gross remainder and the escrow-level `released` accumulates the Σ; Funded -> Released; returns the BasketSettlement (per-leg (mint, payout_to, net) in leg-table order + Σ fee) so the real build can size the per-mint transfers; emits one BasketReleased indexer event with Σ amounts (from == Funded, to == Released; payout = Σ leg gross, fee = Σ protocol fee — the event-sourced fold books it bit-identically to the per-leg event sequence); AV-584: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_basket_all_price_gated (price > plain routing priority) — the price gate runs first, before the basket presence, payout pin, quorum and timelock chain (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the whole table once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot settle its whole multi-mint table in one transition around the market condition by taking basket shape; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_basket_all path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the BasketReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-95c: refund every unsettled basket leg atomically to
@@ -124423,6 +124423,54 @@ let fee = self.charge_protocol_fee(gross)?;
         Ok((taker_payout, fee))
     }
 
+    /// Settle one basket leg to the taker through the AV-113
+    /// oracle price gate (AV-584; mirrors
+    /// [`Escrow::release_basket`], AV-95b). The price gate is
+    /// evaluated *first*, before [`Escrow::release_basket`]'s own
+    /// guard chain — same gate-first ordering and rationale as
+    /// [`Escrow::release_price_gated`]: the oracle quote is the
+    /// most failure-prone external input, and the gate's
+    /// existence is already public in the vault account bytes,
+    /// so an unsatisfied gate answers
+    /// [`EscrowError::PriceGateNotSatisfied`] even when the
+    /// caller is not the initializer, the escrow carries no
+    /// basket, or the mint is outside the leg table. A gate
+    /// failure consumes nothing — every leg's `released`
+    /// counter, the escrow-level `released` and `fees_paid`
+    /// stay untouched and the state does not move, so the
+    /// initializer can retry the same leg once the market
+    /// condition holds; without this entry point a price-gated
+    /// escrow could pay out multi-mint assets leg by leg
+    /// (through the final leg, moving `Funded -> Released`)
+    /// around the market condition simply by taking basket
+    /// shape, the plain release family's last ungated face.
+    /// The gate is an escrow-level condition, not per-leg
+    /// pricing, so it composes with the basket unchanged: once
+    /// the gate passes, the full AV-95b check order applies
+    /// (pause, reentrancy, authority, basket presence, `Funded`,
+    /// leg lookup, quorum, timelock) and the per-leg fee math
+    /// is exactly the plain leg's. With no gate configured this
+    /// is exactly `release_basket` (the `require_price_gate`
+    /// no-op) — the Anchor `release_basket` handler routes here
+    /// only when `price_gate` is `Some`, feeding the gate
+    /// oracle account's quote through `remaining_accounts[0]`
+    /// (that leg previously took no remaining account).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::BasketReleased`](crate::EscrowEventKind::BasketReleased)
+    /// per settled leg exactly like a plain basket release —
+    /// the gate is a check, not a lifecycle move.
+    pub fn release_basket_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_basket(authority, now, mint)
+    }
+
     /// Refund one basket leg to the escrow's refund recipient (AV-95b):
     /// `Funded -> Funded`, or `Funded -> Cancelled` when the leg
     /// settled here is the last unsettled one. The basket twin of
@@ -124747,6 +124795,52 @@ let fee = self.charge_protocol_fee(gross)?;
             fee: total_fee,
             penalty: 0,
         })
+    }
+
+    /// Release every unsettled basket leg atomically to
+    /// `payout_to` through the AV-113 oracle price gate
+    /// (AV-584; mirrors [`Escrow::release_basket_all`],
+    /// AV-95c). The price gate is evaluated *first*, before
+    /// [`Escrow::release_basket_all`]'s own guard chain — same
+    /// gate-first ordering and rationale as
+    /// [`Escrow::release_basket_price_gated`]: an unsatisfied
+    /// gate answers [`EscrowError::PriceGateNotSatisfied`] even
+    /// when the caller is not the initializer, the escrow
+    /// carries no basket, or `payout_to` is not allowlisted. A
+    /// gate failure consumes nothing — every leg's `released`
+    /// counter, the escrow-level `released` and `fees_paid`
+    /// stay untouched and the state does not move, so the
+    /// initializer can retry the whole table once the market
+    /// condition holds; without this entry point a price-gated
+    /// escrow could settle its whole multi-mint table in one
+    /// transition (`Funded -> Released`) around the market
+    /// condition simply by taking basket shape. The gate is an
+    /// escrow-level condition, not per-leg pricing, so it
+    /// composes with the basket unchanged: once the gate
+    /// passes, the full AV-95c check order applies (pause,
+    /// reentrancy, authority, basket presence, `Funded`, the
+    /// AV-49 payout pin, quorum, timelock) and the per-leg fee
+    /// math — floored per leg, Σ exact — is exactly the plain
+    /// all-legs release's. With no gate configured this is
+    /// exactly `release_basket_all` (the `require_price_gate`
+    /// no-op) — the Anchor `release_basket_all` handler routes
+    /// here only when `price_gate` is `Some`, feeding the gate
+    /// oracle account's quote through `remaining_accounts[0]`
+    /// (that leg previously took no remaining account).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// one [`EscrowEventKind::BasketReleased`](crate::EscrowEventKind::BasketReleased)
+    /// with Σ amounts exactly like a plain all-legs basket
+    /// release — the gate is a check, not a lifecycle move.
+    pub fn release_basket_all_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        payout_to: [u8; 32],
+        feed: &dyn PriceFeed,
+    ) -> Result<BasketSettlement, EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_basket_all(authority, now, payout_to)
     }
 
     /// Refund every unsettled basket leg to the escrow's refund
@@ -125942,6 +126036,372 @@ mod basket_atomic_tests {
             e.cancel_basket_all(ALICE, 0),
             Err(EscrowError::InvalidStateTransition)
         );
+    }
+}
+
+// ---------- AV-584: basket release through the price gate ----------
+//
+// `release_basket_price_gated` / `release_basket_all_price_gated`
+// close the plain release family's last ungated face: a
+// price-gated escrow in basket shape must not pay out multi-mint
+// assets leg by leg or settle the whole table at once around the
+// AV-113 market condition. Fixture: two 105-unit legs at 1000 bps
+// protocol fee (per-leg floor fee 10, Σ fee 20 — a Σ-based charge
+// would floor 21), AV-113 floor gate at 100_000 with a 60s
+// staleness bound.
+#[cfg(test)]
+mod basket_price_gate_tests {
+    use super::*;
+    use crate::{EscrowEventKind, IndexedEscrow};
+
+    const ALICE: [u8; 32] = [0xAA; 32]; // initializer
+    const BOB: [u8; 32] = [0xBB; 32]; // taker
+    const MALLORY: [u8; 32] = [0xCC; 32]; // stranger
+    const MINT_A: [u8; 32] = [0xA1; 32];
+    const MINT_B: [u8; 32] = [0xB2; 32];
+    const EXPIRES_AT: u64 = 1_800_000_000;
+    const NOW: u64 = 1_700_000_000;
+
+    fn gate() -> PriceGate {
+        PriceGate {
+            direction: PriceDirection::AtOrAbove,
+            target: 100_000,
+            max_staleness_secs: 60,
+        }
+    }
+
+    fn basket_escrow(gated: bool) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, 999, EXPIRES_AT)
+            .unwrap()
+            .with_basket(&[(MINT_A, 105), (MINT_B, 105)])
+            .unwrap()
+            .with_protocol_fee(1_000)
+            .unwrap();
+        if gated {
+            e = e.with_price_gate(gate()).unwrap();
+        }
+        e.fund(ALICE, NOW).unwrap();
+        e
+    }
+
+    fn assert_untouched(e: &Escrow) {
+        let basket = e.basket().expect("basket present");
+        assert!(basket.as_slice().iter().all(|l| l.released == 0));
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn basket_price_gate_single_leg_passes_and_final_leg_releases() {
+        let mut e = basket_escrow(true);
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        // 10% floored on the 105 leg: fee 10, payout 95.
+        let (payout, fee) = e
+            .release_basket_price_gated(ALICE, NOW, Some(MINT_A), &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.basket().unwrap().as_slice()[0].released, 105);
+        assert_eq!(e.basket().unwrap().as_slice()[1].released, 0);
+        assert_eq!(e.released_amount(), 105);
+        assert_eq!(e.fees_paid(), 10);
+        // The final leg through the gate moves Funded -> Released.
+        let (payout, fee) = e
+            .release_basket_price_gated(ALICE, NOW, Some(MINT_B), &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 210);
+        assert_eq!(e.fees_paid(), 20);
+    }
+
+    #[test]
+    fn basket_price_gate_all_passes_and_settles_exactly() {
+        let mut e = basket_escrow(true);
+        let feed = StaticPriceFeed::new(100_000, NOW);
+        let s = e
+            .release_basket_all_price_gated(ALICE, NOW, BOB, &feed)
+            .unwrap();
+        assert_eq!(s.len, 2);
+        // Fee floored per leg: Σ 20, not floor(210 * 10%) = 21.
+        assert_eq!(s.fee, 20);
+        assert_eq!(s.as_slice()[0].mint, MINT_A);
+        assert_eq!(s.as_slice()[0].net_amount, 95);
+        assert_eq!(s.as_slice()[1].mint, MINT_B);
+        assert_eq!(s.as_slice()[1].net_amount, 95);
+        assert_eq!(s.total_net(), 190);
+        assert_eq!(s.total_gross(), 210);
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 210);
+        assert_eq!(e.fees_paid(), 20);
+    }
+
+    #[test]
+    fn basket_price_gate_single_failure_consumes_nothing_and_retries() {
+        let mut e = basket_escrow(true);
+        let low = StaticPriceFeed::new(99_999, NOW);
+        assert_eq!(
+            e.release_basket_price_gated(ALICE, NOW, Some(MINT_A), &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_untouched(&e);
+        // Retryable once the market condition holds.
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        let (payout, fee) = e
+            .release_basket_price_gated(ALICE, NOW, Some(MINT_A), &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+    }
+
+    #[test]
+    fn basket_price_gate_all_failure_consumes_nothing_and_retries() {
+        let mut e = basket_escrow(true);
+        let low = StaticPriceFeed::new(99_999, NOW);
+        assert_eq!(
+            e.release_basket_all_price_gated(ALICE, NOW, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_untouched(&e);
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        let s = e
+            .release_basket_all_price_gated(ALICE, NOW, BOB, &feed)
+            .unwrap();
+        assert_eq!(s.fee, 20);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn basket_price_gate_dark_and_stale_refuse() {
+        let dark = StaticPriceFeed::empty();
+        let stale = StaticPriceFeed::new(120_000, NOW - 61);
+        for feed in [&dark, &stale] {
+            let mut e = basket_escrow(true);
+            assert_eq!(
+                e.release_basket_price_gated(ALICE, NOW, Some(MINT_A), feed),
+                Err(EscrowError::PriceGateNotSatisfied)
+            );
+            assert_untouched(&e);
+            let mut e = basket_escrow(true);
+            assert_eq!(
+                e.release_basket_all_price_gated(ALICE, NOW, BOB, feed),
+                Err(EscrowError::PriceGateNotSatisfied)
+            );
+            assert_untouched(&e);
+        }
+    }
+
+    #[test]
+    fn basket_price_gate_runs_before_basket_and_authority() {
+        let low = StaticPriceFeed::new(99_999, NOW);
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        // Stranger + unsatisfied gate: the gate answers first.
+        let mut e = basket_escrow(true);
+        assert_eq!(
+            e.release_basket_price_gated(MALLORY, NOW, Some(MINT_A), &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(
+            e.release_basket_all_price_gated(MALLORY, NOW, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Mint outside the leg table + unsatisfied gate: gate first.
+        assert_eq!(
+            e.release_basket_price_gated(ALICE, NOW, Some([0xFF; 32]), &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_untouched(&e);
+        // Once the gate passes, the plain chain answers as before.
+        assert_eq!(
+            e.release_basket_price_gated(MALLORY, NOW, Some(MINT_A), &feed),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            e.release_basket_price_gated(ALICE, NOW, Some([0xFF; 32]), &feed),
+            Err(EscrowError::InvalidBasket)
+        );
+        // Basket-less gated escrow: gate before InvalidBasket.
+        let mut plain = Escrow::initialize(ALICE, BOB, 210, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(gate())
+            .unwrap();
+        plain.fund(ALICE, NOW).unwrap();
+        assert_eq!(
+            plain.release_basket_price_gated(ALICE, NOW, Some(MINT_A), &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(
+            plain.release_basket_all_price_gated(ALICE, NOW, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(
+            plain.release_basket_price_gated(ALICE, NOW, Some(MINT_A), &feed),
+            Err(EscrowError::InvalidBasket)
+        );
+        assert_eq!(
+            plain.release_basket_all_price_gated(ALICE, NOW, BOB, &feed),
+            Err(EscrowError::InvalidBasket)
+        );
+    }
+
+    #[test]
+    fn basket_price_gate_ungated_degenerates_to_plain() {
+        // No gate configured: even a dark feed is the
+        // require_price_gate no-op on both variants.
+        let dark = StaticPriceFeed::empty();
+        let mut e = basket_escrow(false);
+        let (payout, fee) = e
+            .release_basket_price_gated(ALICE, NOW, Some(MINT_A), &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        let mut e = basket_escrow(false);
+        let s = e
+            .release_basket_all_price_gated(ALICE, NOW, BOB, &dark)
+            .unwrap();
+        assert_eq!(s.fee, 20);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn basket_price_gate_twin_plain_legs_identical() {
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        let mut plain = basket_escrow(false);
+        let plain_legs = plain.release_basket_all(ALICE, NOW, BOB).unwrap();
+        let mut gated = basket_escrow(true);
+        let gated_legs = gated
+            .release_basket_all_price_gated(ALICE, NOW, BOB, &feed)
+            .unwrap();
+        assert_eq!(gated_legs.fee, plain_legs.fee);
+        assert_eq!(gated_legs.total_net(), plain_legs.total_net());
+        assert_eq!(gated_legs.total_gross(), plain_legs.total_gross());
+        assert_eq!(gated.released_amount(), plain.released_amount());
+        assert_eq!(gated.fees_paid(), plain.fees_paid());
+        assert_eq!(gated.state(), plain.state());
+    }
+
+    #[test]
+    fn basket_price_gate_partial_then_all_settles_remainder() {
+        let mut e = basket_escrow(true);
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        e.release_basket_price_gated(ALICE, NOW, Some(MINT_A), &feed)
+            .unwrap();
+        // The gate drops: the all-legs call settles nothing and
+        // the settled leg stays settled.
+        let low = StaticPriceFeed::new(99_999, NOW);
+        assert_eq!(
+            e.release_basket_all_price_gated(ALICE, NOW, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.basket().unwrap().as_slice()[0].released, 105);
+        assert_eq!(e.basket().unwrap().as_slice()[1].released, 0);
+        assert_eq!(e.released_amount(), 105);
+        assert_eq!(e.fees_paid(), 10);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // Gate recovers: only the remainder leg settles.
+        let s = e
+            .release_basket_all_price_gated(ALICE, NOW, BOB, &feed)
+            .unwrap();
+        assert_eq!(s.len, 1);
+        assert_eq!(s.as_slice()[0].mint, MINT_B);
+        assert_eq!(s.fee, 10);
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 210);
+        assert_eq!(e.fees_paid(), 20);
+    }
+
+    #[test]
+    fn basket_price_gate_indexed_mirrors_emit_same_kind() {
+        let low = StaticPriceFeed::new(99_999, NOW);
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        // Single-leg mirror: per-leg BasketReleased, as plain.
+        let mut ix = IndexedEscrow::wrap([0xEE; 32], basket_escrow(true));
+        assert_eq!(
+            ix.release_basket_price_gated(ALICE, NOW, Some(MINT_A), &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let (payout, fee) = ix
+            .release_basket_price_gated(ALICE, NOW, Some(MINT_A), &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::BasketReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 105, "leg gross");
+        assert_eq!(ev.amounts.fee, 10);
+        // All-legs mirror: one Σ BasketReleased, as plain.
+        let mut ix = IndexedEscrow::wrap([0xEE; 32], basket_escrow(true));
+        assert_eq!(
+            ix.release_basket_all_price_gated(ALICE, NOW, BOB, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let s = ix
+            .release_basket_all_price_gated(ALICE, NOW, BOB, &feed)
+            .unwrap();
+        assert_eq!(s.fee, 20);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::BasketReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Released));
+        assert_eq!(ev.amounts.payout, 210, "Σ leg gross");
+        assert_eq!(ev.amounts.fee, 20);
+    }
+
+    #[test]
+    fn basket_price_gate_handler_specs_pinned() {
+        // AV-584: no new instruction — the existing basket
+        // handlers auto-route through the price gate when one
+        // is configured (price > plain), taking the gate oracle
+        // at remaining_accounts[0] (previously unused). A
+        // missing gate oracle fails closed on both legs; the
+        // ungated wiring is unchanged. (The Anchor handlers
+        // themselves need a live Context, so the wiring contract
+        // is pinned here in the instruction specs, the AV-582
+        // handler-test precedent.)
+        let single = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_basket")
+            .expect("INSTRUCTIONS carries release_basket");
+        assert_eq!(single.method, "Escrow::release_basket");
+        assert_eq!(single.params.len(), 0);
+        for phrase in [
+            "AV-584",
+            "release_basket_price_gated",
+            "price > plain",
+            "PriceGateNotSatisfied",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "BasketReleased",
+        ] {
+            assert!(
+                single.input_mapping.contains(phrase),
+                "release_basket input_mapping must mention {phrase}"
+            );
+        }
+        let all = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_basket_all")
+            .expect("INSTRUCTIONS carries release_basket_all");
+        assert_eq!(all.method, "Escrow::release_basket_all");
+        assert_eq!(all.params.len(), 1);
+        for phrase in [
+            "AV-584",
+            "release_basket_all_price_gated",
+            "price > plain",
+            "PriceGateNotSatisfied",
+            "remaining_accounts[0]",
+            "fails closed",
+            "byte-identical",
+            "BasketReleased",
+        ] {
+            assert!(
+                all.input_mapping.contains(phrase),
+                "release_basket_all input_mapping must mention {phrase}"
+            );
+        }
     }
 }
 
