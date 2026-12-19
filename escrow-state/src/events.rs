@@ -6189,6 +6189,68 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release through a signed Ed25519 intent through the AV-113
+    /// oracle price gate (mirrors
+    /// [`Escrow::release_via_intent_price_gated`], AV-594). Emits
+    /// [`EscrowEventKind::ReleaseViaIntent`] exactly like
+    /// [`IndexedEscrow::release_via_intent`] — the gate is a check,
+    /// not a lifecycle move, so no new event kind. A gate failure
+    /// (unsatisfied, stale, or dark feed) emits nothing, moves
+    /// nothing, and does not advance `last_intent_nonce`, so the
+    /// same signed intent retries once the market condition
+    /// holds. `at` doubles as the state machine's `now` (gate
+    /// staleness sees the same clock) and the event timestamp;
+    /// `slot` is the current Solana slot (the clock sysvar
+    /// on-chain, never an instruction param).
+    ///
+    /// [`Escrow::release_via_intent_price_gated`]: crate::Escrow::release_via_intent_price_gated
+    pub fn release_via_intent_price_gated(
+        &mut self,
+        intent: &ReleaseIntent,
+        signature: &[u8; 64],
+        at: u64,
+        slot: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The price gate itself runs before the
+        // signature / nonce / expiry checks and the reentrancy
+        // guard (see `Escrow::release_via_intent_price_gated`); a
+        // gate failure is not a reentrant entry and emits nothing.
+        // AV-133: scheduled auto-recovery before the transition
+        // (the inner method repeats the check idempotently; a
+        // gate failure restores it, so nothing is written).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_via_intent_price_gated(intent, signature, at, slot, mint, feed);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        let initializer = self.inner.initializer();
+        self.push_event(
+            EscrowEventKind::ReleaseViaIntent,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(intent.amount, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(initializer),
+        );
+        Ok((payout, fee))
+    }
+
     /// Revoke outstanding gasless-release intents (mirrors
     /// [`Escrow::revoke_release_intents`]). Emits
     /// `ReleaseIntentsRevoked` only when the watermark actually

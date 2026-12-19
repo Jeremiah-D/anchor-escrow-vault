@@ -13637,6 +13637,13 @@ let fee = self.charge_protocol_fee(net_amount)?;
     ///
     /// Returns `(taker_payout, fee)` exactly like `release`.
     ///
+    /// Note: the AV-113 price gate is not evaluated on this path
+    /// itself — when a price gate is configured the handler routes
+    /// through [`Escrow::release_via_intent_price_gated`] (AV-594),
+    /// evaluating the gate before the signature / nonce / expiry
+    /// checks, so a pre-signed intent cannot pay out around the
+    /// market condition the plain `release` routing enforces.
+    ///
     /// [`ReleaseIntent::canonical_bytes`]: crate::ReleaseIntent::canonical_bytes
     /// [`IndexedEscrow::release_via_intent`]: crate::events::IndexedEscrow::release_via_intent
     pub fn release_via_intent(
@@ -13683,6 +13690,65 @@ let fee = self.charge_protocol_fee(net_amount)?;
             self.last_intent_nonce = intent.nonce;
         }
         result
+    }
+
+    /// Release `intent.amount` authorized by the initializer's
+    /// off-chain Ed25519 intent through the AV-113 oracle price
+    /// gate (AV-594; mirrors [`Escrow::release_via_intent`],
+    /// AV-123). The price gate is evaluated *first*, before the
+    /// pause guard and the intent's own signature / nonce / expiry
+    /// checks — same gate-first ordering and rationale as
+    /// [`Escrow::release_price_gated`]: the oracle quote is the
+    /// most failure-prone external input (a dark or censored feed
+    /// is the common failure), so a stale/missing quote fails fast
+    /// without touching escrow state, and the gate's *existence*
+    /// is already public in the vault account bytes, so a
+    /// pre-signature [`EscrowError::PriceGateNotSatisfied`] leaks
+    /// nothing a relayer could not already see. An unsatisfied,
+    /// stale, or dark gate therefore answers
+    /// `PriceGateNotSatisfied` (code 175) even when the signature
+    /// is forged, the nonce is replayed, or the intent has
+    /// expired. A gate failure consumes nothing — `released` /
+    /// `fees_paid` stay untouched and `last_intent_nonce` does not
+    /// advance, so the same signed intent stays retryable once
+    /// the market condition holds (until its `expiry_slot`): the
+    /// price gate can only be installed while `Uninitialized`, so
+    /// both parties funded knowing the gate and any pre-signed
+    /// intent coexist, and a gate failure delays the payout rather
+    /// than voiding the intent. Without this entry point a
+    /// relayer holding a pre-signed intent could pay out on a
+    /// price-gated escrow whenever the price condition is unmet,
+    /// making the plain `release` gate guard the signed path but
+    /// not the gasless one. Once the gate passes, the full
+    /// [`Escrow::release_via_intent`] check order applies
+    /// unchanged (pause, signature, nonce, expiry, then the entire
+    /// `release` guard chain with the authority pinned to the
+    /// initializer), so the payout, the protocol fee, and the
+    /// nonce advance on success are exactly the plain intent
+    /// release's. With no gate configured this is exactly
+    /// `release_via_intent` (the `require_price_gate` no-op) —
+    /// the Anchor `release_via_intent` handler routes here only
+    /// when `price_gate` is `Some`, feeding the gate oracle
+    /// account's quote through `remaining_accounts[0]` (that leg
+    /// previously took no remaining account). No TWAP variant:
+    /// a TWAP-only escrow's intent release remains ungated by the
+    /// TWAP gate, exactly as before.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleaseViaIntent`](crate::EscrowEventKind::ReleaseViaIntent)
+    /// exactly like a plain intent release — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_via_intent_price_gated(
+        &mut self,
+        intent: &ReleaseIntent,
+        signature: &[u8; 64],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_via_intent(intent, signature, now, now_slot, mint)
     }
 
     /// The highest gasless-release intent nonce consumed so far
@@ -46736,7 +46802,7 @@ pub(crate) mod anchor_idl_tests {
                 ("signature", "Vec<u8>", "the initializer's 64-byte Ed25519 signature over the intent's canonical bytes (ESCROW-RELEASE-v1 domain); must verify against the initializer key (InvalidReleaseIntent otherwise)"),
             ],
             method: "Escrow::release_via_intent",
-            input_mapping: "intent <- the five params (escrow identity <- accounts.vault; the params' escrow binding is the vault account itself); signature <- param (64 bytes); now <- clock sysvar (NOT an instruction param — see module docs); now_slot <- clock sysvar slot (NOT an instruction param — same rule as the AV-27 timelock, so a relayer cannot fast-forward the intent's life); mint <- the vault token account's mint, pinned exactly like release; the program additionally introspects the Instructions sysvar for a present Ed25519 precompile program instruction (the on-chain double-insurance for the state machine's own signature check); check order pause -> signature verify (the authority gate — InvalidReleaseIntent, deliberately not Unauthorized: the relayer is permissionless) -> nonce replay (IntentNonceReused, code 182) -> expiry (IntentExpired, code 183) -> the entire Escrow::release guard chain with the authority pinned to the initializer (every guard that would stop a signed release stops the intent-driven one with the identical code); only a successful release advances last_intent_nonce to intent.nonce (persisted); returns (taker_payout, fee) like release; emits the ReleaseViaIntent indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the initializer, never the relayer)",
+            input_mapping: "intent <- the five params (escrow identity <- accounts.vault; the params' escrow binding is the vault account itself); signature <- param (64 bytes); now <- clock sysvar (NOT an instruction param — see module docs); now_slot <- clock sysvar slot (NOT an instruction param — same rule as the AV-27 timelock, so a relayer cannot fast-forward the intent's life); mint <- the vault token account's mint, pinned exactly like release; the program additionally introspects the Instructions sysvar for a present Ed25519 precompile program instruction (the on-chain double-insurance for the state machine's own signature check); check order pause -> signature verify (the authority gate — InvalidReleaseIntent, deliberately not Unauthorized: the relayer is permissionless) -> nonce replay (IntentNonceReused, code 182) -> expiry (IntentExpired, code 183) -> the entire Escrow::release guard chain with the authority pinned to the initializer (every guard that would stop a signed release stops the intent-driven one with the identical code); only a successful release advances last_intent_nonce to intent.nonce (persisted); returns (taker_payout, fee) like release; emits the ReleaseViaIntent indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the initializer, never the relayer); AV-594: when an AV-113 price gate is configured the handler routes through Escrow::release_via_intent_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for a forged, replayed, or expired intent), so a relayer holding a pre-signed intent cannot pay out around the market condition; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ReleaseViaIntent unchanged); no TWAP variant yet — a TWAP-only escrow's intent release remains ungated by the TWAP gate)",
         },
         InstructionSpec {
             // AV-93: the taker payout split across several recipients
@@ -169504,6 +169570,270 @@ mod release_via_intent_tests {
             e.release_via_intent(&i5, &sign_release_intent(&key, &i5), T0 + 10, SLOT0, None),
             Err(EscrowError::IntentNonceReused)
         );
+    }
+    // AV-594: gasless intent release through the AV-113 price
+    // gate. Fixture: the AV-123 funded escrow (1_000_000 lockup)
+    // plus the AV-113 floor gate at 100_000 (300s staleness) and
+    // 250 bps protocol fee, so a 400_000 intent prices fee 10_000
+    // / payout 390_000 exactly.
+    fn gated_funded() -> (Escrow, SigningKey) {
+        let key = initializer_key();
+        let mut e = Escrow::initialize(key.public_key(), BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(key.public_key(), T0).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, key)
+    }
+
+    #[test]
+    fn intent_price_gate_passes_and_settles_exactly() {
+        let (mut e, key) = gated_funded();
+        let i = intent(1, 400_000);
+        // Exactly at the floor target counts as satisfied
+        // (AtOrAbove).
+        let feed = StaticPriceFeed::new(100_000, T0 + 10);
+        let (payout, fee) = e
+            .release_via_intent_price_gated(
+                &i,
+                &sign_release_intent(&key, &i),
+                T0 + 10,
+                SLOT0,
+                None,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.last_intent_nonce(), 1, "success advances the nonce");
+    }
+
+    #[test]
+    fn intent_price_gate_unsatisfied_refuses_and_retries() {
+        let (mut e, key) = gated_funded();
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // One tick below the floor: the pre-signed intent cannot
+        // pay out around the market condition.
+        let below = StaticPriceFeed::new(99_999, T0 + 10);
+        assert_eq!(
+            e.release_via_intent_price_gated(&i, &sig, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::PriceGateNotSatisfied.code(), 175);
+        assert_eq!(e.last_intent_nonce(), 0, "gate failure consumes no nonce");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same signed intent retries once the condition holds.
+        let feed = StaticPriceFeed::new(120_000, T0 + 20);
+        let (payout, fee) = e
+            .release_via_intent_price_gated(&i, &sig, T0 + 20, SLOT0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_price_gate_dark_and_stale_feeds_refuse() {
+        let (mut e, key) = gated_funded();
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // Dark oracle: no quote is never a passing quote.
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.release_via_intent_price_gated(&i, &sig, T0 + 10, SLOT0, None, &dark),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Stale quote: price satisfies the floor but was observed
+        // 301s ago, past the 300s staleness bound.
+        let stale = StaticPriceFeed::new(120_000, T0 + 10 - 301);
+        assert_eq!(
+            e.release_via_intent_price_gated(&i, &sig, T0 + 10, SLOT0, None, &stale),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.last_intent_nonce(), 0);
+        assert_eq!(e.released_amount(), 0);
+        // A fresh satisfying quote settles the same intent.
+        let feed = StaticPriceFeed::new(120_000, T0 + 10);
+        assert!(e
+            .release_via_intent_price_gated(&i, &sig, T0 + 10, SLOT0, None, &feed)
+            .is_ok());
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_price_gate_runs_before_signature_nonce_and_expiry() {
+        let (mut e, key) = gated_funded();
+        let below = StaticPriceFeed::new(99_999, T0 + 10);
+        let feed = StaticPriceFeed::new(120_000, T0 + 10);
+        // Forged signature under an unsatisfied gate: the gate
+        // answers first, not InvalidReleaseIntent.
+        let i1 = intent(1, 400_000);
+        let mut bad = sign_release_intent(&key, &i1);
+        bad[0] ^= 0xFF;
+        assert_eq!(
+            e.release_via_intent_price_gated(&i1, &bad, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Consume nonce 1 under a satisfied gate, then replay it
+        // under an unsatisfied gate: the gate answers first, not
+        // IntentNonceReused.
+        let sig1 = sign_release_intent(&key, &i1);
+        e.release_via_intent_price_gated(&i1, &sig1, T0 + 10, SLOT0, None, &feed)
+            .unwrap();
+        assert_eq!(
+            e.release_via_intent_price_gated(&i1, &sig1, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Expired intent under an unsatisfied gate: the gate
+        // answers first, not IntentExpired.
+        let expired = ReleaseIntent::new(ESCROW_ID, 100_000, BOB, 2, SLOT0);
+        let sig2 = sign_release_intent(&key, &expired);
+        assert_eq!(
+            e.release_via_intent_price_gated(&expired, &sig2, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Sanity: under a satisfied gate the same three faults
+        // surface with their own codes — the gate-first order
+        // above is ordering, not masking.
+        assert_eq!(
+            e.release_via_intent_price_gated(
+                &intent(3, 100_000),
+                &bad,
+                T0 + 10,
+                SLOT0,
+                None,
+                &feed
+            ),
+            Err(EscrowError::InvalidReleaseIntent)
+        );
+        assert_eq!(
+            e.release_via_intent_price_gated(&i1, &sig1, T0 + 10, SLOT0, None, &feed),
+            Err(EscrowError::IntentNonceReused)
+        );
+        assert_eq!(
+            e.release_via_intent_price_gated(&expired, &sig2, T0 + 10, SLOT0, None, &feed),
+            Err(EscrowError::IntentExpired)
+        );
+        assert_eq!(e.last_intent_nonce(), 1);
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn intent_price_gate_satisfied_still_verifies_signature() {
+        // The gate is a check in front of the intent path, never
+        // a substitute for it: a satisfied gate with a forged
+        // signature is InvalidReleaseIntent and consumes nothing.
+        let (mut e, key) = gated_funded();
+        let i = intent(1, 400_000);
+        let mut bad = sign_release_intent(&key, &i);
+        bad[0] ^= 0xFF;
+        let feed = StaticPriceFeed::new(120_000, T0 + 10);
+        assert_eq!(
+            e.release_via_intent_price_gated(&i, &bad, T0 + 10, SLOT0, None, &feed),
+            Err(EscrowError::InvalidReleaseIntent)
+        );
+        assert_eq!(e.last_intent_nonce(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn intent_price_gate_unconfigured_degenerates_to_plain() {
+        // No gate configured: the gated entry point is exactly
+        // release_via_intent (the require_price_gate no-op) — even
+        // a dark feed cannot block an ungated escrow.
+        let (mut e, key) = funded();
+        assert_eq!(e.price_gate(), None);
+        let i = intent(1, 400_000);
+        let dark = StaticPriceFeed::empty();
+        let (payout, fee) = e
+            .release_via_intent_price_gated(
+                &i,
+                &sign_release_intent(&key, &i),
+                T0 + 10,
+                SLOT0,
+                None,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_price_gate_indexed_mirror_emits_release_via_intent() {
+        let (e, key) = gated_funded();
+        let mut ix = IndexedEscrow::wrap(ESCROW_ID, e);
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // Gate failure emits nothing and consumes no nonce.
+        let below = StaticPriceFeed::new(99_999, T0 + 10);
+        assert_eq!(
+            ix.release_via_intent_price_gated(&i, &sig, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().last_intent_nonce(), 0);
+        // Success emits ReleaseViaIntent, the same kind as the
+        // plain intent release — no new event kind.
+        let feed = StaticPriceFeed::new(120_000, T0 + 10);
+        let (payout, fee) = ix
+            .release_via_intent_price_gated(&i, &sig, T0 + 10, SLOT0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleaseViaIntent);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 10_000);
+        assert_eq!(ix.inner().last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_price_gate_handler_specs_pinned() {
+        // AV-594: no new instruction — the existing
+        // release_via_intent handler auto-routes through the
+        // price gate when one is configured, taking the gate
+        // oracle at remaining_accounts[0] via read_oracle_quote
+        // (missing/short fails closed); the ungated wiring is
+        // byte-identical. (The Anchor handler itself needs a
+        // live Context, so the wiring contract is pinned here in
+        // the instruction spec, the AV-590/AV-593 handler-test
+        // precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_via_intent")
+            .expect("INSTRUCTIONS carries release_via_intent");
+        assert_eq!(spec.method, "Escrow::release_via_intent");
+        for phrase in [
+            "AV-594",
+            "release_via_intent_price_gated",
+            "PriceGateNotSatisfied",
+            "remaining_accounts[0]",
+            "read_oracle_quote",
+            "fails closed",
+            "price gate runs first",
+            "not consumed",
+            "byte-identical",
+            "ReleaseViaIntent",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
     }
 }
 

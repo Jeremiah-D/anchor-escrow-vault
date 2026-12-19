@@ -1871,6 +1871,27 @@ pub mod escrow_vault {
     /// initializer's authorization rides the intent, not the signer
     /// set. Emits `ReleaseViaIntent` with the gross amount and the
     /// fee (actor == the initializer, never the relayer).
+    /// AV-594: when an AV-113 price gate is configured, the
+    /// release routes through
+    /// `Escrow::release_via_intent_price_gated` and the gate oracle
+    /// account travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]`, a slot this leg previously
+    /// took no remaining account — read with the same
+    /// `read_oracle_quote` convention as the gated `release`
+    /// (missing/short gate oracle data is
+    /// `PriceGateNotSatisfied`, code 175), so a relayer holding a
+    /// pre-signed intent cannot pay out around the market
+    /// condition. The gate runs before the signature / nonce /
+    /// expiry checks inside the state machine; a gate failure
+    /// does not advance `last_intent_nonce`, so the same intent
+    /// retries once the condition holds. Ungated escrows take the
+    /// plain path exactly as before, with the account wiring
+    /// byte-identical — no oracle account expected or read. No
+    /// new instruction: the gate is a check inside this handler,
+    /// not a lifecycle move, so the IDL instruction count and the
+    /// `ReleaseViaIntent` event kind are unchanged. (No TWAP
+    /// variant yet: a TWAP-only escrow's intent release remains
+    /// ungated by the TWAP gate.)
     pub fn release_via_intent(
         ctx: Context<ReleaseViaIntent>,
         amount: u64,
@@ -1902,9 +1923,43 @@ pub mod escrow_vault {
         let sig: [u8; 64] = signature
             .try_into()
             .map_err(|_| escrow_error(escrow_state::EscrowError::InvalidReleaseIntent))?;
-        let (payout, fee) = escrow
-            .release_via_intent(&intent, &sig, now, slot, vault_token_mint(&ctx.accounts.vault_token_account))
-            .map_err(|e| escrow_error(e))?;
+        // AV-594: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated `release`
+        // (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a relayer holding
+        // a pre-signed intent cannot pay out around the market
+        // condition. The gate runs before the signature / nonce /
+        // expiry checks inside the state machine; a gate failure
+        // does not advance `last_intent_nonce`, so the same intent
+        // retries once the condition holds. Ungated escrows take
+        // the plain path exactly as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_via_intent_price_gated(
+                    &intent,
+                    &sig,
+                    now,
+                    slot,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_via_intent(
+                    &intent,
+                    &sig,
+                    now,
+                    slot,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) —
         // like `release`, the real build executes the validated plan
