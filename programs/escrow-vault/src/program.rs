@@ -9147,6 +9147,27 @@ pub mod escrow_vault {
     /// checker-approved release moves funds bit-identically to a
     /// direct one. Returns `(taker_payout, fee)` so the real build can
     /// size both transfers.
+    /// AV-595: when an AV-113 price gate is configured, the
+    /// confirm routes through
+    /// `Escrow::confirm_release_price_gated` and the gate oracle
+    /// account travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]`, a slot this leg previously
+    /// took no remaining account — read with the same
+    /// `read_oracle_quote` convention as the gated `release`
+    /// (missing/short gate oracle data is
+    /// `PriceGateNotSatisfied`, code 175), so the sole payout leg
+    /// of a dual-control escrow cannot settle around the market
+    /// condition. The gate runs before the dual-control /
+    /// checker-identity / freshness checks inside the state
+    /// machine; a gate failure leaves the declaration live, so
+    /// the checker retries it once the condition holds. Ungated
+    /// escrows take the plain path exactly as before, with the
+    /// account wiring byte-identical — no oracle account expected
+    /// or read. No new instruction: the gate is a check inside
+    /// this handler, not a lifecycle move, so the IDL instruction
+    /// count and the `DualControlConfirmed` event kind are
+    /// unchanged. (No TWAP variant yet: a TWAP-only escrow's
+    /// confirm remains ungated by the TWAP gate.)
     pub fn confirm_release(ctx: Context<ConfirmRelease>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -9154,9 +9175,30 @@ pub mod escrow_vault {
         // never an instruction param, so the checker cannot
         // fast-forward the declaration's life.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        let (payout, fee) = escrow
-            .confirm_release(ctx.accounts.checker.key().to_bytes(), now)
-            .map_err(|e| escrow_error(e))?;
+        // AV-595: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated `release`
+        // (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so the sole payout
+        // leg of a dual-control escrow cannot settle around the
+        // market condition. The gate runs before the dual-control
+        // / checker-identity / freshness checks inside the state
+        // machine; a gate failure leaves the declaration live, so
+        // the checker retries it once the condition holds.
+        // Ungated escrows take the plain path exactly as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .confirm_release_price_gated(ctx.accounts.checker.key().to_bytes(), now, &feed)
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .confirm_release(ctx.accounts.checker.key().to_bytes(), now)
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) —
         // the transfer instruction bytes are built and validated by

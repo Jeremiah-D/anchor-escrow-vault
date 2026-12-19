@@ -6456,6 +6456,67 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Approve the live dual-control declaration through the
+    /// AV-113 oracle price gate (mirrors
+    /// [`Escrow::confirm_release_price_gated`], AV-595). Emits
+    /// [`EscrowEventKind::DualControlConfirmed`] exactly like
+    /// [`IndexedEscrow::confirm_release`] — the gate is a check,
+    /// not a lifecycle move, so no new event kind. A gate failure
+    /// (unsatisfied, stale, or dark feed) emits nothing, moves
+    /// nothing, and leaves the declaration live, so the checker
+    /// retries the same declaration once the market condition
+    /// holds (unlike an expired declaration, which the plain
+    /// confirm clears). `at` doubles as the state machine's `now`
+    /// (gate staleness sees the same clock) and the event
+    /// timestamp.
+    ///
+    /// [`Escrow::confirm_release_price_gated`]: crate::Escrow::confirm_release_price_gated
+    pub fn confirm_release_price_gated(
+        &mut self,
+        checker: [u8; 32],
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The price gate itself runs before the
+        // dual-control / checker / freshness checks and the
+        // reentrancy guard (see
+        // `Escrow::confirm_release_price_gated`); a gate failure
+        // is not a reentrant entry and emits nothing. AV-133:
+        // scheduled auto-recovery before the transition (the inner
+        // method repeats the check idempotently; a gate failure
+        // restores it, so nothing is written).
+        let intent_amount = self
+            .inner
+            .dual_control_intent()
+            .map(|intent| intent.amount);
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.confirm_release_price_gated(checker, at, feed);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::DualControlConfirmed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(intent_amount.unwrap_or(0), fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(checker),
+        );
+        Ok((payout, fee))
+    }
+
     /// Release through the credential gate (mirrors
     /// [`Escrow::release_with_credential`], AV-523 — the program
     /// side of the AV-212 pure-logic gate). Emits
