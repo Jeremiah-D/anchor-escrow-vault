@@ -9429,15 +9429,39 @@ pub mod escrow_vault {
     /// (the fleet shares a token; `None` on the native-SOL path).
     /// AV-27: the timelock gate reads the Solana clock sysvar — never
     /// an instruction param.
+    /// AV-596: when any leg has an AV-113 price gate configured, the
+    /// batch routes through `Escrow::release_many_price_gated` and
+    /// the gate oracle account travels as the trailing remaining
+    /// account — `ctx.remaining_accounts[legs.len()]`, after the N
+    /// vaults — so `remaining_accounts.len() == legs.len() + 1`,
+    /// read with the same `read_oracle_quote` convention as the
+    /// gated `release` (a missing gate oracle — `len == legs.len()`
+    /// with a gated leg in the batch — or short gate oracle data is
+    /// `PriceGateNotSatisfied`, code 175, fail-closed). One quote
+    /// serves the whole batch, judged leg by leg against each
+    /// leg's own gate in phase 1 before that leg's shadow release;
+    /// any leg's gate failure rejects the whole batch with every
+    /// vault untouched. When no leg is gated the wiring is
+    /// byte-identical to before — `remaining_accounts.len() ==
+    /// legs.len()`, no oracle account expected or read, and a
+    /// trailing extra account is `LegsCountMismatch`. No new
+    /// instruction: the gate is a check inside this handler, not a
+    /// lifecycle move, so the IDL instruction count and the
+    /// per-leg `Released` event kind are unchanged. (No TWAP
+    /// variant yet: a TWAP-only leg's batch release remains
+    /// ungated by the TWAP gate.)
     pub fn release_many(
         ctx: Context<ReleaseMany>,
         legs: Vec<ReleaseLegArg>,
         mint: Option<Pubkey>,
     ) -> Result<()> {
-        // One leg per vault, in vault order — a shape mismatch is the
-        // caller's bug; fail closed before reading any vault.
+        // One leg per vault, in vault order, plus at most one
+        // trailing gate oracle account (AV-596) — any other shape
+        // is the caller's bug; fail closed before reading any
+        // vault.
         require!(
-            ctx.remaining_accounts.len() == legs.len(),
+            ctx.remaining_accounts.len() == legs.len()
+                || ctx.remaining_accounts.len() == legs.len() + 1,
             ErrorCode::LegsCountMismatch
         );
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
@@ -9446,9 +9470,11 @@ pub mod escrow_vault {
         // The real build decodes each remaining account as a Vault
         // (Anchor `Account<Vault>` per index, all `mut`); the skeleton
         // reads them through the same helper shape as `read_escrow`.
-        let mut escrows: Vec<escrow_state::Escrow> =
-            Vec::with_capacity(ctx.remaining_accounts.len());
-        for vault_info in ctx.remaining_accounts.iter() {
+        // Only the first `legs.len()` remaining accounts are vaults;
+        // a trailing account, when present, is the AV-596 gate
+        // oracle, never a vault.
+        let mut escrows: Vec<escrow_state::Escrow> = Vec::with_capacity(legs.len());
+        for vault_info in ctx.remaining_accounts[..legs.len()].iter() {
             escrows.push(read_escrow_info(vault_info));
         }
         let state_legs: Vec<escrow_state::ReleaseLeg> = legs
@@ -9458,14 +9484,42 @@ pub mod escrow_vault {
                 payout_to: l.payout_to.to_bytes(),
             })
             .collect();
-        let _detail = escrow_state::Escrow::release_many(
-            &mut escrows,
-            authority,
-            now,
-            &state_legs,
-            mint_bytes,
-        )
-        .map_err(|e| escrow_error(e))?;
+        // AV-596: when any leg has a price gate configured, route
+        // through the price gate — the gate oracle account is the
+        // trailing remaining account after the N vaults, read with
+        // the same `read_oracle_quote` convention as the gated
+        // `release` (a missing or short gate oracle is
+        // `PriceGateNotSatisfied`, code 175), so a price-gated
+        // vault cannot settle around the market condition by
+        // riding along in a fleet batch. Ungated batches take the
+        // plain path exactly as before, and a trailing extra
+        // account on an ungated batch is a shape mismatch.
+        let _detail = if escrows.iter().any(|e| e.price_gate().is_some()) {
+            let quote = read_oracle_quote(&ctx.remaining_accounts[legs.len()..])?;
+            let feed = QuoteFeed(quote);
+            escrow_state::Escrow::release_many_price_gated(
+                &mut escrows,
+                authority,
+                now,
+                &state_legs,
+                mint_bytes,
+                &feed,
+            )
+            .map_err(|e| escrow_error(e))?
+        } else {
+            require!(
+                ctx.remaining_accounts.len() == legs.len(),
+                ErrorCode::LegsCountMismatch
+            );
+            escrow_state::Escrow::release_many(
+                &mut escrows,
+                authority,
+                now,
+                &state_legs,
+                mint_bytes,
+            )
+            .map_err(|e| escrow_error(e))?
+        };
         // The real build writes each settled escrow back into its vault
         // account, emits one `Released` event per leg in leg order
         // (`from == Funded`, `to == Funded`/`Released`; amounts follow

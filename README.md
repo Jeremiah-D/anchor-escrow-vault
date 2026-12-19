@@ -8053,6 +8053,25 @@ so the event-sourced fold needs no new logic. A failed batch emits
 nothing on any leg: inner state, the event stream, and the seq
 counters all restore bit-identically.
 
+AV-596: when any leg has an AV-113 price gate configured, the handler
+routes through `release_many_price_gated(escrows, authority, now, legs,
+mint, feed)` instead — one quote serves the whole batch, judged leg by
+leg against each leg's own gate (targets and directions may differ;
+ungated legs are a no-op) in phase 1 before that leg's shadow release,
+so a price-gated vault cannot settle around the market condition by
+riding along in a fleet batch. Any leg's gate failure — unsatisfied,
+stale, or dark feed — is `PriceGateNotSatisfied` (code 175) and rejects
+the whole batch with every vault untouched and zero events, so the same
+batch retries once the market condition holds; the gate answers before
+that leg's own release errors (even a stranger authority), while the
+`LegsCountMismatch` shape check still runs first. The gate oracle
+account travels as the trailing remaining account after the N vaults
+(`remaining_accounts.len() == legs.len() + 1`); a missing or short gate
+oracle fails closed with `PriceGateNotSatisfied`. All-ungated batches
+keep the plain wiring byte-identical (`len == legs.len()`; a trailing
+extra account is `LegsCountMismatch`). No new instruction or event
+kind — one `Released` per leg, unchanged; no TWAP variant yet.
+
 Compute units grow linearly with the leg count — each leg runs one
 full `release` guard chain plus settlement writes — so the CU table
 is honest about it instead of pretending one row fits all N: the
