@@ -5739,14 +5739,51 @@ pub mod escrow_vault {
     /// gate not yet lapsed is `DeadmanNotElapsed` (code 169). The
     /// outstanding unsettled interest claim is voided like `cancel`.
     /// Returns the heir's payout so the real build can size the
-    /// transfer.
+    /// transfer. AV-590: when an AV-113 price gate is configured,
+    /// the reclaim routes through
+    /// `Escrow::claim_deadman_price_gated` and the gate oracle
+    /// account travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]`, a slot this leg previously
+    /// left unused — feeding the quote via `read_oracle_quote` (a
+    /// missing or short gate oracle account fails closed with
+    /// `PriceGateNotSatisfied`, code 175, exactly like the gated
+    /// `claim_interest`), so the heir on a price-gated escrow
+    /// cannot pull the entire remainder around the market
+    /// condition once the inactivity window lapses. The gate runs
+    /// before the dead-man's gates; a gate failure spends neither
+    /// the eligibility nor the unsettled interest claim. Ungated
+    /// escrows take the plain path with the account wiring
+    /// byte-identical to before — no oracle account expected or
+    /// read. No new instruction: the gate is a check inside this
+    /// handler, not a lifecycle move, so the IDL instruction
+    /// count and the `DeadmanClaimed` event kind are unchanged.
+    /// (No TWAP variant yet: a TWAP-only escrow's deadman reclaim
+    /// remains ungated by the TWAP gate.)
     pub fn claim_deadman(ctx: Context<ClaimDeadman>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
-        let heir_payout = escrow
-            .claim_deadman(ctx.accounts.heir.key().to_bytes(), now)
-            .map_err(|e| escrow_error(e))?;
+        // AV-590: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated
+        // `claim_interest` (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so the heir cannot
+        // reclaim the whole remainder around the market
+        // condition. Ungated escrows take the plain path exactly
+        // as before.
+        let heir_payout = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .claim_deadman_price_gated(ctx.accounts.heir.key().to_bytes(), now, &feed)
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .claim_deadman(ctx.accounts.heir.key().to_bytes(), now)
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: `now` doubles as the event's `at`; `refund` carries
         // the heir's payout (the Cancelled shape — the heir is the
@@ -5791,15 +5828,32 @@ pub mod escrow_vault {
     /// premature pull is `DeadmanNotElapsed`, whatever the quote
     /// says); the unbound settlement mint is
     /// `SettlementMintNotBound` first inside the rate gate. The
-    /// TWAP/price-gated claim wrappers do not apply here — the
-    /// dual-signed rate IS the price input, so no separate gate
-    /// runs (the AV-528 precedent). Returns `(heir_payout, fee,
+    /// Returns `(heir_payout, fee,
     /// penalty)` — the settle-unit heir payout plus fee and penalty
     /// legs that are always zero on this path (`claim_deadman`
     /// charges no protocol fee and prices no late-delivery penalty
     /// leg). Emits `DeadmanClaimed` (no new event kind) with the
     /// settle-unit payout in the refund leg — the Cancelled shape,
-    /// exactly like `claim_deadman`.
+    /// exactly like `claim_deadman`. AV-590: when an AV-113 price
+    /// gate is configured, the reclaim routes through
+    /// `Escrow::claim_deadman_with_settlement_rate_price_gated`
+    /// and the gate oracle account travels as the first remaining
+    /// account — `ctx.remaining_accounts[0]`, a slot this leg
+    /// previously left unused — feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle account
+    /// fails closed with `PriceGateNotSatisfied`, code 175,
+    /// exactly like the gated `claim_deadman`), so the heir on a
+    /// price-gated escrow cannot reclaim around the market
+    /// condition by switching denomination to the settlement leg.
+    /// The gate runs before the dead-man's gates and the rate
+    /// gate; a gate failure does not consume the attestation and
+    /// spends neither the eligibility nor the unsettled interest
+    /// claim. Ungated escrows take the plain path with the account
+    /// wiring byte-identical to before — no oracle account
+    /// expected or read. No new instruction: the IDL instruction
+    /// count and the `DeadmanClaimed` event kind are unchanged.
+    /// (No TWAP variant yet: a TWAP-only escrow's settled deadman
+    /// reclaim remains ungated by the TWAP gate.)
     pub fn claim_deadman_with_settlement_rate(
         ctx: Context<ClaimDeadmanWithSettlementRate>,
         settle_mint: Pubkey,
@@ -5827,13 +5881,37 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        let settled = escrow
-            .claim_deadman_with_settlement_rate(
-                ctx.accounts.heir.key().to_bytes(),
-                now,
-                &attestation,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-590: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated
+        // `claim_deadman` (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so the heir cannot
+        // reclaim around the market condition by switching
+        // denomination to this settlement leg. A gate failure does
+        // not consume the attestation. Ungated escrows take the
+        // plain path exactly as before.
+        let settled = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .claim_deadman_with_settlement_rate_price_gated(
+                    ctx.accounts.heir.key().to_bytes(),
+                    now,
+                    &attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .claim_deadman_with_settlement_rate(
+                    ctx.accounts.heir.key().to_bytes(),
+                    now,
+                    &attestation,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: `now` doubles as the event's `at`; `refund`
         // carries the settle-unit heir payout (the Cancelled shape
@@ -5882,21 +5960,59 @@ pub mod escrow_vault {
     /// a premature pull is `DeadmanNotElapsed`, whatever the oracle
     /// says); the unbound settlement mint is
     /// `SettlementMintNotBound` first inside the rate gate. The
-    /// TWAP/price-gated claim wrappers do not apply here — the
-    /// oracle rate IS the price input, so no separate gate runs (the
-    /// AV-528 precedent). Returns `(heir_payout, fee, penalty)` —
+    /// Returns `(heir_payout, fee, penalty)` —
     /// the settle-unit heir payout plus fee and penalty legs that
     /// are always zero on this path (`claim_deadman` charges no
     /// protocol fee and prices no late-delivery penalty leg). Emits
     /// `DeadmanClaimed` (no new event kind) with the settle-unit
     /// payout in the refund leg — the Cancelled shape, exactly like
-    /// `claim_deadman`.
+    /// `claim_deadman`. AV-590: when an AV-113 price gate is
+    /// configured, the reclaim routes through
+    /// `Escrow::claim_deadman_with_settlement_rate_oracle_price_gated`
+    /// — the rate oracle stays at `ctx.remaining_accounts[0]`
+    /// decoded by `read_oracle_settlement_rate` exactly as before,
+    /// and the gate oracle account travels as
+    /// `ctx.remaining_accounts[1]` feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle account
+    /// fails closed with `PriceGateNotSatisfied`, code 175, before
+    /// the rate decode; the two accounts are never the same read,
+    /// because `read_oracle_quote`'s keeper 16-byte layout would
+    /// misread a Pyth rate account's magic header as a price), so
+    /// the heir on a price-gated escrow cannot reclaim around the
+    /// market condition by switching denomination to this
+    /// oracle-rated settlement leg, which needs no attestation at
+    /// all. A gate failure spends neither the eligibility nor the
+    /// unsettled interest claim. Ungated escrows take the plain
+    /// path with the account wiring byte-identical to before —
+    /// only the rate oracle at `remaining_accounts[0]`. No new
+    /// instruction: the IDL instruction count and the
+    /// `DeadmanClaimed` event kind are unchanged. (No TWAP variant
+    /// yet: a TWAP-only escrow's settled deadman reclaim remains
+    /// ungated by the TWAP gate.)
     pub fn claim_deadman_with_settlement_rate_oracle(
         ctx: Context<ClaimDeadmanWithSettlementRateOracle>,
     ) -> Result<(u64, u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-590: when a price gate is configured, read the gate
+        // quote first — the gate oracle account is the SECOND
+        // remaining account, fed as the `remaining_accounts[1..]`
+        // slice to `read_oracle_quote` (a missing or short gate
+        // oracle account fails closed with
+        // `PriceGateNotSatisfied`, code 175, before the rate
+        // decode), while the rate oracle stays at
+        // `remaining_accounts[0]` exactly as before. The two
+        // accounts are never the same read: `read_oracle_quote`'s
+        // keeper 16-byte layout would misread a Pyth rate
+        // account's magic header as a price. Ungated escrows keep
+        // the wiring byte-identical to before.
+        let gate_feed = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts.get(1..).unwrap_or(&[]))?;
+            Some(QuoteFeed(quote))
+        } else {
+            None
+        };
         // AV-536: the oracle rate is decoded from the first
         // remaining account — a Pyth price account validated by
         // the AV-193 adapter, or the keeper 16-byte quote layout
@@ -5904,13 +6020,24 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = escrow
-            .claim_deadman_with_settlement_rate_oracle(
-                ctx.accounts.heir.key().to_bytes(),
-                now,
-                rate,
-            )
-            .map_err(|e| escrow_error(e))?;
+        let settled = if let Some(feed) = &gate_feed {
+            escrow
+                .claim_deadman_with_settlement_rate_oracle_price_gated(
+                    ctx.accounts.heir.key().to_bytes(),
+                    now,
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .claim_deadman_with_settlement_rate_oracle(
+                    ctx.accounts.heir.key().to_bytes(),
+                    now,
+                    rate,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: `now` doubles as the event's `at`; `refund`
         // carries the settle-unit heir payout (the Cancelled shape
