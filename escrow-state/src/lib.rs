@@ -27666,14 +27666,16 @@ let fee = self.charge_protocol_fee(claimable)?;
     ///
     /// Returns the heir's payout (the remaining locked amount).
     ///
-    /// Note: the AV-113 price gate is not evaluated on this path
-    /// itself — when a price gate is configured the handler routes
-    /// through [`Escrow::claim_deadman_price_gated`] (AV-590),
+    /// Note: neither market gate is evaluated on this path
+    /// itself — when an AV-128 TWAP gate is configured the
+    /// handler routes through
+    /// [`Escrow::claim_deadman_twap_gated`] (AV-593, TWAP first,
+    /// then the AV-113 price gate when also configured), and
+    /// when only the price gate is configured through
+    /// [`Escrow::claim_deadman_price_gated`] (AV-590), both
     /// evaluating the gate before the dead-man's gates, so the
     /// heir's whole-remainder reclaim cannot bypass the market
-    /// condition the plain `claim` routing enforces. (No TWAP
-    /// variant yet: a TWAP-only escrow's deadman reclaim remains
-    /// ungated by the TWAP gate, a separate item.)
+    /// condition the plain `claim` routing enforces.
     pub fn claim_deadman(&mut self, heir: [u8; 32], now: u64) -> Result<u64, EscrowError> {
         // AV-46: pause guard first — a paused escrow fails fast,
         // before the reentrancy guard and the authority check.
@@ -27760,15 +27762,75 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// no-op) — the Anchor `claim_deadman` handler routes here
     /// only when `price_gate` is `Some`, feeding the gate oracle
     /// account's quote through `remaining_accounts[0]` (that leg
-    /// previously took no remaining account). No TWAP variant
-    /// yet: a TWAP-only escrow's deadman reclaim remains ungated
-    /// by the TWAP gate, a separate item.
+    /// previously took no remaining account). When an AV-128
+    /// TWAP gate is configured the handler routes through
+    /// [`Escrow::claim_deadman_twap_gated`] instead (AV-593,
+    /// twap > price > plain).
     pub fn claim_deadman_price_gated(
         &mut self,
         heir: [u8; 32],
         now: u64,
         feed: &dyn PriceFeed,
     ) -> Result<u64, EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.claim_deadman(heir, now)
+    }
+
+    /// Claim the remaining locked funds via the dead-man's switch
+    /// through the AV-128 TWAP price gate (AV-593; mirrors
+    /// [`Escrow::claim_deadman`], AV-109). Same dual-gate
+    /// ordering as [`Escrow::claim_interest_twap_gated`]: the
+    /// TWAP gate first, then the AV-113 single-point price gate
+    /// when also configured — both configured conditions must
+    /// hold, so the heir's whole-remainder reclaim cannot settle
+    /// on a momentarily spiked spot price the window average
+    /// contradicts, nor on a satisfied average under a spot
+    /// price the single-point gate refuses. Both gates run
+    /// before the dead-man's gates — same gate-first ordering
+    /// and rationale as [`Escrow::claim_deadman_price_gated`]
+    /// (AV-590): the oracle history is the most failure-prone
+    /// external input, and the gate's existence is already
+    /// public in the vault account bytes, so an unsatisfied gate
+    /// answers [`EscrowError::TwapGateNotSatisfied`] even when
+    /// the switch is unconfigured, the caller is not the heir,
+    /// or the inactivity window has not lapsed. A gate failure
+    /// consumes nothing — the escrow stays `Funded`, the chain
+    /// link and the unsettled interest claim stay untouched (the
+    /// interest voiding only runs on the success path), and the
+    /// heir's eligibility is not spent: the TWAP gate can only
+    /// be installed while `Uninitialized`, so both parties
+    /// funded knowing the gate and the switch coexist, and a
+    /// gate failure delays the reclaim rather than extinguishing
+    /// the inheritance — the heir retries once the window
+    /// average holds. Without this entry point the heir on a
+    /// TWAP-gated escrow could pull the entire remainder the
+    /// moment the inactivity window lapsed, making the plain
+    /// `claim` TWAP gate guard the taker's stream but not the
+    /// largest single payout leg on the escrow. Once the gates
+    /// pass, the full AV-109 check order applies unchanged
+    /// (pause, reentrancy, switch configuration, heir authority,
+    /// `Funded` state, swap-link refusal, inactivity gate), so
+    /// the payout — the remaining locked amount, refund-family
+    /// unwind, `released` untouched — is exactly the plain
+    /// reclaim's. With no TWAP gate configured this degrades to
+    /// [`Escrow::claim_deadman_price_gated`] (the
+    /// `require_twap_gate` no-op), and with neither gate to
+    /// plain `claim_deadman` — the Anchor `claim_deadman`
+    /// handler routes here only when `twap_gate` is `Some`
+    /// (twap > price > plain), feeding the gate oracle
+    /// account's quote and history through
+    /// `remaining_accounts[0]`, with the evaluation slot read
+    /// from the Clock sysvar, never an instruction param.
+    pub fn claim_deadman_twap_gated(
+        &mut self,
+        heir: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<u64, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
         self.claim_deadman(heir, now)
     }
@@ -27839,9 +27901,11 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// routing enforces. The dual-signed rate prices the
     /// conversion; the gate decides whether the reclaim may
     /// happen at all — two different questions (the AV-572/AV-586
-    /// correction of the AV-528 precedent). No TWAP variant yet:
-    /// a TWAP-only escrow's settled deadman reclaim remains
-    /// ungated by the TWAP gate, a separate item.
+    /// correction of the AV-528 precedent). When an AV-128 TWAP
+    /// gate is configured the handler routes through
+    /// [`Escrow::claim_deadman_with_settlement_rate_twap_gated`]
+    /// instead (AV-593, TWAP first, then the AV-113 price gate
+    /// when also configured).
     pub fn claim_deadman_with_settlement_rate(
         &mut self,
         heir: [u8; 32],
@@ -27932,8 +27996,10 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// `claim_deadman_with_settlement_rate` handler routes here
     /// only when `price_gate` is `Some`, feeding the gate oracle
     /// account's quote through `remaining_accounts[0]` (that leg
-    /// previously took no remaining account). No TWAP variant yet
-    /// (a separate item).
+    /// previously took no remaining account). When an AV-128
+    /// TWAP gate is configured the handler routes through
+    /// [`Escrow::claim_deadman_with_settlement_rate_twap_gated`]
+    /// instead (AV-593, twap > price > plain).
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
     /// [`EscrowEventKind::DeadmanClaimed`](crate::EscrowEventKind::DeadmanClaimed)
@@ -27946,6 +28012,70 @@ let fee = self.charge_protocol_fee(claimable)?;
         attestation: &SettlementRateAttestation,
         feed: &dyn PriceFeed,
     ) -> Result<SettledRelease, EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.claim_deadman_with_settlement_rate(heir, now, attestation)
+    }
+
+    /// Claim the remaining locked funds via the dead-man's switch
+    /// in the settlement mint at a dual-signed rate, through the
+    /// AV-128 TWAP price gate (AV-593; mirrors
+    /// [`Escrow::claim_deadman_with_settlement_rate`], AV-530).
+    /// Same dual-gate ordering as
+    /// [`Escrow::claim_deadman_twap_gated`]: the TWAP gate
+    /// first, then the AV-113 single-point price gate when also
+    /// configured — both configured conditions must hold, so a
+    /// settled deadman reclaim cannot settle in stablecoin on a
+    /// momentarily spiked spot price the window average
+    /// contradicts, nor on a satisfied average under a spot
+    /// price the single-point gate refuses. Both gates run
+    /// before the dead-man's gates and the AV-525 rate gate —
+    /// same gate-first ordering and rationale as
+    /// [`Escrow::claim_deadman_with_settlement_rate_price_gated`]
+    /// (AV-590): an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when the
+    /// switch is unconfigured, the caller is not the heir, the
+    /// inactivity window has not lapsed, the settlement mint is
+    /// unbound, or the attestation would fail verification. A
+    /// gate failure consumes nothing — the escrow stays
+    /// `Funded`, the chain link and the unsettled interest claim
+    /// stay untouched, the attestation is not consumed, and the
+    /// heir's eligibility is not spent, so the heir can retry
+    /// under the same quote once the window average holds;
+    /// without this entry point the heir on a TWAP-gated (or
+    /// dual-gated) escrow could pull the entire remainder around
+    /// the manipulation-resistant condition by switching
+    /// denomination to stablecoin on the settlement leg. Once
+    /// the gates pass, the full AV-530 check order applies
+    /// unchanged (dead-man's gates, settlement-mint binding,
+    /// allowlist, rate verification, then the exact
+    /// `claim_deadman` settlement), so the settle-unit payout is
+    /// exactly the plain settled reclaim's and the fee and
+    /// penalty legs stay zero. With no TWAP gate configured this
+    /// degrades to
+    /// [`Escrow::claim_deadman_with_settlement_rate_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate to
+    /// plain `claim_deadman_with_settlement_rate` — the Anchor
+    /// `claim_deadman_with_settlement_rate` handler routes here
+    /// only when `twap_gate` is `Some` (twap > price > plain),
+    /// feeding the gate oracle account's quote and history
+    /// through `remaining_accounts[0]`, with the evaluation slot
+    /// read from the Clock sysvar, never an instruction param.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::DeadmanClaimed`](crate::EscrowEventKind::DeadmanClaimed)
+    /// exactly like a plain settled deadman reclaim — the gate is
+    /// a check, not a lifecycle move.
+    pub fn claim_deadman_with_settlement_rate_twap_gated(
+        &mut self,
+        heir: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        attestation: &SettlementRateAttestation,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledRelease, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
         self.claim_deadman_with_settlement_rate(heir, now, attestation)
     }
@@ -28027,9 +28157,11 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// routing enforces. The oracle rate prices the conversion;
     /// the gate decides whether the reclaim may happen at all —
     /// two different questions (the AV-572/AV-586 correction of
-    /// the AV-528 precedent). No TWAP variant yet: a TWAP-only
-    /// escrow's settled deadman reclaim remains ungated by the
-    /// TWAP gate, a separate item.
+    /// the AV-528 precedent). When an AV-128 TWAP gate is
+    /// configured the handler routes through
+    /// [`Escrow::claim_deadman_with_settlement_rate_oracle_twap_gated`]
+    /// instead (AV-593, TWAP first, then the AV-113 price gate
+    /// when also configured).
     pub fn claim_deadman_with_settlement_rate_oracle(
         &mut self,
         heir: [u8; 32],
@@ -28129,8 +28261,10 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// oracle account's quote through `remaining_accounts[1]`;
     /// the two accounts are never the same read, because
     /// `read_oracle_quote`'s keeper 16-byte layout would misread
-    /// a Pyth rate account's magic header as a price. No TWAP
-    /// variant yet (a separate item).
+    /// a Pyth rate account's magic header as a price. When an
+    /// AV-128 TWAP gate is configured the handler routes through
+    /// [`Escrow::claim_deadman_with_settlement_rate_oracle_twap_gated`]
+    /// instead (AV-593, twap > price > plain).
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
     /// [`EscrowEventKind::DeadmanClaimed`](crate::EscrowEventKind::DeadmanClaimed)
@@ -28143,6 +28277,75 @@ let fee = self.charge_protocol_fee(claimable)?;
         rate: SettlementRate,
         feed: &dyn PriceFeed,
     ) -> Result<SettledRelease, EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.claim_deadman_with_settlement_rate_oracle(heir, now, rate)
+    }
+
+    /// Claim the remaining locked funds via the dead-man's switch
+    /// in the settlement mint at a live on-chain oracle rate,
+    /// through the AV-128 TWAP price gate (AV-593; mirrors
+    /// [`Escrow::claim_deadman_with_settlement_rate_oracle`],
+    /// AV-536). Same dual-gate ordering as
+    /// [`Escrow::claim_deadman_with_settlement_rate_twap_gated`]:
+    /// the TWAP gate first, then the AV-113 single-point price
+    /// gate when also configured — both configured conditions
+    /// must hold, so an oracle-rated settled deadman reclaim
+    /// cannot settle on a momentarily spiked spot price the
+    /// window average contradicts, nor on a satisfied average
+    /// under a spot price the single-point gate refuses. Both
+    /// gates run before the dead-man's gates and the AV-533
+    /// oracle rate gate — same gate-first ordering and rationale
+    /// as
+    /// [`Escrow::claim_deadman_with_settlement_rate_oracle_price_gated`]
+    /// (AV-590): an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when the
+    /// switch is unconfigured, the caller is not the heir, the
+    /// inactivity window has not lapsed, the settlement mint is
+    /// unbound, or the rate is zero, and a gate failure consumes
+    /// nothing — the escrow stays `Funded`, the chain link and
+    /// the unsettled interest claim stay untouched, and the
+    /// heir's eligibility is not spent, so the heir can retry
+    /// once the window average holds. Without this entry point
+    /// the heir on a TWAP-gated (or dual-gated) escrow could
+    /// pull the entire remainder around the
+    /// manipulation-resistant condition by switching
+    /// denomination on the oracle-rated settlement leg — which
+    /// needs no attestation at all. Once the gates pass, the
+    /// full AV-536 check order applies unchanged (dead-man's
+    /// gates, settlement-mint binding, allowlist, rate sanity,
+    /// then the exact `claim_deadman` settlement), so the
+    /// settle-unit payout is exactly the plain oracle-rated
+    /// settled reclaim's and the fee and penalty legs stay zero.
+    /// With no TWAP gate configured this degrades to
+    /// [`Escrow::claim_deadman_with_settlement_rate_oracle_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate to
+    /// plain `claim_deadman_with_settlement_rate_oracle` — the
+    /// Anchor `claim_deadman_with_settlement_rate_oracle`
+    /// handler routes here only when `twap_gate` is `Some`
+    /// (twap > price > plain), keeping the rate oracle at
+    /// `remaining_accounts[0]` and feeding the gate oracle
+    /// account's quote and history through
+    /// `remaining_accounts[1]`, with the evaluation slot read
+    /// from the Clock sysvar, never an instruction param; the
+    /// two accounts are never the same read, because
+    /// `read_oracle_quote`'s keeper 16-byte layout would misread
+    /// a Pyth rate account's magic header as a price.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::DeadmanClaimed`](crate::EscrowEventKind::DeadmanClaimed)
+    /// exactly like a plain settled deadman reclaim — the gate is
+    /// a check, not a lifecycle move.
+    pub fn claim_deadman_with_settlement_rate_oracle_twap_gated(
+        &mut self,
+        heir: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        rate: SettlementRate,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledRelease, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
         self.claim_deadman_with_settlement_rate_oracle(heir, now, rate)
     }
@@ -50291,7 +50494,7 @@ pub(crate) mod anchor_idl_tests {
             name: "claim_deadman",
             params: &[],
             method: "Escrow::claim_deadman",
-            input_mapping: "no params; heir <- accounts.heir (signer) — heir-only (a stranger, the initializer or the taker is Unauthorized unless they are the configured heir; the heir is not required to be either party — the orthogonality point with `cancel_expired`); a paused escrow fails fast (Paused); unconfigured switch is InvalidDeadmanConfig (code 168); Funded only (InvalidStateTransition otherwise); a live swap link refuses the single-side move (SwapLinkActive, AV-105); the inactivity gate `now - deadman_last_activity >= inactivity_secs` (saturating, exactly-equal counts as elapsed) is DeadmanNotElapsed (code 169) before it lapses; now <- clock sysvar (NOT an instruction param); the outstanding unsettled interest claim is voided like `cancel` (no yield owed on funds that never settled); Funded -> Cancelled; returns the remaining locked amount so the real build can size the heir's transfer; `released` is untouched (refund-family unwind, not a taker payout); emits the DeadmanClaimed indexer event (from == Funded, to == Cancelled; amounts follow the Cancelled shape — refund = the heir's payout); AV-590: when an AV-113 price gate is configured the handler routes through Escrow::claim_deadman_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the gate runs before the dead-man's gates (switch configuration, heir check, inactivity gate) so a gate failure spends neither the eligibility nor the unsettled interest claim and leaves the escrow Funded with its chain link untouched; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DeadmanClaimed unchanged); no TWAP variant yet — a TWAP-only escrow's deadman reclaim remains ungated by the TWAP gate",
+            input_mapping: "no params; heir <- accounts.heir (signer) — heir-only (a stranger, the initializer or the taker is Unauthorized unless they are the configured heir; the heir is not required to be either party — the orthogonality point with `cancel_expired`); a paused escrow fails fast (Paused); unconfigured switch is InvalidDeadmanConfig (code 168); Funded only (InvalidStateTransition otherwise); a live swap link refuses the single-side move (SwapLinkActive, AV-105); the inactivity gate `now - deadman_last_activity >= inactivity_secs` (saturating, exactly-equal counts as elapsed) is DeadmanNotElapsed (code 169) before it lapses; now <- clock sysvar (NOT an instruction param); the outstanding unsettled interest claim is voided like `cancel` (no yield owed on funds that never settled); Funded -> Cancelled; returns the remaining locked amount so the real build can size the heir's transfer; `released` is untouched (refund-family unwind, not a taker payout); emits the DeadmanClaimed indexer event (from == Funded, to == Cancelled; amounts follow the Cancelled shape — refund = the heir's payout); AV-590: when an AV-113 price gate is configured the handler routes through Escrow::claim_deadman_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the gate runs before the dead-man's gates (switch configuration, heir check, inactivity gate) so a gate failure spends neither the eligibility nor the unsettled interest claim and leaves the escrow Funded with its chain link untouched; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DeadmanClaimed unchanged); AV-593: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_deadman_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the dead-man's gates (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: the escrow stays Funded, the chain link and the unsettled interest claim stay untouched and the heir's eligibility is not spent, so the heir retries once the window average holds — a single-point spike cannot unlock the reclaim), the gate oracle account travels as remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated escrow's deadman reclaim cannot bypass the manipulation-resistant condition; with no TWAP gate the AV-590 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the DeadmanClaimed event is unchanged)",
         },
         InstructionSpec {
             // AV-530: the settlement-mint dead-man's claim — the
@@ -50339,7 +50542,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::claim_deadman_with_settlement_rate",
-            input_mapping: "the attestation's six fields <- params (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature — the attestation travels as discrete instruction params, never as one struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — the heir's payout is the remaining locked amount, priced by the deadman settlement inside claim_deadman, exactly like plain claim_deadman; authority <- accounts.heir (signer) — the configured heir only, along the claim_deadman heir-as-authority shape (the heir is not required to be either party — the orthogonality point with `cancel_expired`); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the heir cannot fast-forward the quote's expiry or the inactivity window); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-590, see below), then the dead-man's gates, before the rate gate: an unconfigured switch is InvalidDeadmanConfig (code 168, checked before the caller so a misconfigured switch reports the config error, not an auth error) -> the heir check (Unauthorized, code 100, before any rate verification — a stranger with a stale quote is Unauthorized, not SettlementRateExpired) -> the inactivity gate (DeadmanNotElapsed, code 169, exactly-equal counts as elapsed, before any rate verification — a premature heir with a stale quote is DeadmanNotElapsed) -> the unbound settlement mint is SettlementMintNotBound (code 346) FIRST inside the rate gate, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, config, heir, Funded state — a terminal escrow is InvalidStateTransition — the live swap-link refusal, the inactivity gate again, the unsettled interest claim voided like `cancel`, all still run inside claim_deadman); AV-590: when an AV-113 price gate is configured the handler routes through Escrow::claim_deadman_with_settlement_rate_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the gate runs before the dead-man's gates and the rate gate, and a gate failure does not consume the attestation (not consumed) and spends neither the eligibility nor the unsettled interest claim; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DeadmanClaimed unchanged); no TWAP variant yet — a TWAP-only escrow's settled deadman reclaim remains ungated by the TWAP gate; returns (heir_payout, fee, penalty) — the settle-unit heir payout (the AV-191 referral share does not apply here — the deadman path charges no protocol fee) plus fee and penalty legs that are always zero on this path (claim_deadman charges no fee and prices no late-delivery penalty leg), converted from the funded-unit remainder at the verified rate with floor rounding (see SettlementRate::convert); the funded counters stay funded-unit (`released` is untouched by the refund-family unwind), so funded-unit conservation remains the audited identity and the settle-unit payout is the transfer sizing; the quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call; emits the DeadmanClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Cancelled, the settle-unit payout in amounts.refund — the Cancelled shape, exactly like plain claim_deadman; no new event kind); the event refund saturates rather than wraps on a pathological rate (the payout leg saturates at u64::MAX in convert, so the refund saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored)",
+            input_mapping: "the attestation's six fields <- params (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature — the attestation travels as discrete instruction params, never as one struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — the heir's payout is the remaining locked amount, priced by the deadman settlement inside claim_deadman, exactly like plain claim_deadman; authority <- accounts.heir (signer) — the configured heir only, along the claim_deadman heir-as-authority shape (the heir is not required to be either party — the orthogonality point with `cancel_expired`); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the heir cannot fast-forward the quote's expiry or the inactivity window); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-590, see below), then the dead-man's gates, before the rate gate: an unconfigured switch is InvalidDeadmanConfig (code 168, checked before the caller so a misconfigured switch reports the config error, not an auth error) -> the heir check (Unauthorized, code 100, before any rate verification — a stranger with a stale quote is Unauthorized, not SettlementRateExpired) -> the inactivity gate (DeadmanNotElapsed, code 169, exactly-equal counts as elapsed, before any rate verification — a premature heir with a stale quote is DeadmanNotElapsed) -> the unbound settlement mint is SettlementMintNotBound (code 346) FIRST inside the rate gate, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, config, heir, Funded state — a terminal escrow is InvalidStateTransition — the live swap-link refusal, the inactivity gate again, the unsettled interest claim voided like `cancel`, all still run inside claim_deadman); AV-590: when an AV-113 price gate is configured the handler routes through Escrow::claim_deadman_with_settlement_rate_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the gate runs before the dead-man's gates and the rate gate, and a gate failure does not consume the attestation (not consumed) and spends neither the eligibility nor the unsettled interest claim; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DeadmanClaimed unchanged); AV-593: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_deadman_with_settlement_rate_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the dead-man's gates and the rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: the escrow stays Funded, the chain link and the unsettled interest claim stay untouched, the attestation is not consumed and the heir's eligibility is not spent, so the heir retries under the same quote once the window average holds — a single-point spike cannot unlock the reclaim), the gate oracle account travels as remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so switching denomination cannot bypass the manipulation-resistant condition; with no TWAP gate the AV-590 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the DeadmanClaimed event is unchanged); returns (heir_payout, fee, penalty) — the settle-unit heir payout (the AV-191 referral share does not apply here — the deadman path charges no protocol fee) plus fee and penalty legs that are always zero on this path (claim_deadman charges no fee and prices no late-delivery penalty leg), converted from the funded-unit remainder at the verified rate with floor rounding (see SettlementRate::convert); the funded counters stay funded-unit (`released` is untouched by the refund-family unwind), so funded-unit conservation remains the audited identity and the settle-unit payout is the transfer sizing; the quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call; emits the DeadmanClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Cancelled, the settle-unit payout in amounts.refund — the Cancelled shape, exactly like plain claim_deadman; no new event kind); the event refund saturates rather than wraps on a pathological rate (the payout leg saturates at u64::MAX in convert, so the refund saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored)",
         },
         InstructionSpec {
             // AV-536: the oracle-rated settlement-mint dead-man's
@@ -50358,7 +50561,7 @@ pub(crate) mod anchor_idl_tests {
             name: "claim_deadman_with_settlement_rate_oracle",
             params: &[],
             method: "Escrow::claim_deadman_with_settlement_rate_oracle",
-            input_mapping: "no params — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; there is no amount param — the heir's payout is the remaining locked amount, priced by the deadman settlement inside claim_deadman, exactly like plain claim_deadman; authority <- accounts.heir (signer) — the configured heir only, along the claim_deadman heir-as-authority shape (the heir is not required to be either party — the orthogonality point with `cancel_expired`); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the heir cannot fast-forward the quote's freshness or the inactivity window); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-590, see below), then the dead-man's gates, before the rate gate: an unconfigured switch is InvalidDeadmanConfig (code 168, checked before the caller so a misconfigured switch reports the config error, not an auth error) -> the heir check (Unauthorized, code 100, before any rate sanity — a stranger with a zero rate is Unauthorized, not SettlementRateInvalid) -> the inactivity gate (DeadmanNotElapsed, code 169, exactly-equal counts as elapsed, before any rate sanity — a premature heir with a zero rate is DeadmanNotElapsed) -> the unbound settlement mint is SettlementMintNotBound (code 346) FIRST inside the rate gate, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, config, heir, Funded state — a terminal escrow is InvalidStateTransition — the live swap-link refusal, the inactivity gate again, the unsettled interest claim voided like `cancel`, all still run inside claim_deadman); AV-590: when an AV-113 price gate is configured the handler routes through Escrow::claim_deadman_with_settlement_rate_oracle_price_gated instead — the rate oracle stays at remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the gate oracle account travels as remaining_accounts[1] read as the remaining_accounts[1..] slice via read_oracle_quote before the rate decode (never the same read, because read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the gate runs before the dead-man's gates and the rate gate, and a gate failure spends neither the eligibility nor the unsettled interest claim; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DeadmanClaimed unchanged); no TWAP variant yet — a TWAP-only escrow's settled deadman reclaim remains ungated by the TWAP gate; returns (heir_payout, fee, penalty) — the settle-unit heir payout (the AV-191 referral share does not apply here — the deadman path charges no protocol fee) plus fee and penalty legs that are always zero on this path (claim_deadman charges no fee and prices no late-delivery penalty leg), converted from the funded-unit remainder at the oracle rate with floor rounding (see SettlementRate::convert); the funded counters stay funded-unit (`released` is untouched by the refund-family unwind), so funded-unit conservation remains the audited identity and the settle-unit payout is the transfer sizing; the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); emits the DeadmanClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Cancelled, the settle-unit payout in amounts.refund — the Cancelled shape, exactly like plain claim_deadman; no new event kind); the event refund saturates rather than wraps on a pathological rate (the payout leg saturates at u64::MAX in convert, so the refund saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored)",
+            input_mapping: "no params — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; there is no amount param — the heir's payout is the remaining locked amount, priced by the deadman settlement inside claim_deadman, exactly like plain claim_deadman; authority <- accounts.heir (signer) — the configured heir only, along the claim_deadman heir-as-authority shape (the heir is not required to be either party — the orthogonality point with `cancel_expired`); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the heir cannot fast-forward the quote's freshness or the inactivity window); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-590, see below), then the dead-man's gates, before the rate gate: an unconfigured switch is InvalidDeadmanConfig (code 168, checked before the caller so a misconfigured switch reports the config error, not an auth error) -> the heir check (Unauthorized, code 100, before any rate sanity — a stranger with a zero rate is Unauthorized, not SettlementRateInvalid) -> the inactivity gate (DeadmanNotElapsed, code 169, exactly-equal counts as elapsed, before any rate sanity — a premature heir with a zero rate is DeadmanNotElapsed) -> the unbound settlement mint is SettlementMintNotBound (code 346) FIRST inside the rate gate, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, config, heir, Funded state — a terminal escrow is InvalidStateTransition — the live swap-link refusal, the inactivity gate again, the unsettled interest claim voided like `cancel`, all still run inside claim_deadman); AV-590: when an AV-113 price gate is configured the handler routes through Escrow::claim_deadman_with_settlement_rate_oracle_price_gated instead — the rate oracle stays at remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the gate oracle account travels as remaining_accounts[1] read as the remaining_accounts[1..] slice via read_oracle_quote before the rate decode (never the same read, because read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the gate runs before the dead-man's gates and the rate gate, and a gate failure spends neither the eligibility nor the unsettled interest claim; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DeadmanClaimed unchanged); AV-593: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_deadman_with_settlement_rate_oracle_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the dead-man's gates and the rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: the escrow stays Funded, the chain link and the unsettled interest claim stay untouched and the heir's eligibility is not spent, so the heir retries once the window average holds — a single-point spike cannot unlock the reclaim), the rate oracle stays at remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before and the gate oracle account travels as remaining_accounts[1] read as the remaining_accounts[1..] slice via read_oracle_history + read_oracle_quote (history read before the quote, before the rate decode, never the same read, because read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so switching denomination on the oracle-rated leg cannot bypass the manipulation-resistant condition; with no TWAP gate the AV-590 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the DeadmanClaimed event is unchanged); returns (heir_payout, fee, penalty) — the settle-unit heir payout (the AV-191 referral share does not apply here — the deadman path charges no protocol fee) plus fee and penalty legs that are always zero on this path (claim_deadman charges no fee and prices no late-delivery penalty leg), converted from the funded-unit remainder at the oracle rate with floor rounding (see SettlementRate::convert); the funded counters stay funded-unit (`released` is untouched by the refund-family unwind), so funded-unit conservation remains the audited identity and the settle-unit payout is the transfer sizing; the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); emits the DeadmanClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Cancelled, the settle-unit payout in amounts.refund — the Cancelled shape, exactly like plain claim_deadman; no new event kind); the event refund saturates rather than wraps on a pathological rate (the payout leg saturates at u64::MAX in convert, so the refund saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored)",
         },
         InstructionSpec {
             // AV-380: the dead-man's switch heir rotation — the
@@ -115995,6 +116198,774 @@ pub(crate) mod anchor_idl_tests {
             !oracle.input_mapping.contains("do not apply here"),
             "oracle input_mapping drops the AV-528 not-apply wording"
         );
+    }
+
+    // AV-593: deadman reclaim (plain + both settlement rate
+    // sources) through the TWAP gate. Fixture: the AV-590
+    // gated-deadman escrow plus the AV-128 floor gate at
+    // 100_000 over a 100-slot window (300s staleness) when
+    // `twap`, and the AV-113 floor gate when `price`; `deadman`
+    // false leaves the switch unconfigured for the gate-order
+    // pin. Payouts exactly as AV-590.
+    const DEADMAN_TWAP_SLOT: u64 = 1_000_000;
+    const DEADMAN_TWAP_WINDOW: u64 = 100;
+
+    fn twap_deadman_escrow(
+        twap: bool,
+        price: bool,
+        deadman: bool,
+    ) -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let mut e = Escrow::initialize(
+            init_key.public_key(),
+            taker_key.public_key(),
+            1_000_000,
+            EXPIRES_AT,
+        )
+        .unwrap();
+        if twap {
+            e = e
+                .with_twap_gate_and_staleness(
+                    DEADMAN_TWAP_WINDOW,
+                    100_000,
+                    PriceDirection::AtOrAbove,
+                    300,
+                )
+                .unwrap();
+        }
+        if price {
+            e = e.with_price_gate(floor_gate()).unwrap();
+        }
+        let mut e = e
+            .with_interest(500)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap();
+        if deadman {
+            e = e
+                .with_deadman_switch(SETTLED_DEADMAN_INACTIVITY, SETTLED_DEADMAN_HEIR)
+                .unwrap();
+        }
+        e.fund(init_key.public_key(), SETTLED_DEADMAN_FUND_AT)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, init_key, taker_key)
+    }
+
+    /// Constant history covering the full window at `hist_price`
+    /// (TWAP is exactly `hist_price`), latest quote at `spot`.
+    fn deadman_twap_feed(spot: u64, hist_price: u64, observed_at: u64) -> ScriptedPriceFeed {
+        ScriptedPriceFeed::new(
+            PriceQuote {
+                price: spot,
+                observed_at,
+            },
+            vec![PriceSample {
+                slot: DEADMAN_TWAP_SLOT - DEADMAN_TWAP_WINDOW,
+                price: hist_price,
+            }],
+        )
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_plain_passes_and_settles_exactly() {
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(true, false, true);
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        assert!(e.is_deadman_eligible(now));
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &feed)
+                .unwrap(),
+            1_000_000
+        );
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.interest_paid(), 0);
+        assert!(!e.is_deadman_eligible(now));
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_attested_passes_and_settles_exactly() {
+        let (mut e, init_key, taker_key) = twap_deadman_escrow(true, false, true);
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        let settled = e
+            .claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_oracle_passes_and_settles_exactly() {
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(true, false, true);
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        let settled = e
+            .claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_plain_spike_refuses_and_retries() {
+        // Spot satisfies the floor but the window average does
+        // not — the TWAP gate refuses, nothing is consumed, and
+        // the retry pulls the full remainder.
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(true, false, true);
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        e.settle_interest(now);
+        let accrued = e.interest_accrued();
+        assert!(accrued > 0);
+        let spike = deadman_twap_feed(120_000, 1, now);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &spike),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::TwapGateNotSatisfied.code(), 186);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.chain_link(), None);
+        assert_eq!(e.interest_accrued(), accrued);
+        assert_eq!(e.interest_paid(), 0);
+        assert_eq!(e.deadman_last_activity(), SETTLED_DEADMAN_FUND_AT);
+        // Eligibility is not spent: the heir retries once the
+        // window average holds; only then is the unsettled
+        // interest voided.
+        assert!(e.is_deadman_eligible(now));
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &feed)
+                .unwrap(),
+            1_000_000
+        );
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.interest_accrued(), 0);
+        assert_eq!(e.interest_paid(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_attested_spike_refuses_and_retries() {
+        let (mut e, init_key, taker_key) = twap_deadman_escrow(true, false, true);
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        e.settle_interest(now);
+        let accrued = e.interest_accrued();
+        assert!(accrued > 0);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let spike = deadman_twap_feed(120_000, 1, now);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.chain_link(), None);
+        assert_eq!(e.interest_accrued(), accrued);
+        assert!(e.is_deadman_eligible(now));
+        // The attestation was not consumed: the same quote
+        // settles the same reclaim once the average holds.
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        let settled = e
+            .claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.interest_accrued(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_oracle_spike_refuses_and_retries() {
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(true, false, true);
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        e.settle_interest(now);
+        let accrued = e.interest_accrued();
+        assert!(accrued > 0);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let spike = deadman_twap_feed(120_000, 1, now);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.chain_link(), None);
+        assert_eq!(e.interest_accrued(), accrued);
+        assert!(e.is_deadman_eligible(now));
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        let settled = e
+            .claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        assert_eq!(e.interest_accrued(), 0);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_dual_gate_spot_failure_refuses() {
+        // Both gates configured: the window average holds but
+        // the spot price does not — the single-point gate
+        // refuses on every leg.
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        let dip = deadman_twap_feed(90_000, 120_000, now);
+        let (mut e, init_key, taker_key) = twap_deadman_escrow(true, true, true);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &dip),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::PriceGateNotSatisfied.code(), 175);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &dip,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &dip,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert!(e.is_deadman_eligible(now));
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_dark_thin_and_stale_refuse() {
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        let (mut e, init_key, taker_key) = twap_deadman_escrow(true, false, true);
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Thin history: the only sample starts inside the
+        // window, so the left edge is uncovered.
+        let thin = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 200_000,
+                observed_at: now,
+            },
+            vec![PriceSample {
+                slot: DEADMAN_TWAP_SLOT - 1,
+                price: 200_000,
+            }],
+        );
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &thin,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale = deadman_twap_feed(200_000, 200_000, now - 301);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &stale,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert!(e.is_deadman_eligible(now));
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_premature_still_refused_after_gate() {
+        // Gate-order pin: one second before the window lapses an
+        // unsatisfied TWAP gate answers first, a satisfied gate
+        // still refuses DeadmanNotElapsed, and exactly at the
+        // lapse the reclaim settles.
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(true, false, true);
+        let early = SETTLED_DEADMAN_CLAIM_AT - 1;
+        let spike = deadman_twap_feed(120_000, 1, early);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, early, DEADMAN_TWAP_SLOT, &spike),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let feed = deadman_twap_feed(120_000, 120_000, early);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, early, DEADMAN_TWAP_SLOT, &feed),
+            Err(EscrowError::DeadmanNotElapsed)
+        );
+        assert_eq!(EscrowError::DeadmanNotElapsed.code(), 169);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &feed)
+                .unwrap(),
+            1_000_000
+        );
+        assert_eq!(e.state(), EscrowState::Cancelled);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_runs_before_deadman_and_rate_gates() {
+        // Gate-first ordering: an unsatisfied TWAP gate answers
+        // TwapGateNotSatisfied even when the switch is
+        // unconfigured, the caller is not the heir, the window
+        // has not lapsed, the settlement mint is unbound, the
+        // attestation signature is tampered, or the oracle rate
+        // is zero; under a satisfied gate all refusals still
+        // apply unchanged.
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        let spike = deadman_twap_feed(120_000, 1, now);
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        let (mut e, init_key, taker_key) = twap_deadman_escrow(true, false, true);
+        assert_eq!(
+            e.claim_deadman_twap_gated(MALLORY, now, DEADMAN_TWAP_SLOT, &spike),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.claim_deadman_twap_gated(MALLORY, now, DEADMAN_TWAP_SLOT, &feed),
+            Err(EscrowError::Unauthorized)
+        );
+        let mut tampered =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        tampered.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &tampered,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &tampered,
+                &feed,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let zero = SettlementRate {
+            numerator: 0,
+            denominator: 1,
+        };
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                zero,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                zero,
+                &feed,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        // Unconfigured switch: the gate still answers first,
+        // then InvalidDeadmanConfig under a satisfied gate.
+        let (mut unconfigured, init_key, taker_key) = twap_deadman_escrow(true, false, false);
+        assert_eq!(
+            unconfigured.claim_deadman_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            unconfigured.claim_deadman_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &feed,
+            ),
+            Err(EscrowError::InvalidDeadmanConfig)
+        );
+        assert_eq!(EscrowError::InvalidDeadmanConfig.code(), 168);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            unconfigured.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            unconfigured.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &feed,
+            ),
+            Err(EscrowError::InvalidDeadmanConfig)
+        );
+        // Unbound settlement mint: the gate still answers first
+        // on both settlement legs (oracle leg fails closed).
+        let (init_key, taker_key) = settlement_rate_keys();
+        let mut unbound = Escrow::initialize(
+            init_key.public_key(),
+            taker_key.public_key(),
+            1_000_000,
+            EXPIRES_AT,
+        )
+        .unwrap()
+        .with_twap_gate_and_staleness(
+            DEADMAN_TWAP_WINDOW,
+            100_000,
+            PriceDirection::AtOrAbove,
+            300,
+        )
+        .unwrap()
+        .with_deadman_switch(SETTLED_DEADMAN_INACTIVITY, SETTLED_DEADMAN_HEIR)
+        .unwrap();
+        unbound
+            .fund(init_key.public_key(), SETTLED_DEADMAN_FUND_AT)
+            .unwrap();
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            unbound.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            unbound.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            unbound.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &feed,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(
+            unbound.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &feed,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(unbound.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_without_twap_degrades_to_price_and_plain() {
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        // Price gate only: the twap entry point still enforces
+        // the single-point gate.
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(false, true, true);
+        let low = deadman_twap_feed(90_000, 90_000, now);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &low),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let feed = deadman_twap_feed(120_000, 1, now);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &feed)
+                .unwrap(),
+            1_000_000
+        );
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        // Neither gate: exactly the plain reclaims, dark feed
+        // and all.
+        let dark = ScriptedPriceFeed::empty();
+        let (mut e, init_key, taker_key) = twap_deadman_escrow(false, false, true);
+        assert_eq!(
+            e.claim_deadman_twap_gated(SETTLED_DEADMAN_HEIR, now, DEADMAN_TWAP_SLOT, &dark)
+                .unwrap(),
+            1_000_000
+        );
+        assert_eq!(e.state(), EscrowState::Cancelled);
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(false, false, true);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &quote,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        let (mut e, _init_key, _taker_key) = twap_deadman_escrow(false, false, true);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let settled = e
+            .claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                DEADMAN_TWAP_SLOT,
+                rate,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(e.state(), EscrowState::Cancelled);
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_indexed_mirrors_emit_deadman_claimed() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let now = SETTLED_DEADMAN_CLAIM_AT;
+        let spike = deadman_twap_feed(120_000, 1, now);
+        let feed = deadman_twap_feed(120_000, 120_000, now);
+        // Attested leg mirror.
+        let (e, init_key, taker_key) = twap_deadman_escrow(true, false, true);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut ix = IndexedEscrow::wrap([0xEA; 32], e);
+        assert_eq!(
+            ix.claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                &quote,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .claim_deadman_with_settlement_rate_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                &quote,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::DeadmanClaimed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Cancelled));
+        assert_eq!(ev.amounts.refund, 1_500_000, "settle-unit heir payout");
+        // Oracle leg mirror.
+        let (e, _init_key, _taker_key) = twap_deadman_escrow(true, false, true);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let mut ix = IndexedEscrow::wrap([0xEA; 32], e);
+        assert_eq!(
+            ix.claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                rate,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .claim_deadman_with_settlement_rate_oracle_twap_gated(
+                SETTLED_DEADMAN_HEIR,
+                now,
+                rate,
+                now,
+                DEADMAN_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (1_500_000, 0, 0));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::DeadmanClaimed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Cancelled));
+        assert_eq!(ev.amounts.refund, 1_500_000, "settle-unit heir payout");
+    }
+
+    #[test]
+    fn claim_deadman_twap_gate_handler_specs_pinned() {
+        // AV-593: no new instruction — the existing deadman
+        // handlers auto-route through the TWAP gate when one is
+        // configured (twap > price > plain). Plain and attested
+        // legs take the gate oracle at remaining_accounts[0]
+        // feeding read_oracle_history + read_oracle_quote; the
+        // oracle leg keeps the rate oracle at
+        // remaining_accounts[0] and takes the gate oracle at
+        // remaining_accounts[1], read as the [1..] slice before
+        // the rate decode, never reusing one account for both
+        // reads (a missing/short gate account fails closed before
+        // the rate account is ever misread as a quote). The
+        // evaluation slot comes from the clock sysvar; the
+        // ungated wiring is unchanged. (The Anchor handlers
+        // themselves need a live Context, so the wiring contract
+        // is pinned here in the instruction specs, the
+        // AV-590/AV-592 handler-test precedent.)
+        let plain = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_deadman")
+            .expect("INSTRUCTIONS carries claim_deadman");
+        assert_eq!(plain.method, "Escrow::claim_deadman");
+        for phrase in [
+            "AV-593",
+            "claim_deadman_twap_gated",
+            "TwapGateNotSatisfied",
+            "twap > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "fails closed",
+            "clock sysvar",
+            "byte-identical",
+            "DeadmanClaimed",
+        ] {
+            assert!(
+                plain.input_mapping.contains(phrase),
+                "plain input_mapping must mention {phrase}"
+            );
+        }
+        let attested = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_deadman_with_settlement_rate")
+            .expect("INSTRUCTIONS carries claim_deadman_with_settlement_rate");
+        assert_eq!(
+            attested.method,
+            "Escrow::claim_deadman_with_settlement_rate"
+        );
+        for phrase in [
+            "AV-593",
+            "claim_deadman_with_settlement_rate_twap_gated",
+            "TwapGateNotSatisfied",
+            "twap > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "fails closed",
+            "clock sysvar",
+            "byte-identical",
+            "DeadmanClaimed",
+            "not consumed",
+        ] {
+            assert!(
+                attested.input_mapping.contains(phrase),
+                "attested input_mapping must mention {phrase}"
+            );
+        }
+        let oracle = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_deadman_with_settlement_rate_oracle")
+            .expect("INSTRUCTIONS carries claim_deadman_with_settlement_rate_oracle");
+        assert_eq!(
+            oracle.method,
+            "Escrow::claim_deadman_with_settlement_rate_oracle"
+        );
+        for phrase in [
+            "AV-593",
+            "claim_deadman_with_settlement_rate_oracle_twap_gated",
+            "TwapGateNotSatisfied",
+            "twap > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "remaining_accounts[1]",
+            "remaining_accounts[1..]",
+            "before the rate decode",
+            "fails closed",
+            "clock sysvar",
+            "byte-identical",
+            "DeadmanClaimed",
+            "magic header",
+        ] {
+            assert!(
+                oracle.input_mapping.contains(phrase),
+                "oracle input_mapping must mention {phrase}"
+            );
+        }
     }
 
     // AV-576: settled milestone release (both rate sources)
