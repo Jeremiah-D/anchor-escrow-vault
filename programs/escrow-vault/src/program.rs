@@ -4091,17 +4091,54 @@ pub mod escrow_vault {
     /// gross is its share of the current locked remainder; the last
     /// unclaimed leg takes the whole remainder (dust-absorbing), so
     /// the final pull moves the escrow `Funded` -> `Released`.
+    /// AV-588: when an AV-113 price gate is configured, the pull
+    /// routes through `Escrow::claim_share_price_gated` and the
+    /// gate oracle account travels as the first remaining account
+    /// — `ctx.remaining_accounts[0]`, a slot this leg previously
+    /// left unused — feeding the quote via `read_oracle_quote`
+    /// (a missing or short gate oracle account fails closed with
+    /// `PriceGateNotSatisfied`, code 175, exactly like the gated
+    /// `claim`), so a claimant on a price-gated roster escrow
+    /// cannot pull their principal share around the market
+    /// condition. The gate runs before the roster settlement; a
+    /// gate failure flips no claimed bit and consumes nothing.
+    /// Ungated escrows take the plain path with the account
+    /// wiring byte-identical to before — no oracle account
+    /// expected or read. No new instruction: the gate is a check
+    /// inside this handler, not a lifecycle move, so the IDL
+    /// instruction count and the `ShareClaimed` event kind are
+    /// unchanged. (No TWAP variant yet: a TWAP-only escrow's
+    /// roster pull remains ungated by the TWAP gate.)
     pub fn claim_share(ctx: Context<ClaimShare>, claimant: [u8; 32]) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
-        let (payout, fee) = escrow
-            .claim_share(
-                ctx.accounts.claimant.key().to_bytes(),
-                claimant,
-                now,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-588: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated `claim`
+        // (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a claimant
+        // cannot pull a roster share around the market
+        // condition. Ungated escrows take the plain path exactly
+        // as before.
+        let (payout, fee) = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .claim_share_price_gated(
+                    ctx.accounts.claimant.key().to_bytes(),
+                    claimant,
+                    now,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .claim_share(ctx.accounts.claimant.key().to_bytes(), claimant, now)
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` — see `claim`: the
         // payout leg goes to the claimant, the fee leg to the
@@ -4155,6 +4192,26 @@ pub mod escrow_vault {
     /// pull moves the escrow `Funded` -> `Released`. Emits
     /// `ShareClaimed` (no new event kind) with the settle-unit
     /// leg gross in `amounts.payout`.
+    /// AV-588: when an AV-113 price gate is configured, the pull
+    /// routes through
+    /// `Escrow::claim_share_with_settlement_rate_price_gated`
+    /// and the gate oracle account travels as the first
+    /// remaining account — `ctx.remaining_accounts[0]`, a slot
+    /// this leg previously left unused — feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, exactly like the gated `claim_share`), so a
+    /// claimant on a price-gated roster escrow cannot pull
+    /// around the market condition by switching denomination to
+    /// the settlement leg. The gate runs before the AV-525 rate
+    /// gate; a gate failure does not consume the attestation and
+    /// flips no claimed bit. Ungated escrows take the plain
+    /// path with the account wiring byte-identical to before —
+    /// no oracle account expected or read. No new instruction:
+    /// the IDL instruction count and the `ShareClaimed` event
+    /// kind are unchanged. (No TWAP variant yet: a TWAP-only
+    /// escrow's settled roster pull remains ungated by the TWAP
+    /// gate.)
     pub fn claim_share_with_settlement_rate(
         ctx: Context<ClaimShareWithSettlementRate>,
         claimant: [u8; 32],
@@ -4183,14 +4240,39 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        let settled = escrow
-            .claim_share_with_settlement_rate(
-                ctx.accounts.claimant.key().to_bytes(),
-                claimant,
-                now,
-                &attestation,
-            )
-            .map_err(|e| escrow_error(e))?;
+        // AV-588: when a price gate is configured, route through
+        // the price gate first — the gate oracle account is the
+        // first remaining account (this leg previously took no
+        // remaining account), read with the same
+        // `read_oracle_quote` convention as the gated
+        // `claim_share` (missing/short gate oracle data is
+        // `PriceGateNotSatisfied`, code 175), so a claimant
+        // cannot pull around the market condition by switching
+        // denomination to this settlement leg. A gate failure
+        // does not consume the attestation. Ungated escrows take
+        // the plain path exactly as before.
+        let settled = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .claim_share_with_settlement_rate_price_gated(
+                    ctx.accounts.claimant.key().to_bytes(),
+                    claimant,
+                    now,
+                    &attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .claim_share_with_settlement_rate(
+                    ctx.accounts.claimant.key().to_bytes(),
+                    claimant,
+                    now,
+                    &attestation,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` — see `claim_share`:
         // the payout leg goes to the claimant, the fee leg to the
@@ -4253,6 +4335,28 @@ pub mod escrow_vault {
     /// (dust-absorbing), so the final pull moves the escrow
     /// `Funded` -> `Released`. Emits `ShareClaimed` (no new event
     /// kind) with the settle-unit leg gross in `amounts.payout`.
+    /// AV-588: when an AV-113 price gate is configured, the pull
+    /// routes through
+    /// `Escrow::claim_share_with_settlement_rate_oracle_price_gated`
+    /// — the rate oracle stays at `ctx.remaining_accounts[0]`
+    /// decoded by `read_oracle_settlement_rate` exactly as
+    /// before, and the gate oracle account travels as
+    /// `ctx.remaining_accounts[1]` feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// account fails closed with `PriceGateNotSatisfied`, code
+    /// 175, before the rate decode; the two accounts are never
+    /// the same read, because `read_oracle_quote`'s keeper
+    /// 16-byte layout would misread a Pyth rate account's magic
+    /// header as a price), so a claimant on a price-gated
+    /// roster escrow cannot pull around the market condition by
+    /// switching denomination to this oracle-rated settlement
+    /// leg, which needs no attestation at all. Ungated escrows
+    /// take the plain path with the account wiring
+    /// byte-identical to before — only the rate oracle at
+    /// `remaining_accounts[0]`. No new instruction: the IDL
+    /// instruction count and the `ShareClaimed` event kind are
+    /// unchanged. (No TWAP variant yet: a TWAP-only escrow's
+    /// settled roster pull remains ungated by the TWAP gate.)
     pub fn claim_share_with_settlement_rate_oracle(
         ctx: Context<ClaimShareWithSettlementRateOracle>,
         claimant: [u8; 32],
@@ -4260,6 +4364,24 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-588: when a price gate is configured, read the gate
+        // quote first — the gate oracle account is the SECOND
+        // remaining account, fed as the `remaining_accounts[1..]`
+        // slice to `read_oracle_quote` (a missing or short gate
+        // oracle account fails closed with
+        // `PriceGateNotSatisfied`, code 175, before the rate
+        // decode), while the rate oracle stays at
+        // `remaining_accounts[0]` exactly as before. The two
+        // accounts are never the same read: `read_oracle_quote`'s
+        // keeper 16-byte layout would misread a Pyth rate
+        // account's magic header as a price. Ungated escrows
+        // keep the wiring byte-identical to before.
+        let gate_feed = if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts.get(1..).unwrap_or(&[]))?;
+            Some(QuoteFeed(quote))
+        } else {
+            None
+        };
         // AV-535: the oracle rate is decoded from the first
         // remaining account — a Pyth price account validated by
         // the AV-193 adapter, or the keeper 16-byte quote layout
@@ -4267,14 +4389,26 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = escrow
-            .claim_share_with_settlement_rate_oracle(
-                ctx.accounts.claimant.key().to_bytes(),
-                claimant,
-                now,
-                rate,
-            )
-            .map_err(|e| escrow_error(e))?;
+        let settled = if let Some(feed) = &gate_feed {
+            escrow
+                .claim_share_with_settlement_rate_oracle_price_gated(
+                    ctx.accounts.claimant.key().to_bytes(),
+                    claimant,
+                    now,
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .claim_share_with_settlement_rate_oracle(
+                    ctx.accounts.claimant.key().to_bytes(),
+                    claimant,
+                    now,
+                    rate,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` — see `claim_share`:
         // the payout leg goes to the claimant, the fee leg to the
