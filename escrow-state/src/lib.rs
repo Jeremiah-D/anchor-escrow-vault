@@ -25397,14 +25397,16 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// activity). Emits the `ShareClaimed` indexer event on the
     /// Anchor layer.
     ///
-    /// Note: the AV-113 price gate is not evaluated on this path
-    /// itself — when a price gate is configured the handler routes
-    /// through [`Escrow::claim_share_price_gated`] (AV-588),
+    /// Note: neither market gate is evaluated on this path
+    /// itself — when an AV-128 TWAP gate is configured the
+    /// handler routes through
+    /// [`Escrow::claim_share_twap_gated`] (AV-591, TWAP first,
+    /// then the AV-113 price gate when also configured), and
+    /// when only the price gate is configured through
+    /// [`Escrow::claim_share_price_gated`] (AV-588), both
     /// evaluating the gate before the roster settlement, so a
     /// roster pull cannot bypass the market condition the plain
-    /// `claim` routing enforces. (No TWAP variant yet: a
-    /// TWAP-only escrow's roster pull remains ungated by the
-    /// TWAP gate, a separate item.)
+    /// `claim` routing enforces.
     pub fn claim_share(
         &mut self,
         authority: [u8; 32],
@@ -25528,9 +25530,10 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// no-op) — the Anchor `claim_share` handler routes here
     /// only when `price_gate` is `Some`, feeding the gate
     /// oracle account's quote through `remaining_accounts[0]`
-    /// (that leg previously took no remaining account). No
-    /// TWAP variant yet: a TWAP-only escrow's roster pull
-    /// remains ungated by the TWAP gate, a separate item.
+    /// (that leg previously took no remaining account). When
+    /// an AV-128 TWAP gate is configured the handler routes
+    /// through [`Escrow::claim_share_twap_gated`] instead
+    /// (AV-591, twap > price > plain).
     pub fn claim_share_price_gated(
         &mut self,
         authority: [u8; 32],
@@ -25538,6 +25541,61 @@ let fee = self.charge_protocol_fee(claimable)?;
         now: u64,
         feed: &dyn PriceFeed,
     ) -> Result<(u64, u64), EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.claim_share(authority, claimant, now)
+    }
+
+    /// Pull one claimant's share of the locked funds through the
+    /// AV-128 TWAP price gate (AV-591; mirrors
+    /// [`Escrow::claim_share`], AV-149). Same dual-gate ordering
+    /// as [`Escrow::claim_twap_gated`]: the TWAP gate first,
+    /// then the AV-113 single-point price gate when also
+    /// configured — both configured conditions must hold, so a
+    /// roster pull cannot settle on a momentarily spiked spot
+    /// price the window average contradicts, nor on a satisfied
+    /// average under a spot price the single-point gate
+    /// refuses. Both gates run before the roster settlement —
+    /// same gate-first ordering and rationale as
+    /// [`Escrow::claim_share_price_gated`] (AV-588): the oracle
+    /// history is the most failure-prone external input, and
+    /// the gate's existence is already public in the vault
+    /// account bytes, so an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when the
+    /// claimant is not on the roster, the leg was already
+    /// pulled, or the caller is not the claimant. A gate
+    /// failure consumes nothing — `released`, `fees_paid`, the
+    /// claimed bitmask and the state stay untouched, so the
+    /// claimant can retry once the window average holds;
+    /// without this entry point any claimant on a TWAP-gated
+    /// roster escrow could pull their principal share around
+    /// the manipulation-resistant condition, making the plain
+    /// `claim` TWAP gate decorative. Once the gates pass, the
+    /// full AV-149 check order applies unchanged (pause,
+    /// reentrancy, claimant authority, `Funded` state, roster,
+    /// bitmask, milestone refusal, funding-complete, share
+    /// pricing with the dust-absorbing last leg), so the
+    /// payout/fee legs are exactly the plain roster pull's and
+    /// the last pull still moves `Funded -> Released`. With no
+    /// TWAP gate configured this degrades to
+    /// [`Escrow::claim_share_price_gated`] (the
+    /// `require_twap_gate` no-op), and with neither gate to
+    /// plain `claim_share` — the Anchor `claim_share` handler
+    /// routes here only when `twap_gate` is `Some` (twap >
+    /// price > plain), feeding the gate oracle account's quote
+    /// and history through `remaining_accounts[0]`, with the
+    /// evaluation slot read from the Clock sysvar, never an
+    /// instruction param.
+    pub fn claim_share_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        claimant: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
         self.claim_share(authority, claimant, now)
     }
@@ -25587,19 +25645,21 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// audited identity, and the settle-unit legs are transfer
     /// sizings. The quote is reusable within its validity
     /// window (a rate quote, not a one-time voucher) and is
-    /// re-verified on every call. Note: the AV-113 price gate
-    /// is not evaluated on this path itself — when a price
+    /// re-verified on every call. Note: neither market gate is
+    /// evaluated on this path itself — when an AV-128 TWAP
     /// gate is configured the handler routes through
+    /// [`Escrow::claim_share_with_settlement_rate_twap_gated`]
+    /// (AV-591, TWAP first, then the AV-113 price gate when
+    /// also configured), and when only the price gate is
+    /// configured through
     /// [`Escrow::claim_share_with_settlement_rate_price_gated`]
-    /// (AV-588), evaluating the gate before this rate gate, so
-    /// switching denomination cannot bypass the market
-    /// condition the plain `claim_share` routing enforces. The
-    /// dual-signed rate prices the conversion; the gate
-    /// decides whether the pull may happen at all — two
-    /// different questions (the AV-572/AV-586 correction of
-    /// the AV-528 precedent). No TWAP variant yet: a TWAP-only
-    /// escrow's settled roster pull remains ungated by the
-    /// TWAP gate, a separate item.
+    /// (AV-588), both evaluating the gate before this rate
+    /// gate, so switching denomination cannot bypass the
+    /// market condition the plain `claim_share` routing
+    /// enforces. The dual-signed rate prices the conversion;
+    /// the gate decides whether the pull may happen at all —
+    /// two different questions (the AV-572/AV-586 correction
+    /// of the AV-528 precedent).
     pub fn claim_share_with_settlement_rate(
         &mut self,
         authority: [u8; 32],
@@ -25675,8 +25735,11 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// `claim_share_with_settlement_rate` handler routes here
     /// only when `price_gate` is `Some`, feeding the gate
     /// oracle account's quote through `remaining_accounts[0]`
-    /// (that leg previously took no remaining account). No
-    /// TWAP variant yet (a separate item).
+    /// (that leg previously took no remaining account). When
+    /// an AV-128 TWAP gate is configured the handler routes
+    /// through
+    /// [`Escrow::claim_share_with_settlement_rate_twap_gated`]
+    /// instead (AV-591, twap > price > plain).
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
     /// emits [`EscrowEventKind::ShareClaimed`](crate::EscrowEventKind::ShareClaimed)
@@ -25690,6 +25753,73 @@ let fee = self.charge_protocol_fee(claimable)?;
         attestation: &SettlementRateAttestation,
         feed: &dyn PriceFeed,
     ) -> Result<SettledRelease, EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.claim_share_with_settlement_rate(authority, claimant, now, attestation)
+    }
+
+    /// Pull one claimant's share of the locked funds in the
+    /// settlement mint at a dual-signed rate, through the
+    /// AV-128 TWAP price gate (AV-591; mirrors
+    /// [`Escrow::claim_share_with_settlement_rate`], AV-532).
+    /// Same dual-gate ordering as
+    /// [`Escrow::claim_share_twap_gated`]: the TWAP gate first,
+    /// then the AV-113 single-point price gate when also
+    /// configured — both configured conditions must hold, so a
+    /// roster pull cannot settle in stablecoin on a
+    /// momentarily spiked spot price the window average
+    /// contradicts, nor on a satisfied average under a spot
+    /// price the single-point gate refuses. Both gates run
+    /// before the AV-525 rate gate — same gate-first ordering
+    /// and rationale as
+    /// [`Escrow::claim_share_with_settlement_rate_price_gated`]
+    /// (AV-588): the oracle history is the most failure-prone
+    /// external input, and the gate's existence is already
+    /// public in the vault account bytes, so an unsatisfied
+    /// gate answers [`EscrowError::TwapGateNotSatisfied`] even
+    /// when the settlement mint is unbound, the attestation
+    /// would fail verification, the claimant is not on the
+    /// roster, or the caller is not the claimant. A gate
+    /// failure consumes nothing — `released`, `fees_paid`, the
+    /// claimed bitmask and the state stay untouched and the
+    /// attestation is not consumed, so the claimant can retry
+    /// under the same quote once the window average holds;
+    /// without this entry point a claimant on a TWAP-gated (or
+    /// dual-gated) roster escrow could pull their share around
+    /// the manipulation-resistant condition by switching
+    /// denomination to stablecoin on the settlement leg. Once
+    /// the gates pass, the full AV-532 check order applies
+    /// unchanged (settlement-mint binding, allowlist, rate
+    /// verification, then the exact `claim_share` settlement),
+    /// so the settle-unit legs are exactly the plain settled
+    /// roster pull's, the penalty leg stays zero, and the last
+    /// pull still moves `Funded -> Released`. With no TWAP
+    /// gate configured this degrades to
+    /// [`Escrow::claim_share_with_settlement_rate_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate
+    /// to plain `claim_share_with_settlement_rate` — the
+    /// Anchor `claim_share_with_settlement_rate` handler routes
+    /// here only when `twap_gate` is `Some` (twap > price >
+    /// plain), feeding the gate oracle account's quote and
+    /// history through `remaining_accounts[0]`, with the
+    /// evaluation slot read from the Clock sysvar, never an
+    /// instruction param.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
+    /// emits [`EscrowEventKind::ShareClaimed`](crate::EscrowEventKind::ShareClaimed)
+    /// exactly like a plain settled roster pull — the gate is
+    /// a check, not a lifecycle move.
+    pub fn claim_share_with_settlement_rate_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        claimant: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        attestation: &SettlementRateAttestation,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledRelease, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
         self.claim_share_with_settlement_rate(authority, claimant, now, attestation)
     }
@@ -25749,20 +25879,22 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// funded units: funded-unit conservation remains the
     /// audited identity, and the settle-unit legs are transfer
     /// sizings. The oracle price is re-read and re-validated on
-    /// every call (a live quote, not a stored rate). Note: the
-    /// AV-113 price gate is not evaluated on this path itself
-    /// — when a price gate is configured the handler routes
-    /// through
+    /// every call (a live quote, not a stored rate). Note:
+    /// neither market gate is evaluated on this path itself —
+    /// when an AV-128 TWAP gate is configured the handler
+    /// routes through
+    /// [`Escrow::claim_share_with_settlement_rate_oracle_twap_gated`]
+    /// (AV-591, TWAP first, then the AV-113 price gate when
+    /// also configured), and when only the price gate is
+    /// configured through
     /// [`Escrow::claim_share_with_settlement_rate_oracle_price_gated`]
-    /// (AV-588), evaluating the gate before this rate gate, so
-    /// switching denomination cannot bypass the market
-    /// condition the plain `claim_share` routing enforces. The
-    /// oracle rate prices the conversion; the gate decides
-    /// whether the pull may happen at all — two different
-    /// questions (the AV-572/AV-586 correction of the AV-528
-    /// precedent). No TWAP variant yet: a TWAP-only escrow's
-    /// settled roster pull remains ungated by the TWAP gate, a
-    /// separate item.
+    /// (AV-588), both evaluating the gate before this rate
+    /// gate, so switching denomination cannot bypass the
+    /// market condition the plain `claim_share` routing
+    /// enforces. The oracle rate prices the conversion; the
+    /// gate decides whether the pull may happen at all — two
+    /// different questions (the AV-572/AV-586 correction of
+    /// the AV-528 precedent).
     pub fn claim_share_with_settlement_rate_oracle(
         &mut self,
         authority: [u8; 32],
@@ -25848,7 +25980,10 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// `remaining_accounts[1]`; the two accounts are never the
     /// same read, because `read_oracle_quote`'s keeper 16-byte
     /// layout would misread a Pyth rate account's magic header
-    /// as a price. No TWAP variant yet (a separate item).
+    /// as a price. When an AV-128 TWAP gate is configured the
+    /// handler routes through
+    /// [`Escrow::claim_share_with_settlement_rate_oracle_twap_gated`]
+    /// instead (AV-591, twap > price > plain).
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
     /// emits [`EscrowEventKind::ShareClaimed`](crate::EscrowEventKind::ShareClaimed)
@@ -25862,6 +25997,69 @@ let fee = self.charge_protocol_fee(claimable)?;
         rate: SettlementRate,
         feed: &dyn PriceFeed,
     ) -> Result<SettledRelease, EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.claim_share_with_settlement_rate_oracle(authority, claimant, now, rate)
+    }
+
+    /// Pull one claimant's share of the locked funds in the
+    /// settlement mint at a live on-chain oracle rate, through
+    /// the AV-128 TWAP price gate (AV-591; mirrors
+    /// [`Escrow::claim_share_with_settlement_rate_oracle`],
+    /// AV-535). Same dual-gate ordering as
+    /// [`Escrow::claim_share_with_settlement_rate_twap_gated`]:
+    /// the TWAP gate first, then the AV-113 single-point price
+    /// gate when also configured, both before the AV-528 oracle
+    /// rate gate — an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when the
+    /// settlement mint is unbound, the rate is zero, the
+    /// claimant is not on the roster, or the caller is not the
+    /// claimant, and a gate failure consumes nothing —
+    /// `released`, `fees_paid`, the claimed bitmask and the
+    /// state stay untouched, so the claimant can retry once
+    /// the window average holds. Without this entry point a
+    /// claimant on a TWAP-gated (or dual-gated) roster escrow
+    /// could pull their share around the
+    /// manipulation-resistant condition by switching
+    /// denomination on the oracle-rated settlement leg — which
+    /// needs no attestation at all, so a single-point spike
+    /// would unlock the pull. Once the gates pass, the full
+    /// AV-535 check order applies unchanged (settlement-mint
+    /// binding, allowlist, rate sanity, then the exact
+    /// `claim_share` settlement), so the settle-unit legs are
+    /// exactly the plain oracle-rated settled roster pull's,
+    /// the penalty leg stays zero, and the last pull still
+    /// moves `Funded -> Released`. With no TWAP gate configured
+    /// this degrades to
+    /// [`Escrow::claim_share_with_settlement_rate_oracle_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate
+    /// to plain `claim_share_with_settlement_rate_oracle` — the
+    /// Anchor `claim_share_with_settlement_rate_oracle` handler
+    /// routes here only when `twap_gate` is `Some` (twap >
+    /// price > plain), keeping the rate oracle at
+    /// `remaining_accounts[0]` and feeding the gate oracle
+    /// account's quote and history through
+    /// `remaining_accounts[1]`, with the evaluation slot read
+    /// from the Clock sysvar, never an instruction param; the
+    /// two accounts are never the same read, because
+    /// `read_oracle_quote`'s keeper 16-byte layout would
+    /// misread a Pyth rate account's magic header as a price.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
+    /// emits [`EscrowEventKind::ShareClaimed`](crate::EscrowEventKind::ShareClaimed)
+    /// exactly like a plain settled roster pull — the gate is
+    /// a check, not a lifecycle move.
+    pub fn claim_share_with_settlement_rate_oracle_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        claimant: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        rate: SettlementRate,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledRelease, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the single-point
+        // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
         self.claim_share_with_settlement_rate_oracle(authority, claimant, now, rate)
     }
@@ -45697,7 +45895,7 @@ pub(crate) mod anchor_idl_tests {
                 "instruction param; the claimant pulling their own leg — must equal the signer (a stranger, the initializer, or one claimant for another is Unauthorized)",
             )],
             method: "Escrow::claim_share",
-            input_mapping: "claimant <- param; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg; `now` <- clock sysvar (never an instruction param); full check sequence — pause (Paused) -> reentrancy (ReentrantCall) -> claimant authority (Unauthorized unless authority == claimant) -> state (Funded only; InvalidStateTransition otherwise — the roster path closes once the deal leaves Funded) -> roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured) -> bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull) -> config (a milestone plan refuses the pull — InvalidMilestones, the AV-13 claim precedent; the AV-111 funding plan must be complete — FundingIncomplete); the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount); the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule); returns (claimant_payout, fee) so the real build can size the claimant's transfer and the protocol fee; AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the gate runs before the roster/bitmask settlement so a gate failure flips no claimed bit and consumes nothing; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); no TWAP variant yet — a TWAP-only escrow's roster pull remains ungated by the TWAP gate; touches the deadman clock; emits the ShareClaimed indexer event (discriminant 77; the fold books the gross like `Claimed`)",
+            input_mapping: "claimant <- param; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg; `now` <- clock sysvar (never an instruction param); full check sequence — pause (Paused) -> reentrancy (ReentrantCall) -> claimant authority (Unauthorized unless authority == claimant) -> state (Funded only; InvalidStateTransition otherwise — the roster path closes once the deal leaves Funded) -> roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured) -> bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull) -> config (a milestone plan refuses the pull — InvalidMilestones, the AV-13 claim precedent; the AV-111 funding plan must be complete — FundingIncomplete); the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount); the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule); returns (claimant_payout, fee) so the real build can size the claimant's transfer and the protocol fee; AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the gate runs before the roster/bitmask settlement so a gate failure flips no claimed bit and consumes nothing; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); AV-591: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_share_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the roster/bitmask settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and no claimed bit flips, so the claimant retries once the window average holds — a single-point spike cannot unlock the pull), the gate oracle account travels as remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated roster escrow cannot be pulled around the manipulation-resistant condition; with no TWAP gate the AV-588 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ShareClaimed event is unchanged); touches the deadman clock; emits the ShareClaimed indexer event (discriminant 77; the fold books the gross like `Claimed`)",
         },
         InstructionSpec {
             // AV-532: one claimant pulls their own roster leg in
@@ -45747,7 +45945,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::claim_share_with_settlement_rate",
-            input_mapping: "claimant <- param; the attestation's six fields <- params (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature — the attestation travels as discrete instruction params, never as one struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — each leg is priced by the roster's share_bps against the current locked remainder inside claim_share, exactly like plain claim_share; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg, along the claim_share claimant-as-authority shape (one claimant cannot pull another's share; the initializer keeps the release push path, not the roster pull path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the claimant cannot fast-forward the quote's expiry); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-588, see below), then unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, claimant authority, Funded state — a terminal escrow is InvalidStateTransition — roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured), bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull), a milestone plan refuses the pull with InvalidMilestones per AV-15, the AV-111 funding plan must be complete — FundingIncomplete — the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount) — the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule)); AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_with_settlement_rate_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the gate runs before the rate gate and the roster/bitmask settlement, and a gate failure flips no claimed bit and the attestation is not consumed; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); no TWAP variant yet — a TWAP-only escrow's settled roster pull remains ungated by the TWAP gate; returns (claimant_payout, fee, penalty) — the two settle-unit legs (claimant payout, protocol fee) plus a penalty leg that is always zero on this path (claim_share prices no late-delivery penalty leg), each converted from its funded-unit value at the verified rate with floor rounding (see SettlementRate::convert); the funded counters (released, fees_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; the quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call; emits the ShareClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released, the settle-unit leg gross in amounts.payout; no new event kind — the fold books a ShareClaimed gross as released, so an indexer must treat a settle-unit ShareClaimed gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored, the roster region is already reserved)",
+            input_mapping: "claimant <- param; the attestation's six fields <- params (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature — the attestation travels as discrete instruction params, never as one struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); there is no amount param — each leg is priced by the roster's share_bps against the current locked remainder inside claim_share, exactly like plain claim_share; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg, along the claim_share claimant-as-authority shape (one claimant cannot pull another's share; the initializer keeps the release push path, not the roster pull path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the claimant cannot fast-forward the quote's expiry); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-588, see below), then unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, claimant authority, Funded state — a terminal escrow is InvalidStateTransition — roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured), bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull), a milestone plan refuses the pull with InvalidMilestones per AV-15, the AV-111 funding plan must be complete — FundingIncomplete — the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount) — the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule)); AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_with_settlement_rate_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the gate runs before the rate gate and the roster/bitmask settlement, and a gate failure flips no claimed bit and the attestation is not consumed; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); AV-591: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_share_with_settlement_rate_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-525 rate gate and the roster/bitmask settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched, no claimed bit flips and the attestation is not consumed, so the claimant retries under the same quote once the window average holds — a single-point spike cannot unlock the pull), the gate oracle account travels as remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated roster escrow cannot be pulled around the manipulation-resistant condition by switching denomination to this settlement leg; with no TWAP gate the AV-588 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ShareClaimed event is unchanged); returns (claimant_payout, fee, penalty) — the two settle-unit legs (claimant payout, protocol fee) plus a penalty leg that is always zero on this path (claim_share prices no late-delivery penalty leg), each converted from its funded-unit value at the verified rate with floor rounding (see SettlementRate::convert); the funded counters (released, fees_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; the quote is reusable within its validity window (a rate quote, not a one-time voucher) and is re-verified on every call; emits the ShareClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released, the settle-unit leg gross in amounts.payout; no new event kind — the fold books a ShareClaimed gross as released, so an indexer must treat a settle-unit ShareClaimed gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored, the roster region is already reserved)",
         },
         InstructionSpec {
             // AV-535: one claimant pulls their own roster leg in
@@ -45765,7 +45963,7 @@ pub(crate) mod anchor_idl_tests {
                 "instruction param; the claimant pulling their own leg — must equal the signer (a stranger, the initializer, or one claimant for another is Unauthorized)",
             )],
             method: "Escrow::claim_share_with_settlement_rate_oracle",
-            input_mapping: "claimant <- param; no params for the rate — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; there is no amount param — each leg is priced by the roster's share_bps against the current locked remainder inside claim_share, exactly like plain claim_share; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg, along the claim_share claimant-as-authority shape (one claimant cannot pull another's share; the initializer keeps the release push path, not the roster pull path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the claimant cannot fast-forward the quote's freshness); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-588, see below; the handler reads the gate quote before the rate decode), then unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, claimant authority, Funded state — a terminal escrow is InvalidStateTransition — roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured), bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull), a milestone plan refuses the pull with InvalidMilestones per AV-15, the AV-111 funding plan must be complete — FundingIncomplete — the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount) — the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule)); AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_with_settlement_rate_oracle_price_gated instead — the rate oracle stays at remaining_accounts[0] and the gate oracle account travels as remaining_accounts[1], fed as the remaining_accounts[1..] slice to read_oracle_quote before the rate decode, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the two accounts are never the same read (read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), the gate runs before the rate gate and the roster/bitmask settlement, and a gate failure flips no claimed bit and consumes nothing; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); no TWAP variant yet — a TWAP-only escrow's settled roster pull remains ungated by the TWAP gate; returns (claimant_payout, fee, penalty) — the two settle-unit legs (claimant payout, protocol fee) plus a penalty leg that is always zero on this path (claim_share prices no late-delivery penalty leg), each converted from its funded-unit value at the oracle rate with floor rounding (see SettlementRate::convert); the funded counters (released, fees_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); emits the ShareClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released, the settle-unit leg gross in amounts.payout; no new event kind — the fold books a ShareClaimed gross as released, so an indexer must treat a settle-unit ShareClaimed gross as the transfer sizing, not the funded-unit release, the AV-531/AV-532 fold note); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored, the roster region is already reserved)",
+            input_mapping: "claimant <- param; no params for the rate — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; there is no amount param — each leg is priced by the roster's share_bps against the current locked remainder inside claim_share, exactly like plain claim_share; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg, along the claim_share claimant-as-authority shape (one claimant cannot pull another's share; the initializer keeps the release push path, not the roster pull path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the claimant cannot fast-forward the quote's freshness); the pure-logic check order runs — when a price gate is configured the AV-113 price gate runs first (AV-588, see below; the handler reads the gate quote before the rate decode), then unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, claimant authority, Funded state — a terminal escrow is InvalidStateTransition — roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured), bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull), a milestone plan refuses the pull with InvalidMilestones per AV-15, the AV-111 funding plan must be complete — FundingIncomplete — the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount) — the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule)); AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_with_settlement_rate_oracle_price_gated instead — the rate oracle stays at remaining_accounts[0] and the gate oracle account travels as remaining_accounts[1], fed as the remaining_accounts[1..] slice to read_oracle_quote before the rate decode, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), the two accounts are never the same read (read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), the gate runs before the rate gate and the roster/bitmask settlement, and a gate failure flips no claimed bit and consumes nothing; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); AV-591: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_share_with_settlement_rate_oracle_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-528 oracle rate gate and the roster/bitmask settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and no claimed bit flips, so the claimant retries once the window average holds — a single-point spike cannot unlock the pull), the rate oracle stays at remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before and the gate oracle account travels as remaining_accounts[1] feeding read_oracle_history + read_oracle_quote over the remaining_accounts[1..] slice, read before the rate decode (history read before the quote, so a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param; the two accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), so a TWAP-gated roster escrow cannot be pulled around the manipulation-resistant condition by switching denomination to this oracle-rated settlement leg, which needs no attestation at all; with no TWAP gate the AV-588 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0], no gate account expected or read) — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ShareClaimed event is unchanged); returns (claimant_payout, fee, penalty) — the two settle-unit legs (claimant payout, protocol fee) plus a penalty leg that is always zero on this path (claim_share prices no late-delivery penalty leg), each converted from its funded-unit value at the oracle rate with floor rounding (see SettlementRate::convert); the funded counters (released, fees_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); emits the ShareClaimed indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released, the settle-unit leg gross in amounts.payout; no new event kind — the fold books a ShareClaimed gross as released, so an indexer must treat a settle-unit ShareClaimed gross as the transfer sizing, not the funded-unit release, the AV-531/AV-532 fold note); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored, the roster region is already reserved)",
         },
         InstructionSpec {
             // AV-150: freeze the vesting unlock clock (the initializer
@@ -112655,6 +112853,862 @@ pub(crate) mod anchor_idl_tests {
             !oracle.input_mapping.contains("do not apply here"),
             "oracle input_mapping drops the AV-528 not-apply wording"
         );
+    }
+
+    // AV-591: roster share pull (plain + both settlement rate
+    // sources) through the TWAP gate. Fixture: the AV-588
+    // gated-share escrow plus the AV-128 floor gate at
+    // 100_000 over a 100-slot window (300s staleness) when
+    // `twap`, and the AV-113 floor gate when `price`.
+    // Grosses/fees/payouts exactly as AV-588.
+    const SHARE_TWAP_SLOT: u64 = 1_000_000;
+    const SHARE_TWAP_WINDOW: u64 = 100;
+
+    fn twap_share_escrow(twap: bool, price: bool) -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let mut e = Escrow::initialize(
+            init_key.public_key(),
+            taker_key.public_key(),
+            1_000_000,
+            EXPIRES_AT,
+        )
+        .unwrap();
+        if twap {
+            e = e
+                .with_twap_gate_and_staleness(
+                    SHARE_TWAP_WINDOW,
+                    100_000,
+                    PriceDirection::AtOrAbove,
+                    300,
+                )
+                .unwrap();
+        }
+        if price {
+            e = e.with_price_gate(floor_gate()).unwrap();
+        }
+        let mut e = e
+            .with_claimants(&[
+                (SETTLED_SHARE_C1, 3333),
+                (SETTLED_SHARE_C2, 3333),
+                (SETTLED_SHARE_C3, 3334),
+            ])
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(init_key.public_key(), SETTLED_SHARE_FUND_AT)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, init_key, taker_key)
+    }
+
+    /// Constant history covering the full window at `hist_price`
+    /// (TWAP is exactly `hist_price`), latest quote at `spot`.
+    fn share_twap_feed(spot: u64, hist_price: u64, observed_at: u64) -> ScriptedPriceFeed {
+        ScriptedPriceFeed::new(
+            PriceQuote {
+                price: spot,
+                observed_at,
+            },
+            vec![PriceSample {
+                slot: SHARE_TWAP_SLOT - SHARE_TWAP_WINDOW,
+                price: hist_price,
+            }],
+        )
+    }
+
+    #[test]
+    fn claim_share_twap_gate_plain_passes_and_settles_exactly() {
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(true, false);
+        let now = SETTLED_SHARE_NOW;
+        let feed = share_twap_feed(120_000, 120_000, now);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap(),
+            (324_968, 8_332)
+        );
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C2,
+                SETTLED_SHARE_C2,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap(),
+            (324_968, 8_332)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        // Last leg takes the whole remainder (dust-absorbing).
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C3,
+                SETTLED_SHARE_C3,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap(),
+            (325_065, 8_335)
+        );
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 24_999);
+        assert_eq!(e.state(), EscrowState::Released);
+        assert!(e.claimants().unwrap().all_claimed());
+    }
+
+    #[test]
+    fn claim_share_twap_gate_attested_passes_and_settles_exactly() {
+        let (mut e, init_key, taker_key) = twap_share_escrow(true, false);
+        let now = SETTLED_SHARE_NOW;
+        let quote = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let feed = share_twap_feed(120_000, 120_000, now);
+        for (claimant, payout, fee) in [
+            (SETTLED_SHARE_C1, 487_452, 12_498),
+            (SETTLED_SHARE_C2, 487_452, 12_498),
+            (SETTLED_SHARE_C3, 487_597, 12_502),
+        ] {
+            let settled = e
+                .claim_share_with_settlement_rate_twap_gated(
+                    claimant,
+                    claimant,
+                    now,
+                    SHARE_TWAP_SLOT,
+                    &quote,
+                    &feed,
+                )
+                .unwrap();
+            assert_eq!(
+                (settled.payout, settled.fee, settled.penalty),
+                (payout, fee, 0)
+            );
+            assert_eq!(settled.settle_mint, SETTLE_MINT);
+        }
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 24_999);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn claim_share_twap_gate_oracle_passes_and_settles_exactly() {
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(true, false);
+        let now = SETTLED_SHARE_NOW;
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let feed = share_twap_feed(120_000, 120_000, now);
+        for (claimant, payout, fee) in [
+            (SETTLED_SHARE_C1, 487_452, 12_498),
+            (SETTLED_SHARE_C2, 487_452, 12_498),
+            (SETTLED_SHARE_C3, 487_597, 12_502),
+        ] {
+            let settled = e
+                .claim_share_with_settlement_rate_oracle_twap_gated(
+                    claimant,
+                    claimant,
+                    now,
+                    SHARE_TWAP_SLOT,
+                    rate,
+                    &feed,
+                )
+                .unwrap();
+            assert_eq!(
+                (settled.payout, settled.fee, settled.penalty),
+                (payout, fee, 0)
+            );
+            assert_eq!(settled.settle_mint, SETTLE_MINT);
+        }
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 24_999);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn claim_share_twap_gate_plain_spike_refuses_and_retries() {
+        // Spot satisfies the floor, the window average does not:
+        // the TWAP gate refuses and consumes nothing.
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(true, true);
+        let now = SETTLED_SHARE_NOW;
+        let spike = share_twap_feed(120_000, 90_000, now);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::TwapGateNotSatisfied.code(), 186);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert!(
+            !e.claimants().unwrap().is_claimed(0),
+            "gate failure flips no claimed bit"
+        );
+        let feed = share_twap_feed(120_000, 120_000, now);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap(),
+            (324_968, 8_332)
+        );
+        assert!(e.claimants().unwrap().is_claimed(0));
+    }
+
+    #[test]
+    fn claim_share_twap_gate_attested_spike_refuses_and_retries() {
+        let (mut e, init_key, taker_key) = twap_share_escrow(true, true);
+        let now = SETTLED_SHARE_NOW;
+        let quote = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let spike = share_twap_feed(120_000, 90_000, now);
+        assert_eq!(
+            e.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &quote,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert!(!e.claimants().unwrap().is_claimed(0));
+        // The attestation was not consumed: the same quote
+        // settles the same pull once the window average holds.
+        let feed = share_twap_feed(120_000, 120_000, now);
+        let settled = e
+            .claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &quote,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.payout, settled.fee, settled.penalty),
+            (487_452, 12_498, 0)
+        );
+        assert!(e.claimants().unwrap().is_claimed(0));
+    }
+
+    #[test]
+    fn claim_share_twap_gate_oracle_spike_refuses_and_retries() {
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(true, true);
+        let now = SETTLED_SHARE_NOW;
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let spike = share_twap_feed(120_000, 90_000, now);
+        assert_eq!(
+            e.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                rate,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert!(!e.claimants().unwrap().is_claimed(0));
+        let feed = share_twap_feed(120_000, 120_000, now);
+        let settled = e
+            .claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                rate,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.payout, settled.fee, settled.penalty),
+            (487_452, 12_498, 0)
+        );
+        assert!(e.claimants().unwrap().is_claimed(0));
+    }
+
+    #[test]
+    fn claim_share_twap_gate_dual_gate_spot_failure_refuses() {
+        // Both gates configured: the window average holds but
+        // the spot price does not — the single-point gate
+        // refuses on every leg.
+        let now = SETTLED_SHARE_NOW;
+        let dip = share_twap_feed(90_000, 120_000, now);
+        let (mut e, init_key, taker_key) = twap_share_escrow(true, true);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &dip,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let quote = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &quote,
+                &dip,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            e.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                rate,
+                &dip,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert!(!e.claimants().unwrap().is_claimed(0));
+    }
+
+    #[test]
+    fn claim_share_twap_gate_dark_thin_and_stale_refuse() {
+        let now = SETTLED_SHARE_NOW;
+        let (mut e, init_key, taker_key) = twap_share_escrow(true, false);
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &dark,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Thin history: the only sample starts inside the
+        // window, so the left edge is uncovered.
+        let thin = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 200_000,
+                observed_at: now,
+            },
+            vec![PriceSample {
+                slot: SHARE_TWAP_SLOT - 1,
+                price: 200_000,
+            }],
+        );
+        let quote = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &quote,
+                &thin,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let stale = share_twap_feed(200_000, 200_000, now - 301);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            e.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                rate,
+                &stale,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert!(!e.claimants().unwrap().is_claimed(0));
+    }
+
+    #[test]
+    fn claim_share_twap_gate_runs_before_roster_rate_gate_and_authority() {
+        // Gate-first ordering: an unsatisfied TWAP gate answers
+        // TwapGateNotSatisfied even when the claimant is not on
+        // the roster, the settlement mint is unbound, the
+        // attestation signature is tampered, the oracle rate is
+        // zero, or the caller is not the claimant; under a
+        // satisfied gate all refusals still apply unchanged.
+        let now = SETTLED_SHARE_NOW;
+        let spike = share_twap_feed(120_000, 1, now);
+        let feed = share_twap_feed(120_000, 120_000, now);
+        let (mut e, init_key, taker_key) = twap_share_escrow(true, false);
+        assert_eq!(
+            e.claim_share_twap_gated(MALLORY, MALLORY, now, SHARE_TWAP_SLOT, &spike),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.claim_share_twap_gated(MALLORY, MALLORY, now, SHARE_TWAP_SLOT, &feed),
+            Err(EscrowError::ClaimantNotInRoster)
+        );
+        assert_eq!(EscrowError::ClaimantNotInRoster.code(), 209);
+        let mut tampered =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        tampered.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &tampered,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &tampered,
+                &feed,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let zero = SettlementRate {
+            numerator: 0,
+            denominator: 1,
+        };
+        assert_eq!(
+            e.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                zero,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                zero,
+                &feed,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(
+            e.claim_share_twap_gated(MALLORY, SETTLED_SHARE_C1, now, SHARE_TWAP_SLOT, &spike),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.claim_share_twap_gated(MALLORY, SETTLED_SHARE_C1, now, SHARE_TWAP_SLOT, &feed),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+        // Unbound settlement mint: the gate still answers first.
+        let (init_key, taker_key) = settlement_rate_keys();
+        let mut unbound = Escrow::initialize(
+            init_key.public_key(),
+            taker_key.public_key(),
+            1_000_000,
+            EXPIRES_AT,
+        )
+        .unwrap()
+        .with_twap_gate_and_staleness(
+            SHARE_TWAP_WINDOW,
+            100_000,
+            PriceDirection::AtOrAbove,
+            300,
+        )
+        .unwrap()
+        .with_claimants(&[(SETTLED_SHARE_C1, 5000), (SETTLED_SHARE_C2, 5000)])
+        .unwrap()
+        .with_protocol_fee(250)
+        .unwrap();
+        unbound
+            .fund(init_key.public_key(), SETTLED_SHARE_FUND_AT)
+            .unwrap();
+        let quote = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            unbound.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &quote,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        assert_eq!(
+            unbound.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                rate,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            unbound.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &quote,
+                &feed,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(
+            unbound.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                rate,
+                &feed,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(unbound.released_amount(), 0);
+        assert!(!unbound.claimants().unwrap().is_claimed(0));
+    }
+
+    #[test]
+    fn claim_share_twap_gate_without_twap_degrades_to_price_and_plain() {
+        let now = SETTLED_SHARE_NOW;
+        // Price gate only: the twap entry point still enforces
+        // the single-point gate.
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(false, true);
+        let low = share_twap_feed(90_000, 90_000, now);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &low,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        let feed = share_twap_feed(120_000, 1, now);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap(),
+            (324_968, 8_332)
+        );
+        // Neither gate: exactly the plain pulls, dark feed and
+        // all.
+        let dark = ScriptedPriceFeed::empty();
+        let (mut e, init_key, taker_key) = twap_share_escrow(false, false);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &dark,
+            )
+            .unwrap(),
+            (324_968, 8_332)
+        );
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(false, false);
+        let quote = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                &quote,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.payout, settled.fee, settled.penalty),
+            (487_452, 12_498, 0)
+        );
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(false, false);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let settled = e
+            .claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                SHARE_TWAP_SLOT,
+                rate,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.payout, settled.fee, settled.penalty),
+            (487_452, 12_498, 0)
+        );
+        assert_eq!(e.released_amount(), 333_300);
+    }
+
+    #[test]
+    fn claim_share_twap_gate_last_leg_still_gated_and_releases() {
+        // The gate is still enforced on the closing pull; once
+        // it holds the last leg takes the whole remainder and
+        // the escrow moves Funded -> Released.
+        let now = SETTLED_SHARE_NOW;
+        let (mut e, _init_key, _taker_key) = twap_share_escrow(true, false);
+        let feed = share_twap_feed(120_000, 120_000, now);
+        e.claim_share_twap_gated(
+            SETTLED_SHARE_C1,
+            SETTLED_SHARE_C1,
+            now,
+            SHARE_TWAP_SLOT,
+            &feed,
+        )
+        .unwrap();
+        e.claim_share_twap_gated(
+            SETTLED_SHARE_C2,
+            SETTLED_SHARE_C2,
+            now,
+            SHARE_TWAP_SLOT,
+            &feed,
+        )
+        .unwrap();
+        let spike = share_twap_feed(120_000, 1, now);
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C3,
+                SETTLED_SHARE_C3,
+                now,
+                SHARE_TWAP_SLOT,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert!(!e.claimants().unwrap().is_claimed(2));
+        assert_eq!(
+            e.claim_share_twap_gated(
+                SETTLED_SHARE_C3,
+                SETTLED_SHARE_C3,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap(),
+            (325_065, 8_335)
+        );
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 1_000_000);
+    }
+
+    #[test]
+    fn claim_share_twap_gate_indexed_mirrors_emit_share_claimed() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        let now = SETTLED_SHARE_NOW;
+        let spike = share_twap_feed(120_000, 1, now);
+        let feed = share_twap_feed(120_000, 120_000, now);
+        // Attested leg mirror.
+        let (e, init_key, taker_key) = twap_share_escrow(true, false);
+        let quote = settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut ix = IndexedEscrow::wrap([0xEA; 32], e);
+        assert_eq!(
+            ix.claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                &quote,
+                now,
+                SHARE_TWAP_SLOT,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .claim_share_with_settlement_rate_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                &quote,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.payout, settled.fee, settled.penalty),
+            (487_452, 12_498, 0)
+        );
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ShareClaimed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 499_950, "settle-unit leg gross");
+        assert_eq!(ev.amounts.fee, 12_498);
+        // Oracle leg mirror.
+        let (e, _init_key, _taker_key) = twap_share_escrow(true, false);
+        let rate = oracle_rate_from_pyth(150_000_000, now);
+        let mut ix = IndexedEscrow::wrap([0xEA; 32], e);
+        assert_eq!(
+            ix.claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                rate,
+                now,
+                SHARE_TWAP_SLOT,
+                &spike,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .claim_share_with_settlement_rate_oracle_twap_gated(
+                SETTLED_SHARE_C1,
+                SETTLED_SHARE_C1,
+                now,
+                rate,
+                now,
+                SHARE_TWAP_SLOT,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!(
+            (settled.payout, settled.fee, settled.penalty),
+            (487_452, 12_498, 0)
+        );
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ShareClaimed);
+        assert_eq!(ev.amounts.payout, 499_950, "settle-unit leg gross");
+        assert_eq!(ev.amounts.fee, 12_498);
+    }
+
+    #[test]
+    fn claim_share_twap_gate_handler_specs_pinned() {
+        // AV-591: no new instruction — the existing roster-pull
+        // handlers auto-route through the TWAP gate when one is
+        // configured (twap > price > plain). Plain and attested
+        // legs take the gate oracle at remaining_accounts[0]
+        // feeding read_oracle_history + read_oracle_quote; the
+        // oracle leg keeps the rate oracle at
+        // remaining_accounts[0] and takes the gate oracle at
+        // remaining_accounts[1], read as the [1..] slice before
+        // the rate decode, never reusing one account for both
+        // reads (a missing/short gate account fails closed
+        // before the rate account is ever misread as a quote).
+        // The evaluation slot comes from the clock sysvar; the
+        // ungated wiring is unchanged. (The Anchor handlers
+        // themselves need a live Context, so the wiring contract
+        // is pinned here in the instruction specs, the
+        // AV-587/AV-588 handler-test precedent.)
+        let plain = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_share")
+            .expect("INSTRUCTIONS carries claim_share");
+        assert_eq!(plain.method, "Escrow::claim_share");
+        for phrase in [
+            "AV-591",
+            "claim_share_twap_gated",
+            "TwapGateNotSatisfied",
+            "twap > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "fails closed",
+            "clock sysvar",
+            "byte-identical",
+            "ShareClaimed",
+        ] {
+            assert!(
+                plain.input_mapping.contains(phrase),
+                "plain input_mapping must mention {phrase}"
+            );
+        }
+        let attested = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_share_with_settlement_rate")
+            .expect("INSTRUCTIONS carries claim_share_with_settlement_rate");
+        assert_eq!(attested.method, "Escrow::claim_share_with_settlement_rate");
+        for phrase in [
+            "AV-591",
+            "claim_share_with_settlement_rate_twap_gated",
+            "TwapGateNotSatisfied",
+            "twap > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "fails closed",
+            "clock sysvar",
+            "byte-identical",
+            "ShareClaimed",
+            "not consumed",
+        ] {
+            assert!(
+                attested.input_mapping.contains(phrase),
+                "attested input_mapping must mention {phrase}"
+            );
+        }
+        let oracle = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "claim_share_with_settlement_rate_oracle")
+            .expect("INSTRUCTIONS carries claim_share_with_settlement_rate_oracle");
+        assert_eq!(
+            oracle.method,
+            "Escrow::claim_share_with_settlement_rate_oracle"
+        );
+        for phrase in [
+            "AV-591",
+            "claim_share_with_settlement_rate_oracle_twap_gated",
+            "TwapGateNotSatisfied",
+            "twap > price > plain",
+            "read_oracle_history",
+            "remaining_accounts[0]",
+            "remaining_accounts[1]",
+            "remaining_accounts[1..]",
+            "before the rate decode",
+            "fails closed",
+            "clock sysvar",
+            "byte-identical",
+            "ShareClaimed",
+            "magic header",
+        ] {
+            assert!(
+                oracle.input_mapping.contains(phrase),
+                "oracle input_mapping must mention {phrase}"
+            );
+        }
     }
 
     // AV-589: interest harvest (plain + both settlement rate
