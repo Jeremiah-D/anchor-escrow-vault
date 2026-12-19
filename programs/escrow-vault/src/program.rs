@@ -4823,7 +4823,26 @@ pub mod escrow_vault {
     /// `payout_to` is caller-chosen). `vault.interest_paid`
     /// accumulates the payout in place; the real build funds the
     /// transfer from the vault's yield holdings.
-    /// AV-589: when an AV-113 price gate is configured, the
+    /// AV-592: when an AV-128 TWAP gate is configured, the
+    /// harvest routes through `Escrow::claim_interest_twap_gated`
+    /// first (twap > price > plain, the `claim` routing
+    /// priority) and the gate oracle account travels as the
+    /// first remaining account feeding quote + history via
+    /// `read_oracle_history` / `read_oracle_quote` (history
+    /// read before the quote, so a missing or short gate oracle
+    /// account, or history that does not cover the full window,
+    /// fails closed with `TwapGateNotSatisfied`, code 186,
+    /// exactly like the gated `claim_share`; the evaluation
+    /// slot is read from the Clock sysvar, never an instruction
+    /// param), so the taker on a TWAP-gated escrow cannot
+    /// harvest the yield leg around the
+    /// manipulation-resistant condition — a single-point spike
+    /// cannot unlock the harvest — and a configured AV-113
+    /// single-point gate is enforced next, inside the same
+    /// entry point. The gates run before the taker/yield gates;
+    /// a gate failure settles and takes no accrued interest and
+    /// touches neither `interest_paid` nor the deadman clock.
+    /// AV-589: when only an AV-113 price gate is configured, the
     /// harvest routes through `Escrow::claim_interest_price_gated`
     /// and the gate oracle account travels as the first remaining
     /// account — `ctx.remaining_accounts[0]`, a slot this leg
@@ -4840,21 +4859,43 @@ pub mod escrow_vault {
     /// oracle account expected or read. No new instruction: the
     /// gate is a check inside this handler, not a lifecycle
     /// move, so the IDL instruction count and the event kinds
-    /// are unchanged. (No TWAP variant yet: a TWAP-only
-    /// escrow's yield harvest remains ungated by the TWAP gate.)
+    /// are unchanged.
     pub fn claim_interest(ctx: Context<ClaimInterest>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        // AV-589: when a price gate is configured, route through
-        // the price gate first — the gate oracle account is the
-        // first remaining account (this leg previously took no
-        // remaining account), read with the same
+        // AV-592: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_history` / `read_oracle_quote` convention
+        // as the gated `claim_share` (history before quote, so
+        // missing/short gate oracle data or thin history fails
+        // closed with `TwapGateNotSatisfied`, code 186, a dark
+        // oracle fails the gate, never passes silently), and the
+        // evaluation slot comes from the Clock sysvar — never an
+        // instruction param, so the taker cannot pick a
+        // friendlier window. The twap-gated entry point also
+        // enforces the AV-113 single-point gate when both are
+        // configured, so the TWAP gate takes precedence in
+        // routing. A gate failure settles and takes no accrued
+        // interest.
+        // AV-589: when only a price gate is configured, route
+        // through the price gate first — the gate oracle account
+        // is the first remaining account (this leg previously
+        // took no remaining account), read with the same
         // `read_oracle_quote` convention as the gated
         // `claim_share` (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so the taker
         // cannot harvest the yield around the market condition.
         // Ungated escrows take the plain path exactly as before.
-        let paid = if escrow.price_gate().is_some() {
+        let paid = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .claim_interest_twap_gated(ctx.accounts.taker.key().to_bytes(), now, slot, &feed)
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
@@ -4897,7 +4938,28 @@ pub mod escrow_vault {
     /// late-delivery penalty leg). Emits `Claimed` (no new event
     /// kind) with the settle-unit interest payout in `payout`
     /// (`from == to == Funded` — a harvest never leaves `Funded`).
-    /// AV-589: when an AV-113 price gate is configured, the
+    /// AV-592: when an AV-128 TWAP gate is configured, the
+    /// harvest routes through
+    /// `Escrow::claim_interest_with_settlement_rate_twap_gated`
+    /// first (twap > price > plain, the `claim` routing
+    /// priority) and the gate oracle account travels as the
+    /// first remaining account feeding quote + history via
+    /// `read_oracle_history` / `read_oracle_quote` (history
+    /// read before the quote, so a missing or short gate oracle
+    /// account, or history that does not cover the full window,
+    /// fails closed with `TwapGateNotSatisfied`, code 186,
+    /// exactly like the gated `claim_interest`; the evaluation
+    /// slot is read from the Clock sysvar, never an instruction
+    /// param), so the taker on a TWAP-gated escrow cannot
+    /// harvest around the manipulation-resistant condition by
+    /// switching denomination to this settlement leg — a
+    /// single-point spike cannot unlock the harvest — and a
+    /// configured AV-113 single-point gate is enforced next,
+    /// inside the same entry point. The gates run before the
+    /// taker/yield gates and the AV-525 rate gate; a gate
+    /// failure does not consume the attestation and settles and
+    /// takes no accrued interest.
+    /// AV-589: when only an AV-113 price gate is configured, the
     /// harvest routes through
     /// `Escrow::claim_interest_with_settlement_rate_price_gated`
     /// and the gate oracle account travels as the first
@@ -4915,9 +4977,7 @@ pub mod escrow_vault {
     /// with the account wiring byte-identical to before — no
     /// oracle account expected or read. No new instruction:
     /// the IDL instruction count and the `Claimed` event kind
-    /// are unchanged. (No TWAP variant yet: a TWAP-only
-    /// escrow's settled yield harvest remains ungated by the
-    /// TWAP gate.)
+    /// are unchanged.
     pub fn claim_interest_with_settlement_rate(
         ctx: Context<ClaimInterestWithSettlementRate>,
         settle_mint: Pubkey,
@@ -4945,10 +5005,25 @@ pub mod escrow_vault {
             initializer_signature,
             taker_signature,
         };
-        // AV-589: when a price gate is configured, route through
-        // the price gate first — the gate oracle account is the
-        // first remaining account (this leg previously took no
-        // remaining account), read with the same
+        // AV-592: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_history` / `read_oracle_quote` convention
+        // as the gated `claim_interest` (history before quote,
+        // so missing/short gate oracle data or thin history
+        // fails closed with `TwapGateNotSatisfied`, code 186, a
+        // dark oracle fails the gate, never passes silently),
+        // and the evaluation slot comes from the Clock sysvar —
+        // never an instruction param, so the taker cannot pick
+        // a friendlier window. The twap-gated entry point also
+        // enforces the AV-113 single-point gate when both are
+        // configured, so the TWAP gate takes precedence in
+        // routing. A gate failure does not consume the
+        // attestation and settles and takes no accrued interest.
+        // AV-589: when only a price gate is configured, route
+        // through the price gate first — the gate oracle account
+        // is the first remaining account (this leg previously
+        // took no remaining account), read with the same
         // `read_oracle_quote` convention as the gated
         // `claim_interest` (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so the taker
@@ -4956,7 +5031,21 @@ pub mod escrow_vault {
         // switching denomination to this settlement leg. A gate
         // failure does not consume the attestation. Ungated
         // escrows take the plain path exactly as before.
-        let settled = if escrow.price_gate().is_some() {
+        let settled = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .claim_interest_with_settlement_rate_twap_gated(
+                    ctx.accounts.taker.key().to_bytes(),
+                    now,
+                    slot,
+                    &attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
@@ -5032,7 +5121,34 @@ pub mod escrow_vault {
     /// Emits `Claimed` (no new event kind) with the settle-unit
     /// interest payout in `payout` (`from == to == Funded` — a
     /// harvest never leaves `Funded`).
-    /// AV-589: when an AV-113 price gate is configured, the
+    /// AV-592: when an AV-128 TWAP gate is configured, the
+    /// harvest routes through
+    /// `Escrow::claim_interest_with_settlement_rate_oracle_twap_gated`
+    /// first (twap > price > plain, the `claim` routing
+    /// priority) — the rate oracle stays at
+    /// `ctx.remaining_accounts[0]` decoded by
+    /// `read_oracle_settlement_rate` exactly as before, and the
+    /// gate oracle account travels as
+    /// `ctx.remaining_accounts[1]` feeding quote + history via
+    /// `read_oracle_history` / `read_oracle_quote` over the
+    /// `remaining_accounts[1..]` slice (history read before the
+    /// quote, so a missing or short gate oracle account, or
+    /// history that does not cover the full window, fails
+    /// closed with `TwapGateNotSatisfied`, code 186, before the
+    /// rate decode; the evaluation slot is read from the Clock
+    /// sysvar, never an instruction param; the two accounts are
+    /// never the same read, because `read_oracle_quote`'s keeper
+    /// 16-byte layout would misread a Pyth rate account's magic
+    /// header as a price), so the taker on a TWAP-gated escrow
+    /// cannot harvest around the manipulation-resistant
+    /// condition by switching denomination to this oracle-rated
+    /// settlement leg, which needs no attestation at all — a
+    /// single-point spike cannot unlock the harvest — and a
+    /// configured AV-113 single-point gate is enforced next,
+    /// inside the same entry point. A gate failure settles and
+    /// takes no accrued interest and does not anchor the claim
+    /// cooldown.
+    /// AV-589: when only an AV-113 price gate is configured, the
     /// harvest routes through
     /// `Escrow::claim_interest_with_settlement_rate_oracle_price_gated`
     /// — the rate oracle stays at `ctx.remaining_accounts[0]`
@@ -5054,8 +5170,7 @@ pub mod escrow_vault {
     /// before — only the rate oracle at
     /// `remaining_accounts[0]`. No new instruction: the IDL
     /// instruction count and the `Claimed` event kind are
-    /// unchanged. (No TWAP variant yet: a TWAP-only escrow's
-    /// settled yield harvest remains ungated by the TWAP gate.)
+    /// unchanged.
     pub fn claim_interest_with_settlement_rate_oracle(
         ctx: Context<ClaimInterestWithSettlementRateOracle>,
     ) -> Result<(u64, u64, u64)> {
@@ -5080,20 +5195,48 @@ pub mod escrow_vault {
         if !escrow.is_claim_cooldown_eligible(slot) {
             return Err(escrow_error(escrow_state::EscrowError::InvalidClaimCooldown));
         }
-        // AV-589: when a price gate is configured, read the gate
-        // quote first — the gate oracle account is the SECOND
-        // remaining account, fed as the `remaining_accounts[1..]`
-        // slice to `read_oracle_quote` (a missing or short gate
-        // oracle account fails closed with
-        // `PriceGateNotSatisfied`, code 175, before the rate
-        // decode), while the rate oracle stays at
+        // AV-592: when a TWAP gate is configured, read the gate
+        // history + quote first — the gate oracle account is the
+        // SECOND remaining account, fed as the
+        // `remaining_accounts[1..]` slice to
+        // `read_oracle_history` / `read_oracle_quote` (history
+        // before quote, so a missing or short gate oracle
+        // account fails closed as `TwapGateNotSatisfied`, code
+        // 186, not the price gate's error, before the rate
+        // decode; thin history that does not cover the full
+        // window also fails closed), while the rate oracle stays
+        // at `remaining_accounts[0]` exactly as before. The two
+        // accounts are never the same read: `read_oracle_quote`'s
+        // keeper 16-byte layout would misread a Pyth rate
+        // account's magic header as a price. The twap-gated entry
+        // point also enforces the AV-113 single-point gate when
+        // both are configured, so the TWAP gate takes precedence
+        // in routing, and the evaluation slot comes from the
+        // Clock sysvar — never an instruction param, so the
+        // taker cannot pick a friendlier window. A gate failure
+        // does not anchor the claim cooldown below.
+        // AV-589: when only a price gate is configured, read the
+        // gate quote first — the gate oracle account is the
+        // SECOND remaining account, fed as the
+        // `remaining_accounts[1..]` slice to `read_oracle_quote`
+        // (a missing or short gate oracle account fails closed
+        // with `PriceGateNotSatisfied`, code 175, before the
+        // rate decode), while the rate oracle stays at
         // `remaining_accounts[0]` exactly as before. The two
         // accounts are never the same read: `read_oracle_quote`'s
         // keeper 16-byte layout would misread a Pyth rate
         // account's magic header as a price. A gate failure does
         // not anchor the claim cooldown below. Ungated escrows
         // keep the wiring byte-identical to before.
-        let gate_feed = if escrow.price_gate().is_some() {
+        let twap_feed = if escrow.twap_gate().is_some() {
+            let gate_accounts = ctx.remaining_accounts.get(1..).unwrap_or(&[]);
+            let history = read_oracle_history(gate_accounts)?;
+            let quote = read_oracle_quote(gate_accounts)?;
+            Some(TwapFeed { quote, history })
+        } else {
+            None
+        };
+        let gate_feed = if twap_feed.is_none() && escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts.get(1..).unwrap_or(&[]))?;
             Some(QuoteFeed(quote))
         } else {
@@ -5106,7 +5249,18 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = if let Some(feed) = &gate_feed {
+        let settled = if let Some(feed) = &twap_feed {
+            let slot = Clock::get()?.slot;
+            escrow
+                .claim_interest_with_settlement_rate_oracle_twap_gated(
+                    ctx.accounts.taker.key().to_bytes(),
+                    now,
+                    slot,
+                    rate,
+                    feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if let Some(feed) = &gate_feed {
             escrow
                 .claim_interest_with_settlement_rate_oracle_price_gated(
                     ctx.accounts.taker.key().to_bytes(),

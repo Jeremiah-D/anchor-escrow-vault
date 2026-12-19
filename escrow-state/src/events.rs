@@ -13845,6 +13845,78 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Claim the accrued yield in the settlement mint at a
+    /// dual-signed rate, through the AV-128 TWAP price gate
+    /// (mirrors
+    /// [`Escrow::claim_interest_with_settlement_rate_twap_gated`],
+    /// AV-592). Emits `Claimed` with the settle-unit interest
+    /// payout exactly like
+    /// [`IndexedEscrow::claim_interest_with_settlement_rate`]
+    /// (`from == to == Funded` — a harvest moves no principal);
+    /// a gate failure (TWAP first, then the single-point price
+    /// gate when configured) emits nothing, settles and takes
+    /// no accrued interest, and does not consume the
+    /// attestation. `at` is both the event timestamp and the
+    /// state machine's `now` (gate staleness sees the same
+    /// clock); `now_slot` is the TWAP window's evaluation slot.
+    ///
+    /// [`Escrow::claim_interest_with_settlement_rate_twap_gated`]: super::Escrow::claim_interest_with_settlement_rate_twap_gated
+    pub fn claim_interest_with_settlement_rate_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.claim_interest_with_settlement_rate_twap_gated(
+            authority,
+            at,
+            now_slot,
+            attestation,
+            feed,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit interest payout rides the `Claimed`
+        // event exactly like the plain settled harvest's. It
+        // saturates rather than wraps: the payout leg is a
+        // floored conversion that saturates at u64::MAX on a
+        // pathological rate (see `SettlementRate::convert`), so
+        // the event payout saturates with it.
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(settled.payout, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the settled interest payout —
+        // in settle units here, like the event above (the
+        // funded-unit harvest is recorded in `interest_paid`).
+        self.stamp_memo(MemoTransition::Claim, settled.payout);
+        Ok(settled)
+    }
+
     /// Claim the accrued yield in the settlement mint at a live
     /// on-chain oracle rate (mirrors
     /// [`Escrow::claim_interest_with_settlement_rate_oracle`],
@@ -13965,6 +14037,76 @@ impl IndexedEscrow {
             .inner
             .claim_interest_with_settlement_rate_oracle_price_gated(
                 authority, at, rate, feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit interest payout rides the `Claimed`
+        // event exactly like the plain settled harvest's. It
+        // saturates rather than wraps: the payout leg is a
+        // floored conversion that saturates at u64::MAX on a
+        // pathological rate (see `SettlementRate::convert`), so
+        // the event payout saturates with it.
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(settled.payout, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the settled interest payout —
+        // in settle units here, like the event above (the
+        // funded-unit harvest is recorded in `interest_paid`).
+        self.stamp_memo(MemoTransition::Claim, settled.payout);
+        Ok(settled)
+    }
+
+    /// Claim the accrued yield in the settlement mint at a live
+    /// on-chain oracle rate, through the AV-128 TWAP price
+    /// gate (mirrors
+    /// [`Escrow::claim_interest_with_settlement_rate_oracle_twap_gated`],
+    /// AV-592). Emits `Claimed` with the settle-unit interest
+    /// payout exactly like
+    /// [`IndexedEscrow::claim_interest_with_settlement_rate_oracle`]
+    /// (`from == to == Funded` — a harvest moves no principal);
+    /// a gate failure (TWAP first, then the single-point price
+    /// gate when configured) emits nothing and settles and
+    /// takes no accrued interest. `at` is both the event
+    /// timestamp and the state machine's `now` (gate staleness
+    /// sees the same clock); `now_slot` is the TWAP window's
+    /// evaluation slot.
+    ///
+    /// [`Escrow::claim_interest_with_settlement_rate_oracle_twap_gated`]: super::Escrow::claim_interest_with_settlement_rate_oracle_twap_gated
+    pub fn claim_interest_with_settlement_rate_oracle_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        rate: crate::SettlementRate,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .claim_interest_with_settlement_rate_oracle_twap_gated(
+                authority, at, now_slot, rate, feed,
             );
         let settled = match result {
             Ok(v) => v,
