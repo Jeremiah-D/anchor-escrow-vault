@@ -2755,7 +2755,34 @@ pub mod escrow_vault {
     /// rolls back with `SlippageExceeded` (code 195); `0` disables the
     /// floor. Returns `(taker_payout, fee)`; the CPI audit
     /// (`cpi_target` + `cpi_accounts_hash`) rides on the `Released`
-    /// event.
+    /// event. AV-600: when an AV-128 TWAP gate is configured,
+    /// the handler routes through
+    /// `Escrow::release_via_cpi_twap_gated` instead — routing
+    /// priority TWAP > plain (there is no price-gated CPI
+    /// variant, and when both gates are configured the AV-113
+    /// price gate is not separately evaluated on the CPI path,
+    /// mirroring AV-597) — and the gate oracle account trails
+    /// the CPI accounts as the last remaining account
+    /// (`remaining_accounts[0]` stays the target program and
+    /// `remaining_accounts[1..len-1]` its instruction
+    /// accounts, so the CPI account positions never shift),
+    /// feeding quote + history via `read_oracle_history` +
+    /// `read_oracle_quote` (history read before the quote, so
+    /// a missing or short gate oracle fails closed with
+    /// `TwapGateNotSatisfied`, code 186, as does history that
+    /// does not cover the full window); the evaluation slot is
+    /// the clock sysvar slot — never an instruction param, so
+    /// the initializer cannot pick a friendlier window. The
+    /// TWAP gate runs first, before the pause guard, the
+    /// authority check, the invocation-shape and allowlist
+    /// checks, the slippage floor, and the executor, so a
+    /// gate failure never invokes the untrusted target and
+    /// the same CPI release retries once the window average
+    /// holds. With no TWAP gate the plain wiring above applies
+    /// byte-identical. No new instruction: the gate is a
+    /// check inside this handler, not a lifecycle move, so
+    /// the IDL instruction count and the `Released` event
+    /// kind are unchanged.
     pub fn release_via_cpi(
         ctx: Context<ReleaseViaCpi>,
         amount: u64,
@@ -2767,14 +2794,53 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar — never
         // an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        // Build the third-party invocation from the remaining accounts:
-        // [0] is the target program, [1..] its instruction accounts.
-        let invocation = cpi_invocation_from_remaining_accounts(
-            ctx.remaining_accounts,
-            cpi_data,
-        )?;
-        let (payout, fee, receipt) = escrow
-            .release_via_cpi(
+        // AV-600: when a TWAP gate is configured, route through
+        // the TWAP gate first (TWAP > plain) — the gate oracle
+        // account trails the CPI accounts as the last remaining
+        // account, read with the same `read_oracle_history` /
+        // `read_oracle_quote` convention as the gated `release`
+        // (history read before the quote, so a missing or short
+        // gate oracle is `TwapGateNotSatisfied`, code 186), and
+        // the evaluation slot is the clock sysvar slot, so a
+        // single-point spike cannot unlock a TWAP-gated vault
+        // through the CPI leg into a third-party program.
+        // Ungated escrows keep the plain wiring byte-identical.
+        // Build the third-party invocation from the remaining
+        // accounts: [0] is the target program, [1..] its
+        // instruction accounts — on the TWAP route the trailing
+        // oracle account is split off first, so the CPI account
+        // positions never shift.
+        let (invocation, twap_feed) = if escrow.twap_gate().is_some() {
+            let split = ctx.remaining_accounts.len().saturating_sub(1);
+            let (cpi_accounts, oracle) = ctx.remaining_accounts.split_at(split);
+            let history = read_oracle_history(oracle)?;
+            let quote = read_oracle_quote(oracle)?;
+            (
+                cpi_invocation_from_remaining_accounts(cpi_accounts, cpi_data)?,
+                Some(TwapFeed { quote, history }),
+            )
+        } else {
+            (
+                cpi_invocation_from_remaining_accounts(ctx.remaining_accounts, cpi_data)?,
+                None,
+            )
+        };
+        let (payout, fee, receipt) = if let Some(feed) = &twap_feed {
+            let slot = Clock::get()?.slot;
+            escrow.release_via_cpi_twap_gated(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
+                slot,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                min_payout,
+                &invocation,
+                |inv| cpi_invoke_target(&ctx, inv),
+                feed,
+            )
+        } else {
+            escrow.release_via_cpi(
                 ctx.accounts.initializer.key().to_bytes(),
                 now,
                 amount,
@@ -2808,7 +2874,8 @@ pub mod escrow_vault {
                 // invoke aborts the transaction.
                 |inv| cpi_invoke_target(&ctx, inv),
             )
-            .map_err(|e| escrow_error(e))?;
+        }
+        .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: `payout + fee` is the gross amount (== the `amount`
         // param); partial releases carry from == to == Funded, the

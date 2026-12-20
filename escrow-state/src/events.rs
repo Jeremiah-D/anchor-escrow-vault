@@ -9548,6 +9548,92 @@ impl IndexedEscrow {
         Ok((payout, fee, receipt))
     }
 
+    /// Release `amount` routed through a third-party program via
+    /// CPI through the AV-128 oracle TWAP gate (mirrors
+    /// [`Escrow::release_via_cpi_twap_gated`], AV-600). Emits
+    /// `Released` with the CPI audit exactly like
+    /// [`IndexedEscrow::release_via_cpi`] — the gate is a check,
+    /// not a lifecycle move, so no new event kind. A gate
+    /// failure (unsatisfied, stale, dark, or thin-history feed)
+    /// emits nothing, moves nothing, and never invokes the
+    /// executor, so the same CPI release retries once the
+    /// window average holds. `at` doubles as the state
+    /// machine's `now` (gate staleness sees the same clock) and
+    /// the event timestamp; `slot` is the current Solana slot
+    /// (the clock sysvar on-chain, never an instruction param)
+    /// and doubles as the TWAP window's right edge.
+    ///
+    /// [`Escrow::release_via_cpi_twap_gated`]: super::Escrow::release_via_cpi_twap_gated
+    /// [`IndexedEscrow::release_via_cpi`]: IndexedEscrow::release_via_cpi
+    pub fn release_via_cpi_twap_gated<F>(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        min_payout: u64,
+        at: u64,
+        slot: u64,
+        cpi: &CpiInvocation,
+        execute_cpi: F,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64, CpiReceipt), EscrowError>
+    where
+        F: FnOnce(&CpiInvocation) -> Result<u64, CpiError>,
+    {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The TWAP gate itself runs before the
+        // pause guard and the executor (see
+        // `Escrow::release_via_cpi_twap_gated`); a gate failure
+        // is not a reentrant entry and emits nothing.
+        // AV-133: scheduled auto-recovery before the transition
+        // (the inner method repeats the check idempotently; a
+        // gate failure restores it, so nothing is written).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_via_cpi_twap_gated(
+            authority,
+            at,
+            slot,
+            amount,
+            mint,
+            payout_to,
+            min_payout,
+            cpi,
+            execute_cpi,
+            feed,
+        );
+        let (payout, fee, receipt) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `amount` is the gross payout by construction
+        // (`payout + fee == amount`); it cannot overflow u64
+        // addition.
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(amount, fee),
+            at,
+            None,
+            None,
+            Some(CpiRouteAudit {
+                target: receipt.cpi_target,
+                accounts_hash: receipt.accounts_hash,
+                return_data: None,
+            }),
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee, receipt))
+    }
+
     /// Release `amount` split across several recipients by
     /// basis-point weights (mirrors [`Escrow::release_split`], AV-93).
     /// Emits `ReleasedSplit` on every successful call — partial splits

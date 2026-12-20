@@ -5989,6 +5989,33 @@ becomes a leg of a larger composed transaction:
   the execution against the locked quote afterwards — a deviation
   beyond the floor, or a stale quote, is rejected off-chain even when
   the chain accepted the floor.
+- **TWAP gate (AV-600)**: when an AV-128 TWAP gate is configured,
+  the handler routes through `release_via_cpi_twap_gated(authority,
+  now, now_slot, amount, mint, payout_to, min_payout, cpi,
+  execute_cpi, feed)` instead — routing priority TWAP > plain
+  (there is no price-gated CPI variant, and when both gates are
+  configured the AV-113 price gate is not separately evaluated on
+  the CPI path, mirroring AV-597). The TWAP gate runs first, before
+  the pause guard, the authority check, the invocation-shape and
+  AV-83 allowlist checks, the AV-132 slippage floor, and the
+  executor, so an unsatisfied, stale, dark, or thin-history gate is
+  `TwapGateNotSatisfied` (code 186), the untrusted target is never
+  invoked, and `released` / `fees_paid` / `state` stay bit-identical
+  with no receipt and no event — the same CPI release retries once
+  the window average holds, and a single-point spike cannot unlock
+  the CPI leg around the manipulation-resistant condition. Once the
+  gate passes, the allowlist and slippage semantics apply exactly
+  as above. The gate oracle account trails the CPI accounts as the
+  last remaining account (`remaining_accounts[0]` stays the target
+  program, `remaining_accounts[1..len-1]` its instruction accounts,
+  so the CPI account positions never shift), feeding quote +
+  history via `read_oracle_history` + `read_oracle_quote` (history
+  read before the quote; a missing or short gate oracle fails
+  closed with `TwapGateNotSatisfied`), and the evaluation slot is
+  the clock sysvar slot — never an instruction param. Ungated
+  escrows keep the plain wiring byte-identical. No new instruction
+  or event kind — the `Released` event with the CPI audit is
+  unchanged.
 - **Reentrancy guard (AV-36)**: the state machine arms a runtime
   reentrancy lock around the injected executor — the one point where
   untrusted code runs while a transition is mid-flight. Every
