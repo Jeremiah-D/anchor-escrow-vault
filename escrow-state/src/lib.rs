@@ -13548,6 +13548,9 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// evaluating each leg's gate in phase 1 before that leg's
     /// shadow release, so a price-gated vault cannot settle around
     /// the market condition by riding along in a fleet batch.
+    /// Likewise the AV-128 TWAP gate: when any leg has a TWAP gate
+    /// configured the handler routes through
+    /// [`Escrow::release_many_twap_gated`] (AV-599) instead.
     pub fn release_many(
         escrows: &mut [Escrow],
         authority: [u8; 32],
@@ -13623,9 +13626,12 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// snapshot. Without this entry point a price-gated vault
     /// mixed into a fleet batch would pay out whenever the batch
     /// ran, market condition or not — and the batch is the
-    /// initializer's largest single payout leg. No TWAP variant:
-    /// a TWAP-only leg's batch release remains ungated by the TWAP
-    /// gate, exactly as before.
+    /// initializer's largest single payout leg. The TWAP twin is
+    /// [`Escrow::release_many_twap_gated`] (AV-599): when any leg
+    /// has a TWAP gate configured the handler routes there instead
+    /// (TWAP > price > plain), and that entry point also enforces
+    /// each leg's price gate, so no leg's configured market
+    /// condition is skipped by the routing choice.
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
     /// one [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
@@ -13654,6 +13660,111 @@ let fee = self.charge_protocol_fee(net_amount)?;
         // `release`. The first failure of either kind aborts with
         // the real escrows bit-identical to the caller's input.
         for (escrow, leg) in escrows.iter().zip(legs.iter()) {
+            escrow.require_price_gate(feed, now)?;
+            let mut shadow = *escrow;
+            shadow.release(authority, now, leg.amount, mint, leg.payout_to)?;
+        }
+        // Phase 2: real execution, unchanged from `release_many` —
+        // defensive whole-batch snapshot, restore on the
+        // pure-model-unreachable failure path.
+        let snapshot: Vec<Escrow> = escrows.to_vec();
+        let mut out = Vec::with_capacity(legs.len());
+        for i in 0..escrows.len() {
+            match escrows[i].release(authority, now, legs[i].amount, mint, legs[i].payout_to) {
+                Ok(detail) => out.push(detail),
+                Err(e) => {
+                    escrows.clone_from_slice(&snapshot);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically release N escrows through the AV-128 TWAP price
+    /// gate (AV-599; mirrors [`Escrow::release_many_price_gated`],
+    /// AV-596). One `feed` serves the whole batch: each leg's TWAP
+    /// target, direction, and window may differ, but the single
+    /// quote and history are judged leg by leg against each leg's
+    /// own gate — there is no per-leg feed. A leg with no TWAP gate
+    /// configured is a `require_twap_gate` no-op, so a mixed fleet
+    /// (gated and ungated vaults) settles in one batch and an
+    /// all-ungated batch is exactly `release_many`, even on a dark
+    /// feed.
+    ///
+    /// Ordering: the `legs.len() != escrows.len()` shape check
+    /// ([`EscrowError::LegsCountMismatch`], code 208) still runs
+    /// first — it is the caller's shape bug and it defines which
+    /// escrows are legs at all. Then phase 1 interleaves per leg,
+    /// in leg order: that leg's `require_twap_gate(feed, now,
+    /// now_slot)` first, then its AV-113 `require_price_gate(feed,
+    /// now)` (a no-op when unconfigured), then its shadow
+    /// `release`. A leg's TWAP gate therefore answers before that
+    /// leg's own release errors (an unsatisfied, stale, dark, or
+    /// thin-history gate is [`EscrowError::TwapGateNotSatisfied`],
+    /// code 186, even when the authority is a stranger to that
+    /// leg) — same gate-first rationale as
+    /// [`Escrow::release_twap_gated`]: the oracle history is the
+    /// most failure-prone external input, and the gate's
+    /// existence is already public in the vault account bytes. An
+    /// earlier leg's release error still answers before a later
+    /// leg's gate, exactly as phase 1 walks the legs.
+    ///
+    /// Dual-gate / mixed-fleet semantics (explicit, AV-599): the
+    /// Anchor handler routes here whenever at least one leg has a
+    /// TWAP gate (TWAP > price > plain, mirroring AV-597/598), so
+    /// this entry point also enforces every leg's AV-113 price
+    /// gate after its TWAP gate — exactly like
+    /// [`Escrow::release_twap_gated`], which enforces both. A
+    /// price-only leg riding in a TWAP-routed batch therefore
+    /// cannot settle around its single-point condition, and a
+    /// dual-gated leg must satisfy both; the one feed's quote
+    /// serves the price check and its history the TWAP check.
+    ///
+    /// Any leg's gate failure rejects the whole batch with the
+    /// real escrows bit-identical — phase 1 touches only shadow
+    /// copies, so the two-phase atomicity of `release_many` makes
+    /// a gate failure zero-side-effect by construction, and the
+    /// same batch retries once the window average holds. Phase 2
+    /// is unchanged: once every gate and every shadow release
+    /// passes, the real legs settle with the defensive whole-batch
+    /// snapshot. Without this entry point a TWAP-gated vault mixed
+    /// into a fleet batch would pay out whenever the batch ran —
+    /// a single-point spike could unlock the initializer's
+    /// largest single payout leg around the
+    /// manipulation-resistant window average.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// one [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// per leg exactly like a plain batch — the gate is a check,
+    /// not a lifecycle move — and a gate failure emits nothing.
+    /// The Anchor `release_many` handler routes here only when at
+    /// least one leg has a TWAP gate configured, feeding the gate
+    /// oracle account's quote and history from the trailing
+    /// remaining account (`remaining_accounts[legs.len()]`, after
+    /// the N vaults) and the clock sysvar slot as `now_slot`.
+    pub fn release_many_twap_gated(
+        escrows: &mut [Escrow],
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        legs: &[ReleaseLeg],
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<Vec<(u64, u64)>, EscrowError> {
+        // Caller-shape bug — fail closed before touching any escrow,
+        // exactly like `release_many`: the shape check defines the
+        // legs the gates below are judged on.
+        if legs.len() != escrows.len() {
+            return Err(EscrowError::LegsCountMismatch);
+        }
+        // Phase 1: per leg, in leg order — the leg's TWAP gate
+        // first (a no-op on ungated legs), then its price gate
+        // (likewise), then the shadow `release`. The first failure
+        // of any kind aborts with the real escrows bit-identical to
+        // the caller's input.
+        for (escrow, leg) in escrows.iter().zip(legs.iter()) {
+            escrow.require_twap_gate(feed, now, now_slot)?;
             escrow.require_price_gate(feed, now)?;
             let mut shadow = *escrow;
             shadow.release(authority, now, leg.amount, mint, leg.payout_to)?;
@@ -52814,7 +52925,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_many",
-            input_mapping: "authority <- accounts.initializer (signer); legs <- params (ReleaseLeg -> (amount, payout_to) per vault, in vault order); mint <- param (Pubkey -> [u8; 32] conversion); now <- clock sysvar (NOT an instruction param — see module docs); accounts.remaining_accounts are the N vaults in leg order (all mut — N is caller-chosen, so the vaults ride remaining accounts, not the static account struct); two-phase atomicity — phase 1 dry-runs every leg's full `release` guard chain on a shadow copy (the first failing leg returns its error with all vaults untouched), phase 2 executes on the real vaults with a defensive whole-batch snapshot (a phase-2 failure restores every vault before the error propagates; unreachable in the pure model); any leg failing aborts the whole instruction (no partial release — on-chain the failed instruction rolls every vault write back); returns the per-leg (taker_payout, fee) detail in leg order; emits one `Released` indexer event per leg (from == Funded, to == Funded/Released; amounts follow the Released shape: payout = the leg's gross amount, fee = the leg's protocol fee); AV-596: when any leg has an AV-113 price gate configured the handler routes through Escrow::release_many_price_gated instead — the gate oracle account travels as the trailing remaining account remaining_accounts[legs.len()] after the N vaults (remaining_accounts.len() == legs.len() + 1) feeding the one quote via read_oracle_quote, a missing gate oracle (len == legs.len() with a gated leg in the batch) or short gate oracle data fails closed with PriceGateNotSatisfied (code 175), and phase 1 judges the single quote leg by leg against each leg's own gate before that leg's shadow release (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even when the authority is a stranger to that leg; ungated legs are a no-op), so a price-gated vault cannot settle around the market condition by riding along in a fleet batch; any leg's gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once the market condition holds; the LegsCountMismatch shape check still runs first; all-ungated batches take the plain path with the account wiring byte-identical to before (len == legs.len(), a trailing extra account is LegsCountMismatch); no new instruction and no new event kind (one Released per leg unchanged); no TWAP variant yet — a TWAP-only leg's batch release remains ungated by the TWAP gate)",
+            input_mapping: "authority <- accounts.initializer (signer); legs <- params (ReleaseLeg -> (amount, payout_to) per vault, in vault order); mint <- param (Pubkey -> [u8; 32] conversion); now <- clock sysvar (NOT an instruction param — see module docs); accounts.remaining_accounts are the N vaults in leg order (all mut — N is caller-chosen, so the vaults ride remaining accounts, not the static account struct); two-phase atomicity — phase 1 dry-runs every leg's full `release` guard chain on a shadow copy (the first failing leg returns its error with all vaults untouched), phase 2 executes on the real vaults with a defensive whole-batch snapshot (a phase-2 failure restores every vault before the error propagates; unreachable in the pure model); any leg failing aborts the whole instruction (no partial release — on-chain the failed instruction rolls every vault write back); returns the per-leg (taker_payout, fee) detail in leg order; emits one `Released` indexer event per leg (from == Funded, to == Funded/Released; amounts follow the Released shape: payout = the leg's gross amount, fee = the leg's protocol fee); AV-596: when any leg has an AV-113 price gate configured the handler routes through Escrow::release_many_price_gated instead — the gate oracle account travels as the trailing remaining account remaining_accounts[legs.len()] after the N vaults (remaining_accounts.len() == legs.len() + 1) feeding the one quote via read_oracle_quote, a missing gate oracle (len == legs.len() with a gated leg in the batch) or short gate oracle data fails closed with PriceGateNotSatisfied (code 175), and phase 1 judges the single quote leg by leg against each leg's own gate before that leg's shadow release (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even when the authority is a stranger to that leg; ungated legs are a no-op), so a price-gated vault cannot settle around the market condition by riding along in a fleet batch; any leg's gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once the market condition holds; the LegsCountMismatch shape check still runs first; all-ungated batches take the plain path with the account wiring byte-identical to before (len == legs.len(), a trailing extra account is LegsCountMismatch); no new instruction and no new event kind (one Released per leg unchanged); AV-599: when any leg has an AV-128 TWAP gate configured the handler routes through Escrow::release_many_twap_gated instead — routing priority TWAP > price > plain (mirroring AV-597/598), the gate oracle account travels as the trailing remaining account remaining_accounts[legs.len()] after the N vaults (remaining_accounts.len() == legs.len() + 1) feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover a leg's full window), the evaluation slot is the clock sysvar slot (never an instruction param, so the initializer cannot pick a friendlier window), and phase 1 judges the one history leg by leg against each leg's own TWAP gate before that leg's shadow release (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even when the authority is a stranger to that leg; ungated legs are a no-op), so a single-point spike cannot unlock a TWAP-gated vault riding along in a fleet batch; each leg's AV-113 price gate is also enforced after its TWAP gate (the release_twap_gated dual-gate semantics), so a price-only leg in a TWAP-routed batch cannot settle around its single-point condition either; any leg's gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once the window average holds; with no TWAP gate on any leg the AV-596 price routing applies)",
         },
         InstructionSpec {
             // AV-163: the program-level emergency circuit breaker —
@@ -149690,6 +149801,524 @@ mod release_many_tests {
             "read_oracle_quote",
             "fails closed",
             "byte-identical",
+            "LegsCountMismatch",
+            "Released",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
+    }
+    // ----- AV-599: fleet batch through the AV-128 TWAP gate -----
+    // Fixture: funded escrows with a 100-slot TWAP gate and 250 bps
+    // protocol fee, evaluated at SLOT0; a constant-price history
+    // covering [SLOT0 - 100, SLOT0] makes the TWAP exactly that
+    // price.
+    const SLOT0: u64 = 10_000;
+
+    fn funded_twap_gated_escrow(
+        taker: [u8; 32],
+        amount: u64,
+        direction: PriceDirection,
+        target: u64,
+    ) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, taker, amount, EXPIRES_AT)
+            .unwrap()
+            .with_twap_gate(100, target, direction)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e
+    }
+
+    fn constant_twap_feed(price: u64, observed_at: u64) -> ScriptedPriceFeed {
+        ScriptedPriceFeed::new(
+            PriceQuote {
+                price,
+                observed_at,
+            },
+            vec![PriceSample {
+                slot: SLOT0 - 100,
+                price,
+            }],
+        )
+    }
+
+    #[test]
+    fn release_many_twap_gate_all_legs_satisfied_settles_exactly() {
+        // Two gated legs with opposite directions judged against
+        // the one history: leg 0 is a floor at 100_000, leg 1 a cap
+        // at 120_000; a constant 110_000 history satisfies both.
+        let mut escrows = vec![
+            funded_twap_gated_escrow(BOB, 1_000_000, PriceDirection::AtOrAbove, 100_000),
+            funded_twap_gated_escrow(CAROL, 600_000, PriceDirection::AtOrBelow, 120_000),
+        ];
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        let feed = constant_twap_feed(110_000, T0 + 10);
+        let detail = Escrow::release_many_twap_gated(
+            &mut escrows,
+            ALICE,
+            T0 + 10,
+            SLOT0,
+            &legs,
+            None,
+            &feed,
+        )
+        .unwrap();
+        // 250 bps per leg: 400_000 -> (390_000, 10_000),
+        // 600_000 -> (585_000, 15_000).
+        assert_eq!(detail, vec![(390_000, 10_000), (585_000, 15_000)]);
+        assert_eq!(escrows[0].state(), EscrowState::Funded);
+        assert_eq!(escrows[0].released_amount(), 400_000);
+        assert_eq!(escrows[0].fees_paid(), 10_000);
+        assert_eq!(escrows[1].state(), EscrowState::Released);
+        assert_eq!(escrows[1].released_amount(), 600_000);
+        assert_eq!(escrows[1].fees_paid(), 15_000);
+    }
+
+    #[test]
+    fn release_many_twap_gate_one_leg_unsatisfied_rejects_whole_batch() {
+        // Leg 0's floor is met, leg 1's cap is not: the whole
+        // batch is refused and every leg — including the satisfied
+        // leg 0 — stays bit-identical.
+        let mut escrows = vec![
+            funded_twap_gated_escrow(BOB, 1_000_000, PriceDirection::AtOrAbove, 100_000),
+            funded_twap_gated_escrow(CAROL, 600_000, PriceDirection::AtOrBelow, 120_000),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        let feed = constant_twap_feed(130_000, T0 + 10);
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &feed
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::TwapGateNotSatisfied.code(), 186);
+        assert_eq!(escrows, before);
+        for e in &escrows {
+            assert_eq!(e.released_amount(), 0);
+            assert_eq!(e.fees_paid(), 0);
+            assert_eq!(e.state(), EscrowState::Funded);
+        }
+        // The same batch retries once the window average holds.
+        let feed = constant_twap_feed(110_000, T0 + 20);
+        let detail = Escrow::release_many_twap_gated(
+            &mut escrows,
+            ALICE,
+            T0 + 20,
+            SLOT0,
+            &legs,
+            None,
+            &feed,
+        )
+        .unwrap();
+        assert_eq!(detail, vec![(390_000, 10_000), (585_000, 15_000)]);
+    }
+
+    #[test]
+    fn release_many_twap_gate_spike_cannot_unlock_batch() {
+        // The manipulation-resistance property at batch scale: one
+        // manipulated block (spot 1_000_000 for the last slot)
+        // barely moves a 100-slot average of 90_000, so the floor
+        // leg still refuses the whole batch.
+        let mut escrows = vec![
+            funded_escrow(BOB, 1_000_000),
+            funded_twap_gated_escrow(CAROL, 600_000, PriceDirection::AtOrAbove, 100_000),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        let feed = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 1_000_000,
+                observed_at: T0 + 10,
+            },
+            vec![
+                PriceSample {
+                    slot: SLOT0 - 100,
+                    price: 90_000,
+                },
+                PriceSample {
+                    slot: SLOT0 - 1,
+                    price: 1_000_000,
+                },
+            ],
+        );
+        // TWAP = (90_000*99 + 1_000_000*1) / 100 = 99_100 < 100_000.
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &feed
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(escrows, before);
+    }
+
+    #[test]
+    fn release_many_twap_gate_mixed_gated_and_ungated_legs() {
+        // A gated leg and an ungated leg in one batch: the history
+        // is judged only on the gated leg, the ungated leg is a
+        // no-op and settles exactly like the plain batch.
+        let mut escrows = vec![
+            funded_twap_gated_escrow(BOB, 1_000_000, PriceDirection::AtOrAbove, 100_000),
+            funded_escrow(CAROL, 300_000),
+        ];
+        let legs = vec![leg(400_000, BOB), leg(300_000, CAROL)];
+        let feed = constant_twap_feed(100_000, T0 + 10);
+        let detail = Escrow::release_many_twap_gated(
+            &mut escrows,
+            ALICE,
+            T0 + 10,
+            SLOT0,
+            &legs,
+            None,
+            &feed,
+        )
+        .unwrap();
+        assert_eq!(detail, vec![(390_000, 10_000), (300_000, 0)]);
+        assert_eq!(escrows[1].state(), EscrowState::Released);
+        // All-ungated degenerates to the plain batch — even a dark
+        // feed cannot block it.
+        let mut escrows = vec![funded_escrow(BOB, 1_000_000), funded_escrow(CAROL, 300_000)];
+        let legs = vec![leg(400_000, BOB), leg(300_000, CAROL)];
+        let dark = ScriptedPriceFeed::empty();
+        let detail = Escrow::release_many_twap_gated(
+            &mut escrows,
+            ALICE,
+            T0 + 10,
+            SLOT0,
+            &legs,
+            None,
+            &dark,
+        )
+        .unwrap();
+        assert_eq!(detail, vec![(400_000, 0), (300_000, 0)]);
+    }
+
+    #[test]
+    fn release_many_twap_gate_dark_stale_and_thin_feeds_refuse() {
+        let mut escrows = vec![
+            funded_escrow(BOB, 1_000_000),
+            funded_twap_gated_escrow(CAROL, 600_000, PriceDirection::AtOrAbove, 100_000),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        // Dark oracle: no quote is never a passing quote, and the
+        // ungated leg 0 does not settle around it.
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &dark
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Stale quote: the average satisfies the floor but the
+        // latest quote was observed 301s ago, past the 300s bound.
+        let stale = constant_twap_feed(120_000, T0 + 10 - 301);
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &stale
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Thin history: samples start after the window's left
+        // edge, so the uncovered prefix fails closed.
+        let thin = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 120_000,
+                observed_at: T0 + 10,
+            },
+            vec![PriceSample {
+                slot: SLOT0 - 50,
+                price: 120_000,
+            }],
+        );
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &thin
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(escrows, before);
+    }
+
+    #[test]
+    fn release_many_twap_gate_mixed_price_leg_still_enforced() {
+        // AV-599 dual-gate semantics: a TWAP-routed batch also
+        // enforces each leg's price gate, so a price-only leg
+        // cannot settle around its single-point condition. Leg 0's
+        // TWAP floor is met at 110_000; leg 1's price floor of
+        // 200_000 is not.
+        let mut escrows = vec![
+            funded_twap_gated_escrow(BOB, 1_000_000, PriceDirection::AtOrAbove, 100_000),
+            funded_gated_escrow(CAROL, 600_000, PriceDirection::AtOrAbove, 200_000),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        let feed = constant_twap_feed(110_000, T0 + 10);
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &feed
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(escrows, before);
+    }
+
+    #[test]
+    fn release_many_twap_gate_ordering_vs_unauthorized_and_shape() {
+        // A leg's gate answers before that leg's own release
+        // errors: a stranger authority under an unsatisfied gate
+        // hears TwapGateNotSatisfied, not Unauthorized.
+        let mut escrows = vec![funded_twap_gated_escrow(
+            BOB,
+            1_000_000,
+            PriceDirection::AtOrAbove,
+            100_000,
+        )];
+        let legs = vec![leg(400_000, BOB)];
+        let below = constant_twap_feed(99_999, T0 + 10);
+        let feed = constant_twap_feed(120_000, T0 + 10);
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                CAROL,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &below
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Under a satisfied gate the same stranger surfaces
+        // Unauthorized — ordering, not masking.
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                CAROL,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &feed
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(escrows[0].released_amount(), 0);
+        // The shape check runs before any gate: a leg-count
+        // mismatch under an unsatisfied gate is LegsCountMismatch
+        // (it defines which escrows are legs).
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &[],
+                None,
+                &below
+            ),
+            Err(EscrowError::LegsCountMismatch)
+        );
+        // Phase 1 walks in leg order: leg 0's release error
+        // answers before leg 1's gate.
+        let mut escrows = vec![
+            funded_escrow(BOB, 1_000_000),
+            funded_twap_gated_escrow(CAROL, 600_000, PriceDirection::AtOrAbove, 100_000),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(1_000_001, BOB), leg(600_000, CAROL)];
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &below
+            ),
+            Err(EscrowError::ReleaseExceedsLocked)
+        );
+        assert_eq!(escrows, before);
+    }
+
+    #[test]
+    fn release_many_twap_gate_satisfied_still_runs_leg_guards() {
+        // The gate is a check in front of the batch, never a
+        // substitute for it: a satisfied gate with a poisoned leg
+        // rolls the whole batch back.
+        let mut escrows = vec![
+            funded_twap_gated_escrow(BOB, 1_000_000, PriceDirection::AtOrAbove, 100_000),
+            funded_twap_gated_escrow(BOB, 1_000_000, PriceDirection::AtOrAbove, 100_000),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(400_000, BOB), leg(1_000_001, BOB)];
+        let feed = constant_twap_feed(120_000, T0 + 10);
+        assert_eq!(
+            Escrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                T0 + 10,
+                SLOT0,
+                &legs,
+                None,
+                &feed
+            ),
+            Err(EscrowError::ReleaseExceedsLocked)
+        );
+        assert_eq!(escrows, before);
+    }
+
+    #[test]
+    fn release_many_twap_gate_empty_batch_is_vacuous() {
+        // Nothing to settle, nothing to gate — even a dark feed is
+        // a vacuous no-op.
+        let mut escrows: Vec<Escrow> = vec![];
+        let dark = ScriptedPriceFeed::empty();
+        let detail = Escrow::release_many_twap_gated(
+            &mut escrows,
+            ALICE,
+            T0 + 10,
+            SLOT0,
+            &[],
+            None,
+            &dark,
+        )
+        .unwrap();
+        assert!(detail.is_empty());
+        assert!(escrows.is_empty());
+    }
+
+    #[test]
+    fn indexed_release_many_twap_gate_mirror_emits_released_per_leg() {
+        let mut escrows = vec![
+            IndexedEscrow::wrap(
+                [0x01; 32],
+                funded_twap_gated_escrow(BOB, 1_000_000, PriceDirection::AtOrAbove, 100_000),
+            ),
+            IndexedEscrow::wrap(
+                [0x02; 32],
+                funded_twap_gated_escrow(CAROL, 600_000, PriceDirection::AtOrBelow, 120_000),
+            ),
+        ];
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        // Gate failure (leg 1's cap broken) emits nothing on any
+        // leg and leaves every wrapper bit-identical.
+        let above = constant_twap_feed(130_000, T0 + 10);
+        assert_eq!(
+            IndexedEscrow::release_many_twap_gated(
+                &mut escrows,
+                ALICE,
+                &legs,
+                None,
+                T0 + 10,
+                SLOT0,
+                &above
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        for e in &escrows {
+            assert!(e.events().is_empty(), "gate failure emits nothing");
+            assert_eq!(e.inner().released_amount(), 0);
+        }
+        // Success emits one Released per leg, the same kind as the
+        // plain batch — no new event kind.
+        let feed = constant_twap_feed(110_000, T0 + 10);
+        let detail = IndexedEscrow::release_many_twap_gated(
+            &mut escrows,
+            ALICE,
+            &legs,
+            None,
+            T0 + 10,
+            SLOT0,
+            &feed,
+        )
+        .unwrap();
+        assert_eq!(detail, vec![(390_000, 10_000), (585_000, 15_000)]);
+        for (i, e) in escrows.iter().enumerate() {
+            assert_eq!(e.events().len(), 1);
+            let released = &e.events()[0];
+            assert_eq!(released.kind, crate::EscrowEventKind::Released);
+            assert_eq!(released.from, EscrowState::Funded);
+            let expect_to = if i == 0 {
+                EscrowState::Funded
+            } else {
+                EscrowState::Released
+            };
+            assert_eq!(released.to, expect_to);
+            assert_eq!(released.amounts.payout, legs[i].amount);
+            assert_eq!(released.at, T0 + 10);
+        }
+        assert_eq!(escrows[0].events()[0].amounts.fee, 10_000);
+        assert_eq!(escrows[1].events()[0].amounts.fee, 15_000);
+    }
+
+    #[test]
+    fn release_many_twap_gate_handler_specs_pinned() {
+        // AV-599: no new instruction — the existing release_many
+        // handler auto-routes through the TWAP gate when any leg
+        // is TWAP-gated (TWAP > price > plain), taking the gate
+        // oracle as the trailing remaining account after the N
+        // vaults via read_oracle_history + read_oracle_quote
+        // (missing/short fails closed) and the clock sysvar slot
+        // as the evaluation slot. (The Anchor handler itself needs
+        // a live Context, so the wiring contract is pinned here in
+        // the instruction spec, the AV-596 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_many")
+            .expect("INSTRUCTIONS carries release_many");
+        assert_eq!(spec.method, "Escrow::release_many");
+        for phrase in [
+            "AV-599",
+            "release_many_twap_gated",
+            "TwapGateNotSatisfied",
+            "remaining_accounts[legs.len()]",
+            "legs.len() + 1",
+            "read_oracle_history",
+            "TWAP > price > plain",
+            "clock sysvar slot",
+            "fails closed",
             "LegsCountMismatch",
             "Released",
         ] {

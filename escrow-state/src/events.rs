@@ -9400,6 +9400,79 @@ impl IndexedEscrow {
         Ok(out)
     }
 
+    /// Atomically release N escrows through the AV-128 TWAP price
+    /// gate (mirrors [`Escrow::release_many_twap_gated`], AV-599).
+    /// Emits exactly one [`EscrowEventKind::Released`] per
+    /// successful leg, in leg order, exactly like
+    /// [`IndexedEscrow::release_many`] — the gate is a check, not a
+    /// lifecycle move, so no new event kind. One `feed` serves the
+    /// whole batch, judged leg by leg against each leg's own gate
+    /// (an ungated leg is a no-op; each leg's AV-113 price gate is
+    /// enforced after its TWAP gate, so a price-only leg in a
+    /// TWAP-routed batch cannot settle around its condition); `at`
+    /// doubles as the state machine's `now` (gate staleness sees
+    /// the same clock) and the event timestamp, and `now_slot` is
+    /// the TWAP evaluation slot.
+    ///
+    /// Two-phase like the inner call: phase 1 dry-runs every leg
+    /// on a shadow copy of the inner state machine — that leg's
+    /// TWAP gate first, then its price gate, then its shadow
+    /// `release`, in leg order — so any leg's gate failure
+    /// (unsatisfied, stale, dark feed, or thin history) rejects
+    /// the whole batch before any wrapper is touched: nothing
+    /// settles, nothing is emitted, every escrow stays
+    /// bit-identical, and the same batch retries once the window
+    /// average holds. Phase 2 settles the real wrappers leg by leg
+    /// through the per-leg `release` wrapper, with the pre-call
+    /// snapshot restoring inner state, event streams, and seq
+    /// counters on the pure-model-unreachable failure path.
+    /// `legs.len() != escrows.len()` is
+    /// [`EscrowError::LegsCountMismatch`] (code 208), checked
+    /// before any leg — or any gate — is touched.
+    ///
+    /// [`Escrow::release_many_twap_gated`]: crate::Escrow::release_many_twap_gated
+    pub fn release_many_twap_gated(
+        escrows: &mut [IndexedEscrow],
+        authority: [u8; 32],
+        legs: &[ReleaseLeg],
+        mint: Option<[u8; 32]>,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<Vec<(u64, u64)>, EscrowError> {
+        // Caller-shape bug — fail closed before any leg is touched.
+        if legs.len() != escrows.len() {
+            return Err(EscrowError::LegsCountMismatch);
+        }
+        // Phase 1: per leg, in leg order — the leg's TWAP gate
+        // first (a no-op on ungated legs), then its price gate,
+        // then the shadow `release` on the inner state machine. No
+        // wrapper (and no event stream) is touched until every gate
+        // and every guard chain passes.
+        for (w, leg) in escrows.iter().zip(legs.iter()) {
+            w.inner.require_twap_gate(feed, at, now_slot)?;
+            w.inner.require_price_gate(feed, at)?;
+            let mut shadow = w.inner;
+            shadow.release(authority, at, leg.amount, mint, leg.payout_to)?;
+        }
+        // Phase 2: real execution through the per-leg `release`
+        // wrapper, with the defensive whole-batch snapshot — a
+        // phase-2 failure restores every wrapper bit-identically
+        // and emits nothing.
+        let snapshot: Vec<IndexedEscrow> = escrows.to_vec();
+        let mut out = Vec::with_capacity(legs.len());
+        for i in 0..escrows.len() {
+            match escrows[i].release(authority, legs[i].amount, mint, legs[i].payout_to, at) {
+                Ok(detail) => out.push(detail),
+                Err(e) => {
+                    escrows.clone_from_slice(&snapshot);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Release `amount` routed through a third-party program via CPI
     /// (mirrors [`Escrow::release_via_cpi`]). Emits `Released` exactly
     /// like [`IndexedEscrow::release`] — partial releases carry

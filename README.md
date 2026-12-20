@@ -8070,7 +8070,34 @@ account travels as the trailing remaining account after the N vaults
 oracle fails closed with `PriceGateNotSatisfied`. All-ungated batches
 keep the plain wiring byte-identical (`len == legs.len()`; a trailing
 extra account is `LegsCountMismatch`). No new instruction or event
-kind — one `Released` per leg, unchanged; no TWAP variant yet.
+kind — one `Released` per leg, unchanged.
+
+AV-599: when any leg has an AV-128 TWAP gate configured, the handler
+routes through `release_many_twap_gated(escrows, authority, now,
+now_slot, legs, mint, feed)` instead — routing priority TWAP > price
+> plain (mirroring AV-597/598). One quote and history serve the whole
+batch, judged leg by leg against each leg's own TWAP gate (targets,
+directions, and windows may differ; ungated legs are a no-op) in
+phase 1 before that leg's shadow release, so a single-point spike
+cannot unlock a TWAP-gated vault riding along in a fleet batch. Any
+leg's gate failure — unsatisfied, stale, dark feed, or history that
+does not cover the leg's full window — is `TwapGateNotSatisfied`
+(code 186) and rejects the whole batch with every vault untouched and
+zero events, so the same batch retries once the window average holds;
+the gate answers before that leg's own release errors (even a
+stranger authority), while the `LegsCountMismatch` shape check still
+runs first. Each leg's AV-113 price gate is also enforced after its
+TWAP gate (the `release_twap_gated` dual-gate semantics), so a
+price-only leg in a TWAP-routed batch cannot settle around its
+single-point condition either. The gate oracle account travels as the
+same trailing remaining account after the N vaults
+(`remaining_accounts.len() == legs.len() + 1`), feeding quote +
+history via `read_oracle_history` + `read_oracle_quote` (history read
+before the quote; a missing or short gate oracle fails closed with
+`TwapGateNotSatisfied`), and the evaluation slot is the clock sysvar
+slot — never an instruction param. With no TWAP gate on any leg the
+AV-596 price routing above applies. No new instruction or event kind
+— one `Released` per leg, unchanged.
 
 Compute units grow linearly with the leg count — each leg runs one
 full `release` guard chain plus settlement writes — so the CU table

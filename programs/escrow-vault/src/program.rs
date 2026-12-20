@@ -9536,9 +9536,26 @@ pub mod escrow_vault {
     /// trailing extra account is `LegsCountMismatch`. No new
     /// instruction: the gate is a check inside this handler, not a
     /// lifecycle move, so the IDL instruction count and the
-    /// per-leg `Released` event kind are unchanged. (No TWAP
-    /// variant yet: a TWAP-only leg's batch release remains
-    /// ungated by the TWAP gate.)
+    /// per-leg `Released` event kind are unchanged.
+    /// AV-599: when any leg has an AV-128 TWAP gate configured, the
+    /// batch routes through `Escrow::release_many_twap_gated`
+    /// instead — routing priority TWAP > price > plain (mirroring
+    /// AV-597/598) — and the gate oracle account travels as the
+    /// same trailing remaining account
+    /// `ctx.remaining_accounts[legs.len()]`, feeding quote +
+    /// history via `read_oracle_history` + `read_oracle_quote`
+    /// (history read before the quote, so a missing or short gate
+    /// oracle fails closed with `TwapGateNotSatisfied`, code 186,
+    /// as does history that does not cover a leg's full window);
+    /// the evaluation slot is the clock sysvar slot — never an
+    /// instruction param, so the initializer cannot pick a
+    /// friendlier window. One history serves the whole batch,
+    /// judged leg by leg against each leg's own TWAP gate in
+    /// phase 1 before that leg's shadow release, and each leg's
+    /// AV-113 price gate is also enforced after its TWAP gate, so
+    /// a price-only leg in a TWAP-routed batch cannot settle
+    /// around its single-point condition either. With no TWAP
+    /// gate on any leg the AV-596 price routing above applies.
     pub fn release_many(
         ctx: Context<ReleaseMany>,
         legs: Vec<ReleaseLegArg>,
@@ -9573,7 +9590,20 @@ pub mod escrow_vault {
                 payout_to: l.payout_to.to_bytes(),
             })
             .collect();
-        // AV-596: when any leg has a price gate configured, route
+        // AV-599: when any leg has a TWAP gate configured, route
+        // through the TWAP gate first (TWAP > price > plain,
+        // mirroring AV-597/598) — the gate oracle account is the
+        // trailing remaining account after the N vaults, read with
+        // the same `read_oracle_history` / `read_oracle_quote`
+        // convention as the gated `release` (history read before
+        // the quote, so a missing or short gate oracle is
+        // `TwapGateNotSatisfied`, code 186), and the evaluation
+        // slot is the clock sysvar slot, so a single-point spike
+        // cannot unlock a TWAP-gated vault riding along in a fleet
+        // batch. The twap-gated entry point also enforces each
+        // leg's price gate, so no leg's configured market
+        // condition is skipped by the routing choice.
+        // AV-596: when only price gates are configured, route
         // through the price gate — the gate oracle account is the
         // trailing remaining account after the N vaults, read with
         // the same `read_oracle_quote` convention as the gated
@@ -9583,7 +9613,22 @@ pub mod escrow_vault {
         // riding along in a fleet batch. Ungated batches take the
         // plain path exactly as before, and a trailing extra
         // account on an ungated batch is a shape mismatch.
-        let _detail = if escrows.iter().any(|e| e.price_gate().is_some()) {
+        let _detail = if escrows.iter().any(|e| e.twap_gate().is_some()) {
+            let history = read_oracle_history(&ctx.remaining_accounts[legs.len()..])?;
+            let quote = read_oracle_quote(&ctx.remaining_accounts[legs.len()..])?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow_state::Escrow::release_many_twap_gated(
+                &mut escrows,
+                authority,
+                now,
+                slot,
+                &state_legs,
+                mint_bytes,
+                &feed,
+            )
+            .map_err(|e| escrow_error(e))?
+        } else if escrows.iter().any(|e| e.price_gate().is_some()) {
             let quote = read_oracle_quote(&ctx.remaining_accounts[legs.len()..])?;
             let feed = QuoteFeed(quote);
             escrow_state::Escrow::release_many_price_gated(
