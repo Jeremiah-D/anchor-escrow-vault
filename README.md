@@ -4433,6 +4433,42 @@ path to the taker.
   one-way sequential funding) and to AV-220 (B's
   installment accounting — the chain only deposits
   into it, it does not change how B counts).
+- **TWAP gate (AV-602)**: when the upstream vault A
+  carries an AV-128 TWAP gate, the chain release routes
+  through `release_chain_twap_gated(a, b, caller,
+  escrow_id_a, escrow_id_b, now, now_slot, amount, mint,
+  payout_to, feed)` instead — routing priority TWAP >
+  plain (there is no price-gated chain variant, and an A
+  carrying both gates has its AV-113 price gate not
+  separately evaluated on the chain path, mirroring
+  AV-597/598/600/601). Only A is judged: B receives
+  funding, it does not release, so a TWAP gate configured
+  on B is not evaluated on the funding leg (it judges
+  B's own eventual release), and an ungated A never reads
+  the feed, so the ungated call is exactly
+  `release_chain`, even on a dark feed. The pair-level
+  gate runs after pause → party-only → chain link and
+  before the two-phase dry run (a stranger, a paused
+  vault, or a mismatched link hears `Unauthorized` /
+  `Paused` / `InvalidChainLink`, never a gate verdict),
+  so an unsatisfied, stale, dark, or thin-history gate
+  is `TwapGateNotSatisfied` (code 186) with both escrows
+  bit-identical — B's funding leg never happens — and
+  the link intact: the same chain release retries once
+  the window average holds, and the diversion cannot
+  launder a gated release into downstream funding. Once
+  the gate passes, the diversion and partial-funding
+  refusal semantics are unchanged (full or terminal B
+  takes zero; non-partial-funding B refuses atomically),
+  and the refund direction stays ungated (cancel /
+  expiry / dispute break the chain with no price
+  condition). The chain ops are state-machine entry
+  points today — there is no Anchor `release_chain`
+  instruction or IDL entry yet — so the gate is enforced
+  at this entry point, which any future handler must
+  route through when A is gated (oracle account via the
+  remaining accounts, evaluation slot from the clock
+  sysvar, per the AV-601 convention). No new event kind.
 
 Vault tail +33 bytes (BODY 8155 → 8188, SPACE 8163 →
 8196, no-quorum 7673 → 7706); IDL regenerated,

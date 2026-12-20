@@ -274,7 +274,10 @@ pub use swap::{
 // AV-223: one-way funding chains — an upstream release funds a
 // downstream escrow in order (see `chain.rs`).
 mod chain;
-pub use chain::{break_chain, link_chain, release_chain, ChainRelease, CHAIN_LINK_REGION_LEN};
+pub use chain::{
+    break_chain, link_chain, release_chain, release_chain_twap_gated, ChainRelease,
+    CHAIN_LINK_REGION_LEN,
+};
 // AV-151: zero-copy hot-field view over raw vault account bytes — the
 // keeper/indexer hot paths read `initializer` / `taker` / `amount` /
 // `released` / `expires_at` / `state` at pinned VAULT_FIELDS offsets
