@@ -16848,10 +16848,12 @@ let fee = self.charge_protocol_fee(net_amount)?;
     ///
     /// Returns `(taker_payout, fee)` exactly like `release`.
     ///
-    /// Note: the AV-113 price gate is not evaluated on this path
-    /// itself — when a price gate is configured the handler routes
-    /// through [`Escrow::confirm_release_price_gated`] (AV-595),
-    /// evaluating the gate before the dual-control configuration,
+    /// Note: neither gate is evaluated on this path itself — when
+    /// a TWAP gate is configured the handler routes through
+    /// [`Escrow::confirm_release_twap_gated`] (AV-598) first, else
+    /// when a price gate is configured through
+    /// [`Escrow::confirm_release_price_gated`] (AV-595), evaluating
+    /// the gate before the dual-control configuration,
     /// checker-identity, and freshness checks, so the one payout
     /// leg a dual-control escrow has cannot settle around the
     /// market condition.
@@ -16946,9 +16948,10 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// handler routes here only when `price_gate` is `Some`,
     /// feeding the gate oracle account's quote through
     /// `remaining_accounts[0]` (that leg previously took no
-    /// remaining account). No TWAP variant: a TWAP-only escrow's
-    /// confirm remains ungated by the TWAP gate, exactly as
-    /// before.
+    /// remaining account). The TWAP variant is
+    /// [`Escrow::confirm_release_twap_gated`] (AV-598), which the
+    /// handler routes to first when `twap_gate` is `Some`
+    /// (routing priority TWAP > price > plain).
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
     /// [`EscrowEventKind::DualControlConfirmed`](crate::EscrowEventKind::DualControlConfirmed)
@@ -16961,6 +16964,71 @@ let fee = self.charge_protocol_fee(net_amount)?;
         feed: &dyn PriceFeed,
     ) -> Result<(u64, u64), EscrowError> {
         self.require_price_gate(feed, now)?;
+        self.confirm_release(checker, now)
+    }
+
+    /// Approve the live release declaration through the AV-128
+    /// oracle TWAP gate (AV-598; mirrors
+    /// [`Escrow::confirm_release_price_gated`], AV-595). The TWAP
+    /// gate is evaluated *first*, before the pause guard and the
+    /// dual-control configuration / live-intent / checker-identity
+    /// / freshness checks — same gate-first ordering and rationale
+    /// as [`Escrow::release_twap_gated`]: the oracle history is the
+    /// most failure-prone external input, so a stale/missing quote
+    /// or a history that does not cover the full window fails fast
+    /// without touching escrow state, and the gate's *existence*
+    /// is already public in the vault account bytes, so a
+    /// pre-check [`EscrowError::TwapGateNotSatisfied`] leaks
+    /// nothing a caller could not already see. An unsatisfied,
+    /// stale, dark, or thin-history gate therefore answers
+    /// `TwapGateNotSatisfied` (code 186) even when dual control
+    /// was never configured, the checker key is wrong, or the
+    /// declaration has already expired. A gate failure consumes
+    /// nothing — the declaration stays live and retryable once the
+    /// window average holds (until `intent_expires_at`): this
+    /// deliberately differs from the freshness failure inside
+    /// [`Escrow::confirm_release`], where an expired declaration
+    /// is cleared and dies unexecuted
+    /// ([`EscrowError::DualControlExpired`]) — a gate failure only
+    /// delays settlement, it never extinguishes the declaration.
+    /// Without this entry point the checker leg would be the one
+    /// ungated payout path on a dual-control + TWAP-gate escrow:
+    /// direct `release` is refused with `DualControlRequired` and
+    /// the gated routing hangs off that direct leg, so the sole
+    /// remaining exit would settle whenever the window average is
+    /// unmet — a single-point spike could unlock it around the
+    /// manipulation-resistant condition. Once the gate passes, the
+    /// full [`Escrow::confirm_release`] check order applies
+    /// unchanged, so the payout, the protocol fee, and the
+    /// declaration clearing on success are exactly the plain
+    /// confirm's. With no gate configured this is exactly
+    /// `confirm_release` (the `require_twap_gate` no-op) — the
+    /// Anchor `confirm_release` handler routes here only when
+    /// `twap_gate` is `Some`, feeding the gate oracle account's
+    /// quote and history through `remaining_accounts[0]` and the
+    /// clock sysvar slot as `now_slot`.
+    ///
+    /// Dual-gate priority (explicit, AV-598): when both an AV-128
+    /// TWAP gate and an AV-113 price gate are configured, the
+    /// handler routes here first (TWAP > price > plain) and the
+    /// price gate is *not* separately evaluated on the confirm
+    /// path — no dual-gate combination on this leg, mirroring
+    /// [`Escrow::release_via_intent_twap_gated`] (AV-597). The
+    /// window average is the stricter, manipulation-resistant
+    /// condition, so it alone decides the checker leg.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::DualControlConfirmed`](crate::EscrowEventKind::DualControlConfirmed)
+    /// exactly like a plain confirm — the gate is a check, not a
+    /// lifecycle move.
+    pub fn confirm_release_twap_gated(
+        &mut self,
+        checker: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
         self.confirm_release(checker, now)
     }
 
@@ -52644,7 +52712,7 @@ pub(crate) mod anchor_idl_tests {
             name: "confirm_release",
             params: &[],
             method: "Escrow::confirm_release",
-            input_mapping: "no params; authority <- accounts.checker (signer) — must equal the bound checker key (Unauthorized otherwise: the maker cannot self-approve, and neither can a stranger); now <- clock sysvar (NOT an instruction param — see module docs); check order pause -> reentrancy -> dual-control configured (InvalidDualControl, code 188) -> live intent (DualControlNotInitiated, code 190, when nothing is pending) -> checker identity (Unauthorized) -> intent freshness (now >= intent_expires_at clears the stale declaration and fails with DualControlExpired, code 191); the frozen {amount, mint, payout_to} then runs the exact Escrow::release settlement engine with the authority pinned to the initializer (via_dual_control = true — the AV-123 release_via_intent precedent); a failed settlement leaves the intent live (retryable), a successful one clears it; returns (taker_payout, fee) like release; emits the DualControlConfirmed indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the checker); AV-595: when an AV-113 price gate is configured the handler routes through Escrow::confirm_release_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the dual-control configuration, checker-identity and freshness checks (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for an unconfigured escrow, a wrong checker, or an expired declaration), so the sole payout leg of a dual-control escrow cannot settle around the market condition; a gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DualControlConfirmed unchanged); no TWAP variant yet — a TWAP-only escrow's confirm remains ungated by the TWAP gate)",
+            input_mapping: "no params; authority <- accounts.checker (signer) — must equal the bound checker key (Unauthorized otherwise: the maker cannot self-approve, and neither can a stranger); now <- clock sysvar (NOT an instruction param — see module docs); check order pause -> reentrancy -> dual-control configured (InvalidDualControl, code 188) -> live intent (DualControlNotInitiated, code 190, when nothing is pending) -> checker identity (Unauthorized) -> intent freshness (now >= intent_expires_at clears the stale declaration and fails with DualControlExpired, code 191); the frozen {amount, mint, payout_to} then runs the exact Escrow::release settlement engine with the authority pinned to the initializer (via_dual_control = true — the AV-123 release_via_intent precedent); a failed settlement leaves the intent live (retryable), a successful one clears it; returns (taker_payout, fee) like release; emits the DualControlConfirmed indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the checker); AV-595: when an AV-113 price gate is configured the handler routes through Escrow::confirm_release_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the dual-control configuration, checker-identity and freshness checks (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for an unconfigured escrow, a wrong checker, or an expired declaration), so the sole payout leg of a dual-control escrow cannot settle around the market condition; a gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DualControlConfirmed unchanged); AV-598: when an AV-128 TWAP gate is configured the handler routes through Escrow::confirm_release_twap_gated instead — routing priority TWAP > price > plain, so when both gates are configured the TWAP route takes precedence and the AV-113 price gate is not separately evaluated on the confirm path (no dual-gate combination on this leg) — the gate oracle account travels as remaining_accounts[0] feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover the full window), the evaluation slot is the clock sysvar slot (never an instruction param, so the checker cannot pick a friendlier window), and the TWAP gate runs first, before the dual-control configuration, checker-identity and freshness checks (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even for an unconfigured escrow, a wrong checker, or an expired declaration), so a single-point spike cannot unlock the sole payout leg of a dual-control escrow around the window average; a gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the window average holds; with no TWAP gate the AV-595 price routing applies)",
         },
         InstructionSpec {
             // AV-130: abort the live maker-checker declaration. IDL:
@@ -178700,6 +178768,373 @@ mod dual_control_tests {
             "read_oracle_quote",
             "fails closed",
             "price gate runs first",
+            "stays live",
+            "byte-identical",
+            "DualControlConfirmed",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // ----- AV-598: confirm through the AV-128 TWAP gate -----
+    // Fixture: the AV-130 funded dual-control escrow (1_000_000
+    // lockup) plus the AV-128 floor TWAP gate (100-slot window,
+    // target 100_000, 300s staleness) and 250 bps protocol fee,
+    // so a declared 400_000 prices fee 10_000 / payout 390_000
+    // exactly. SLOT = 100_000, so the window is [99_900,
+    // 100_000]; a sample at SLOT - 100 covers the full window.
+    const SLOT: u64 = 100_000;
+
+    fn twap_gated_declared() -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_dual_control(CHECKER)
+            .unwrap()
+            .with_twap_gate_and_staleness(
+                100,
+                100_000,
+                PriceDirection::AtOrAbove,
+                300,
+            )
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(ALICE, EXPIRES_AT - 3_600).unwrap();
+        e.initiate_release(ALICE, NOW, 400_000, None, BOB, TTL)
+            .unwrap();
+        e
+    }
+
+    fn twap_confirm_feed(price: u64, observed_at: u64) -> ScriptedPriceFeed {
+        // Constant-price history covering the full window: the
+        // TWAP over [SLOT - 100, SLOT] is exactly `price`.
+        ScriptedPriceFeed::new(
+            PriceQuote {
+                price,
+                observed_at,
+            },
+            vec![PriceSample {
+                slot: SLOT - 100,
+                price,
+            }],
+        )
+    }
+
+    #[test]
+    fn confirm_twap_gate_passes_and_settles_exactly() {
+        let mut e = twap_gated_declared();
+        // Window average exactly at the floor target counts as
+        // satisfied (AtOrAbove).
+        let feed = twap_confirm_feed(100_000, NOW + 100);
+        let (payout, fee) = e
+            .confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.dual_control_intent(), None, "success clears the declaration");
+    }
+
+    #[test]
+    fn confirm_twap_gate_unsatisfied_refuses_and_retries() {
+        let mut e = twap_gated_declared();
+        // Window average one tick below the floor: the sole
+        // payout leg of a dual-control escrow cannot settle
+        // around the market condition.
+        let below = twap_confirm_feed(99_999, NOW + 100);
+        assert_eq!(
+            e.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::TwapGateNotSatisfied.code(), 186);
+        // A spot spike in the latest quote does not unlock the
+        // leg either: the history still averages below the floor
+        // (the spike sample at SLOT spans zero slots).
+        let spike = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 10_000_000,
+                observed_at: NOW + 100,
+            },
+            vec![
+                PriceSample {
+                    slot: SLOT - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: SLOT,
+                    price: 10_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &spike),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(
+            e.dual_control_intent().is_some(),
+            "gate failure leaves the declaration live"
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same declaration retries once the window average
+        // holds.
+        let feed = twap_confirm_feed(120_000, NOW + 200);
+        let (payout, fee) = e
+            .confirm_release_twap_gated(CHECKER, NOW + 200, SLOT, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_twap_gate_dark_stale_and_thin_history_refuse() {
+        let mut e = twap_gated_declared();
+        // Dark oracle: no quote is never a passing quote.
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Stale quote: the average satisfies the floor but the
+        // latest quote was observed 301s ago, past the 300s
+        // staleness bound.
+        let stale = twap_confirm_feed(120_000, NOW + 100 - 301);
+        assert_eq!(
+            e.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &stale),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Thin history: the earliest sample starts halfway into
+        // the window, so the left edge is unknown and the gate
+        // fails closed even at a satisfying price.
+        let thin = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 120_000,
+                observed_at: NOW + 100,
+            },
+            vec![PriceSample {
+                slot: SLOT - 50,
+                price: 120_000,
+            }],
+        );
+        assert_eq!(
+            e.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &thin),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(e.dual_control_intent().is_some());
+        assert_eq!(e.released_amount(), 0);
+        // A fresh full-window feed settles the same declaration.
+        let feed = twap_confirm_feed(120_000, NOW + 100);
+        assert!(e
+            .confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &feed)
+            .is_ok());
+        assert_eq!(e.dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_twap_gate_runs_before_config_checker_and_expiry() {
+        // Unconfigured dual control under an unsatisfied gate:
+        // the gate answers first, not InvalidDualControl.
+        let mut bare = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_twap_gate_and_staleness(
+                100,
+                100_000,
+                PriceDirection::AtOrAbove,
+                300,
+            )
+            .unwrap();
+        bare.fund(ALICE, EXPIRES_AT - 3_600).unwrap();
+        let below = twap_confirm_feed(99_999, NOW + 100);
+        let feed = twap_confirm_feed(120_000, NOW + 100);
+        assert_eq!(
+            bare.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            bare.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &feed),
+            Err(EscrowError::InvalidDualControl)
+        );
+
+        let mut e = twap_gated_declared();
+        // Wrong checker under an unsatisfied gate: the gate
+        // answers first, not Unauthorized.
+        assert_eq!(
+            e.confirm_release_twap_gated(MALLORY, NOW + 100, SLOT, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(
+            e.confirm_release_twap_gated(MALLORY, NOW + 100, SLOT, &feed),
+            Err(EscrowError::Unauthorized)
+        );
+        assert!(e.dual_control_intent().is_some());
+        // Expired declaration under an unsatisfied gate: the gate
+        // answers first, not DualControlExpired — and crucially
+        // the declaration is NOT cleared by the gate failure
+        // (only the freshness failure extinguishes it).
+        let below_late = twap_confirm_feed(99_999, NOW + TTL);
+        assert_eq!(
+            e.confirm_release_twap_gated(CHECKER, NOW + TTL, SLOT, &below_late),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(
+            e.dual_control_intent().is_some(),
+            "gate failure never extinguishes the declaration"
+        );
+        // Under a satisfied gate the same expired declaration
+        // surfaces DualControlExpired and is cleared — ordering,
+        // not masking.
+        let feed_late = twap_confirm_feed(120_000, NOW + TTL);
+        assert_eq!(
+            e.confirm_release_twap_gated(CHECKER, NOW + TTL, SLOT, &feed_late),
+            Err(EscrowError::DualControlExpired)
+        );
+        assert_eq!(e.dual_control_intent(), None);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn confirm_twap_gate_satisfied_still_requires_checker() {
+        // The gate is a check in front of the confirm path, never
+        // a substitute for it: a satisfied gate with the maker
+        // self-approving is Unauthorized and settles nothing.
+        let mut e = twap_gated_declared();
+        let feed = twap_confirm_feed(120_000, NOW + 100);
+        assert_eq!(
+            e.confirm_release_twap_gated(ALICE, NOW + 100, SLOT, &feed),
+            Err(EscrowError::Unauthorized)
+        );
+        assert!(e.dual_control_intent().is_some());
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn confirm_twap_gate_unconfigured_degenerates_to_plain() {
+        // No TWAP gate configured: the gated entry point is
+        // exactly confirm_release (the require_twap_gate no-op)
+        // — even a dark feed cannot block an ungated escrow.
+        let mut e = declared(400_000, NOW);
+        assert_eq!(e.twap_gate(), None);
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee) = e
+            .confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &dark)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_twap_gate_indexed_mirror_emits_dual_control_confirmed() {
+        use crate::events::IndexedEscrow;
+        let mut ix = IndexedEscrow::wrap([0xE0; 32], twap_gated_declared());
+        // Gate failure emits nothing and leaves the declaration
+        // live.
+        let below = twap_confirm_feed(99_999, NOW + 100);
+        assert_eq!(
+            ix.confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert!(ix.inner().dual_control_intent().is_some());
+        // Success emits DualControlConfirmed, the same kind as
+        // the plain confirm — no new event kind.
+        let feed = twap_confirm_feed(120_000, NOW + 100);
+        let (payout, fee) = ix
+            .confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::DualControlConfirmed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 10_000);
+        assert_eq!(ix.inner().dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_dual_gate_twap_route_takes_precedence_priority_pin() {
+        // AV-598 dual-gate priority pin: with both an AV-128 TWAP
+        // gate and an AV-113 price gate configured, the confirm
+        // handler routes TWAP first (TWAP > price > plain) and
+        // the price gate is not separately evaluated on the
+        // confirm path — no dual-gate combination on this leg.
+        // Here the TWAP average satisfies its floor while the
+        // spot quote is below the price gate's higher floor: the
+        // price entry point refuses, the TWAP entry point (the
+        // routed one) settles the same declaration.
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_dual_control(CHECKER)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_twap_gate_and_staleness(
+                100,
+                100_000,
+                PriceDirection::AtOrAbove,
+                300,
+            )
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(ALICE, EXPIRES_AT - 3_600).unwrap();
+        e.initiate_release(ALICE, NOW, 400_000, None, BOB, TTL)
+            .unwrap();
+        assert!(e.price_gate().is_some() && e.twap_gate().is_some());
+        // Spot 120_000 < price floor 200_000; window average
+        // 120_000 >= TWAP floor 100_000.
+        let feed = twap_confirm_feed(120_000, NOW + 100);
+        assert_eq!(
+            e.confirm_release_price_gated(CHECKER, NOW + 100, &feed),
+            Err(EscrowError::PriceGateNotSatisfied),
+            "the price gate alone would refuse this declaration"
+        );
+        assert!(e.dual_control_intent().is_some());
+        let (payout, fee) = e
+            .confirm_release_twap_gated(CHECKER, NOW + 100, SLOT, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_twap_gate_handler_specs_pinned() {
+        // AV-598: no new instruction — the existing
+        // confirm_release handler auto-routes through the TWAP
+        // gate when one is configured (routing priority TWAP >
+        // price > plain), taking the gate oracle at
+        // remaining_accounts[0] via read_oracle_history +
+        // read_oracle_quote (history first, missing/short/thin
+        // fails closed with TwapGateNotSatisfied) and the
+        // evaluation slot from the clock sysvar; the ungated
+        // wiring is byte-identical. (The Anchor handler itself
+        // needs a live Context, so the wiring contract is pinned
+        // here in the instruction spec, the AV-595 precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "confirm_release")
+            .expect("INSTRUCTIONS carries confirm_release");
+        assert_eq!(spec.method, "Escrow::confirm_release");
+        for phrase in [
+            "AV-598",
+            "confirm_release_twap_gated",
+            "TwapGateNotSatisfied",
+            "remaining_accounts[0]",
+            "read_oracle_history",
+            "TWAP > price > plain",
+            "not separately evaluated",
+            "TWAP gate runs first",
+            "fails closed",
             "stays live",
             "byte-identical",
             "DualControlConfirmed",

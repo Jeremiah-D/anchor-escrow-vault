@@ -9191,7 +9191,23 @@ pub mod escrow_vault {
     /// checker-approved release moves funds bit-identically to a
     /// direct one. Returns `(taker_payout, fee)` so the real build can
     /// size both transfers.
-    /// AV-595: when an AV-113 price gate is configured, the
+    /// AV-598: when an AV-128 TWAP gate is configured, the
+    /// confirm routes through
+    /// `Escrow::confirm_release_twap_gated` first and the gate
+    /// oracle account travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]` — read with the same
+    /// `read_oracle_history` / `read_oracle_quote` convention as
+    /// the gated `release` (history read before the quote, so
+    /// missing/short gate oracle data or thin history fails
+    /// closed with `TwapGateNotSatisfied`, code 186), and the
+    /// evaluation slot is the clock sysvar slot, so a
+    /// single-point spike cannot unlock the sole payout leg of
+    /// a dual-control escrow around the window average. Routing
+    /// priority is TWAP > price > plain: when both gates are
+    /// configured the TWAP route takes precedence and the
+    /// AV-113 price gate is not separately evaluated on the
+    /// confirm path (no dual-gate combination on this leg).
+    /// AV-595: when only an AV-113 price gate is configured, the
     /// confirm routes through
     /// `Escrow::confirm_release_price_gated` and the gate oracle
     /// account travels as the first remaining account —
@@ -9201,7 +9217,7 @@ pub mod escrow_vault {
     /// (missing/short gate oracle data is
     /// `PriceGateNotSatisfied`, code 175), so the sole payout leg
     /// of a dual-control escrow cannot settle around the market
-    /// condition. The gate runs before the dual-control /
+    /// condition. Either gate runs before the dual-control /
     /// checker-identity / freshness checks inside the state
     /// machine; a gate failure leaves the declaration live, so
     /// the checker retries it once the condition holds. Ungated
@@ -9210,8 +9226,7 @@ pub mod escrow_vault {
     /// or read. No new instruction: the gate is a check inside
     /// this handler, not a lifecycle move, so the IDL instruction
     /// count and the `DualControlConfirmed` event kind are
-    /// unchanged. (No TWAP variant yet: a TWAP-only escrow's
-    /// confirm remains ungated by the TWAP gate.)
+    /// unchanged.
     pub fn confirm_release(ctx: Context<ConfirmRelease>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -9219,20 +9234,50 @@ pub mod escrow_vault {
         // never an instruction param, so the checker cannot
         // fast-forward the declaration's life.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        // AV-595: when a price gate is configured, route through
-        // the price gate first — the gate oracle account is the
-        // first remaining account (this leg previously took no
-        // remaining account), read with the same
+        // AV-598: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_history` / `read_oracle_quote` convention
+        // as the gated `release`, and the evaluation slot is the
+        // clock sysvar slot — never an instruction param, so the
+        // checker cannot pick a friendlier window. History is
+        // read before the quote so a missing or short gate
+        // oracle account fails closed as `TwapGateNotSatisfied`
+        // (code 186, the `read_oracle_history` mapping), not the
+        // price gate's error; thin history fails closed in the
+        // state machine. Routing priority is TWAP > price >
+        // plain: when both gates are configured the TWAP route
+        // takes precedence and the AV-113 price gate is not
+        // separately evaluated on the confirm path (no dual-gate
+        // combination on this leg).
+        // AV-595: when only a price gate is configured, route
+        // through the price gate first — the gate oracle account
+        // is the first remaining account (this leg previously
+        // took no remaining account), read with the same
         // `read_oracle_quote` convention as the gated `release`
         // (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so the sole payout
         // leg of a dual-control escrow cannot settle around the
-        // market condition. The gate runs before the dual-control
-        // / checker-identity / freshness checks inside the state
-        // machine; a gate failure leaves the declaration live, so
-        // the checker retries it once the condition holds.
-        // Ungated escrows take the plain path exactly as before.
-        let (payout, fee) = if escrow.price_gate().is_some() {
+        // market condition. Either gate runs before the
+        // dual-control / checker-identity / freshness checks
+        // inside the state machine; a gate failure leaves the
+        // declaration live, so the checker retries it once the
+        // condition holds. Ungated escrows take the plain path
+        // exactly as before.
+        let (payout, fee) = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            let slot = Clock::get()?.slot;
+            escrow
+                .confirm_release_twap_gated(
+                    ctx.accounts.checker.key().to_bytes(),
+                    now,
+                    slot,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
