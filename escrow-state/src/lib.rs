@@ -13732,12 +13732,16 @@ let fee = self.charge_protocol_fee(net_amount)?;
     ///
     /// Returns `(taker_payout, fee)` exactly like `release`.
     ///
-    /// Note: the AV-113 price gate is not evaluated on this path
-    /// itself — when a price gate is configured the handler routes
-    /// through [`Escrow::release_via_intent_price_gated`] (AV-594),
-    /// evaluating the gate before the signature / nonce / expiry
-    /// checks, so a pre-signed intent cannot pay out around the
-    /// market condition the plain `release` routing enforces.
+    /// Note: neither market gate is evaluated on this path
+    /// itself — when an AV-128 TWAP gate is configured the
+    /// handler routes through
+    /// [`Escrow::release_via_intent_twap_gated`] (AV-597), else
+    /// when an AV-113 price gate is configured through
+    /// [`Escrow::release_via_intent_price_gated`] (AV-594)
+    /// (routing priority TWAP > price > plain), evaluating the
+    /// gate before the signature / nonce / expiry checks, so a
+    /// pre-signed intent cannot pay out around the market
+    /// condition the plain `release` routing enforces.
     ///
     /// [`ReleaseIntent::canonical_bytes`]: crate::ReleaseIntent::canonical_bytes
     /// [`IndexedEscrow::release_via_intent`]: crate::events::IndexedEscrow::release_via_intent
@@ -13823,11 +13827,13 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// release's. With no gate configured this is exactly
     /// `release_via_intent` (the `require_price_gate` no-op) —
     /// the Anchor `release_via_intent` handler routes here only
-    /// when `price_gate` is `Some`, feeding the gate oracle
-    /// account's quote through `remaining_accounts[0]` (that leg
-    /// previously took no remaining account). No TWAP variant:
-    /// a TWAP-only escrow's intent release remains ungated by the
-    /// TWAP gate, exactly as before.
+    /// when `price_gate` is `Some` and no TWAP gate is
+    /// configured, feeding the gate oracle account's quote
+    /// through `remaining_accounts[0]` (that leg previously took
+    /// no remaining account). The TWAP variant is
+    /// [`Escrow::release_via_intent_twap_gated`] (AV-597), which
+    /// the handler routes to first when `twap_gate` is `Some`
+    /// (routing priority TWAP > price > plain).
     ///
     /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
     /// [`EscrowEventKind::ReleaseViaIntent`](crate::EscrowEventKind::ReleaseViaIntent)
@@ -13843,6 +13849,80 @@ let fee = self.charge_protocol_fee(net_amount)?;
         feed: &dyn PriceFeed,
     ) -> Result<(u64, u64), EscrowError> {
         self.require_price_gate(feed, now)?;
+        self.release_via_intent(intent, signature, now, now_slot, mint)
+    }
+
+    /// Release `intent.amount` authorized by the initializer's
+    /// off-chain Ed25519 intent through the AV-128 oracle TWAP
+    /// gate (AV-597; mirrors
+    /// [`Escrow::release_via_intent_price_gated`], AV-594). The
+    /// TWAP gate is evaluated *first*, before the pause guard
+    /// and the intent's own signature / nonce / expiry checks —
+    /// same gate-first ordering and rationale as
+    /// [`Escrow::release_twap_gated`]: the oracle history is the
+    /// most failure-prone external input (a dark oracle or thin
+    /// history is the common failure), so a stale/missing quote
+    /// or a history that does not cover the full window fails
+    /// fast without touching escrow state, and the gate's
+    /// *existence* is already public in the vault account bytes,
+    /// so a pre-signature
+    /// [`EscrowError::TwapGateNotSatisfied`] leaks nothing a
+    /// relayer could not already see. An unsatisfied, stale,
+    /// dark, or thin-history gate therefore answers
+    /// `TwapGateNotSatisfied` (code 186) even when the signature
+    /// is forged, the nonce is replayed, or the intent has
+    /// expired. A gate failure consumes nothing — `released` /
+    /// `fees_paid` stay untouched and `last_intent_nonce` does
+    /// not advance, so the same signed intent stays retryable
+    /// once the window average holds (until its `expiry_slot`):
+    /// the TWAP gate can only be installed while
+    /// `Uninitialized`, so both parties funded knowing the gate
+    /// and any pre-signed intent coexist, and a gate failure
+    /// delays the payout rather than voiding the intent.
+    /// Without this entry point a relayer holding a pre-signed
+    /// intent could pay out on a TWAP-gated escrow whenever the
+    /// window average is unmet — a single-point spike in the
+    /// spot quote would unlock the gasless leg around the
+    /// manipulation-resistant condition the plain `release`
+    /// routing enforces. Once the gate passes, the full
+    /// [`Escrow::release_via_intent`] check order applies
+    /// unchanged (pause, signature, nonce, expiry, then the
+    /// entire `release` guard chain with the authority pinned
+    /// to the initializer), so the payout, the protocol fee,
+    /// and the nonce advance on success are exactly the plain
+    /// intent release's. With no gate configured this is exactly
+    /// `release_via_intent` (the `require_twap_gate` no-op) —
+    /// the Anchor `release_via_intent` handler routes here only
+    /// when `twap_gate` is `Some`, feeding the gate oracle
+    /// account's quote and history through
+    /// `remaining_accounts[0]` (that leg previously took no
+    /// remaining account before AV-594).
+    ///
+    /// Dual-gate priority (explicit, AV-597): when both an
+    /// AV-128 TWAP gate and an AV-113 price gate are configured,
+    /// the handler routes here first (TWAP > price > plain) and
+    /// the price gate is *not* separately evaluated on the
+    /// intent path — no dual-gate combination on this leg,
+    /// unlike [`Escrow::release_twap_gated`], which enforces
+    /// both. The window average is the stricter,
+    /// manipulation-resistant condition, so it alone decides
+    /// the gasless leg; the signed `release` leg still enforces
+    /// both.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleaseViaIntent`](crate::EscrowEventKind::ReleaseViaIntent)
+    /// exactly like a plain intent release — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_via_intent_twap_gated(
+        &mut self,
+        intent: &ReleaseIntent,
+        signature: &[u8; 64],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64), EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
         self.release_via_intent(intent, signature, now, now_slot, mint)
     }
 
@@ -46960,7 +47040,7 @@ pub(crate) mod anchor_idl_tests {
                 ("signature", "Vec<u8>", "the initializer's 64-byte Ed25519 signature over the intent's canonical bytes (ESCROW-RELEASE-v1 domain); must verify against the initializer key (InvalidReleaseIntent otherwise)"),
             ],
             method: "Escrow::release_via_intent",
-            input_mapping: "intent <- the five params (escrow identity <- accounts.vault; the params' escrow binding is the vault account itself); signature <- param (64 bytes); now <- clock sysvar (NOT an instruction param — see module docs); now_slot <- clock sysvar slot (NOT an instruction param — same rule as the AV-27 timelock, so a relayer cannot fast-forward the intent's life); mint <- the vault token account's mint, pinned exactly like release; the program additionally introspects the Instructions sysvar for a present Ed25519 precompile program instruction (the on-chain double-insurance for the state machine's own signature check); check order pause -> signature verify (the authority gate — InvalidReleaseIntent, deliberately not Unauthorized: the relayer is permissionless) -> nonce replay (IntentNonceReused, code 182) -> expiry (IntentExpired, code 183) -> the entire Escrow::release guard chain with the authority pinned to the initializer (every guard that would stop a signed release stops the intent-driven one with the identical code); only a successful release advances last_intent_nonce to intent.nonce (persisted); returns (taker_payout, fee) like release; emits the ReleaseViaIntent indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the initializer, never the relayer); AV-594: when an AV-113 price gate is configured the handler routes through Escrow::release_via_intent_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for a forged, replayed, or expired intent), so a relayer holding a pre-signed intent cannot pay out around the market condition; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ReleaseViaIntent unchanged); no TWAP variant yet — a TWAP-only escrow's intent release remains ungated by the TWAP gate)",
+            input_mapping: "intent <- the five params (escrow identity <- accounts.vault; the params' escrow binding is the vault account itself); signature <- param (64 bytes); now <- clock sysvar (NOT an instruction param — see module docs); now_slot <- clock sysvar slot (NOT an instruction param — same rule as the AV-27 timelock, so a relayer cannot fast-forward the intent's life); mint <- the vault token account's mint, pinned exactly like release; the program additionally introspects the Instructions sysvar for a present Ed25519 precompile program instruction (the on-chain double-insurance for the state machine's own signature check); check order pause -> signature verify (the authority gate — InvalidReleaseIntent, deliberately not Unauthorized: the relayer is permissionless) -> nonce replay (IntentNonceReused, code 182) -> expiry (IntentExpired, code 183) -> the entire Escrow::release guard chain with the authority pinned to the initializer (every guard that would stop a signed release stops the intent-driven one with the identical code); only a successful release advances last_intent_nonce to intent.nonce (persisted); returns (taker_payout, fee) like release; emits the ReleaseViaIntent indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the initializer, never the relayer); AV-594: when an AV-113 price gate is configured the handler routes through Escrow::release_via_intent_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for a forged, replayed, or expired intent), so a relayer holding a pre-signed intent cannot pay out around the market condition; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ReleaseViaIntent unchanged); AV-597: when an AV-128 TWAP gate is configured the handler routes through Escrow::release_via_intent_twap_gated instead — routing priority TWAP > price > plain, so when both gates are configured the TWAP route takes precedence and the AV-113 price gate is not separately evaluated on the intent path (no dual-gate combination on this leg) — the gate oracle account travels as remaining_accounts[0] feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover the full window), the evaluation slot is the clock sysvar slot already read for the expiry gate, and the TWAP gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even for a forged, replayed, or expired intent), so a single-point spike cannot unlock a gasless release around the window average; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the window average holds; with no TWAP gate the AV-594 price routing applies)",
         },
         InstructionSpec {
             // AV-93: the taker payout split across several recipients
@@ -170291,6 +170371,383 @@ mod release_via_intent_tests {
             "read_oracle_quote",
             "fails closed",
             "price gate runs first",
+            "not consumed",
+            "byte-identical",
+            "ReleaseViaIntent",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-597: gasless intent release through the AV-128 TWAP
+    // gate. Fixture: the AV-123 funded escrow (1_000_000 lockup)
+    // plus the AV-128 floor TWAP gate (100-slot window, target
+    // 100_000, 300s staleness) and 250 bps protocol fee, so a
+    // 400_000 intent prices fee 10_000 / payout 390_000 exactly.
+    // SLOT0 = 100_000, so the window is [99_900, 100_000]; a
+    // sample at SLOT0 - 100 covers the full window.
+    fn twap_gated_funded() -> (Escrow, SigningKey) {
+        let key = initializer_key();
+        let mut e = Escrow::initialize(key.public_key(), BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_twap_gate_and_staleness(
+                100,
+                100_000,
+                PriceDirection::AtOrAbove,
+                300,
+            )
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(key.public_key(), T0).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, key)
+    }
+
+    fn twap_feed(price: u64, observed_at: u64) -> ScriptedPriceFeed {
+        // Constant-price history covering the full window: the
+        // TWAP over [SLOT0 - 100, SLOT0] is exactly `price`.
+        ScriptedPriceFeed::new(
+            PriceQuote {
+                price,
+                observed_at,
+            },
+            vec![PriceSample {
+                slot: SLOT0 - 100,
+                price,
+            }],
+        )
+    }
+
+    #[test]
+    fn intent_twap_gate_passes_and_settles_exactly() {
+        let (mut e, key) = twap_gated_funded();
+        let i = intent(1, 400_000);
+        // Window average exactly at the floor target counts as
+        // satisfied (AtOrAbove).
+        let feed = twap_feed(100_000, T0 + 10);
+        let (payout, fee) = e
+            .release_via_intent_twap_gated(
+                &i,
+                &sign_release_intent(&key, &i),
+                T0 + 10,
+                SLOT0,
+                None,
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.last_intent_nonce(), 1, "success advances the nonce");
+    }
+
+    #[test]
+    fn intent_twap_gate_unsatisfied_refuses_and_retries() {
+        let (mut e, key) = twap_gated_funded();
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // Window average one tick below the floor: the pre-signed
+        // intent cannot pay out around the market condition.
+        let below = twap_feed(99_999, T0 + 10);
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::TwapGateNotSatisfied.code(), 186);
+        // A spot spike in the latest quote does not unlock the
+        // leg either: the history still averages below the floor
+        // (the spike sample at SLOT0 spans zero slots).
+        let spike = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 10_000_000,
+                observed_at: T0 + 10,
+            },
+            vec![
+                PriceSample {
+                    slot: SLOT0 - 100,
+                    price: 50_000,
+                },
+                PriceSample {
+                    slot: SLOT0,
+                    price: 10_000_000,
+                },
+            ],
+        );
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &spike),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.last_intent_nonce(), 0, "gate failure consumes no nonce");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same signed intent retries once the window average
+        // holds.
+        let feed = twap_feed(120_000, T0 + 20);
+        let (payout, fee) = e
+            .release_via_intent_twap_gated(&i, &sig, T0 + 20, SLOT0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_twap_gate_dark_stale_and_thin_history_refuse() {
+        let (mut e, key) = twap_gated_funded();
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // Dark oracle: no quote is never a passing quote.
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Stale quote: the average satisfies the floor but the
+        // latest quote was observed 301s ago, past the 300s
+        // staleness bound.
+        let stale = twap_feed(120_000, T0 + 10 - 301);
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &stale),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Thin history: the earliest sample starts halfway into
+        // the window, so the left edge is unknown and the gate
+        // fails closed even at a satisfying price.
+        let thin = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 120_000,
+                observed_at: T0 + 10,
+            },
+            vec![PriceSample {
+                slot: SLOT0 - 50,
+                price: 120_000,
+            }],
+        );
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &thin),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.last_intent_nonce(), 0);
+        assert_eq!(e.released_amount(), 0);
+        // A fresh full-window feed settles the same intent.
+        let feed = twap_feed(120_000, T0 + 10);
+        assert!(e
+            .release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &feed)
+            .is_ok());
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_twap_gate_runs_before_signature_nonce_and_expiry() {
+        let (mut e, key) = twap_gated_funded();
+        let below = twap_feed(99_999, T0 + 10);
+        let feed = twap_feed(120_000, T0 + 10);
+        // Forged signature under an unsatisfied gate: the gate
+        // answers first, not InvalidReleaseIntent.
+        let i1 = intent(1, 400_000);
+        let mut bad = sign_release_intent(&key, &i1);
+        bad[0] ^= 0xFF;
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i1, &bad, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Consume nonce 1 under a satisfied gate, then replay it
+        // under an unsatisfied gate: the gate answers first, not
+        // IntentNonceReused.
+        let sig1 = sign_release_intent(&key, &i1);
+        e.release_via_intent_twap_gated(&i1, &sig1, T0 + 10, SLOT0, None, &feed)
+            .unwrap();
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i1, &sig1, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Expired intent under an unsatisfied gate: the gate
+        // answers first, not IntentExpired.
+        let expired = ReleaseIntent::new(ESCROW_ID, 100_000, BOB, 2, SLOT0);
+        let sig2 = sign_release_intent(&key, &expired);
+        assert_eq!(
+            e.release_via_intent_twap_gated(&expired, &sig2, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Sanity: under a satisfied gate the same three faults
+        // surface with their own codes — the gate-first order
+        // above is ordering, not masking.
+        assert_eq!(
+            e.release_via_intent_twap_gated(
+                &intent(3, 100_000),
+                &bad,
+                T0 + 10,
+                SLOT0,
+                None,
+                &feed
+            ),
+            Err(EscrowError::InvalidReleaseIntent)
+        );
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i1, &sig1, T0 + 10, SLOT0, None, &feed),
+            Err(EscrowError::IntentNonceReused)
+        );
+        assert_eq!(
+            e.release_via_intent_twap_gated(&expired, &sig2, T0 + 10, SLOT0, None, &feed),
+            Err(EscrowError::IntentExpired)
+        );
+        assert_eq!(e.last_intent_nonce(), 1);
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn intent_twap_gate_satisfied_still_verifies_signature() {
+        // The gate is a check in front of the intent path, never
+        // a substitute for it: a satisfied gate with a forged
+        // signature is InvalidReleaseIntent and consumes nothing.
+        let (mut e, key) = twap_gated_funded();
+        let i = intent(1, 400_000);
+        let mut bad = sign_release_intent(&key, &i);
+        bad[0] ^= 0xFF;
+        let feed = twap_feed(120_000, T0 + 10);
+        assert_eq!(
+            e.release_via_intent_twap_gated(&i, &bad, T0 + 10, SLOT0, None, &feed),
+            Err(EscrowError::InvalidReleaseIntent)
+        );
+        assert_eq!(e.last_intent_nonce(), 0);
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn intent_twap_gate_unconfigured_degenerates_to_plain() {
+        // No gate configured: the gated entry point is exactly
+        // release_via_intent (the require_twap_gate no-op) — even
+        // a dark feed cannot block an ungated escrow.
+        let (mut e, key) = funded();
+        assert_eq!(e.twap_gate(), None);
+        let i = intent(1, 400_000);
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee) = e
+            .release_via_intent_twap_gated(
+                &i,
+                &sign_release_intent(&key, &i),
+                T0 + 10,
+                SLOT0,
+                None,
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_twap_gate_indexed_mirror_emits_release_via_intent() {
+        let (e, key) = twap_gated_funded();
+        let mut ix = IndexedEscrow::wrap(ESCROW_ID, e);
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // Gate failure emits nothing and consumes no nonce.
+        let below = twap_feed(99_999, T0 + 10);
+        assert_eq!(
+            ix.release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().last_intent_nonce(), 0);
+        // Success emits ReleaseViaIntent, the same kind as the
+        // plain intent release — no new event kind.
+        let feed = twap_feed(120_000, T0 + 10);
+        let (payout, fee) = ix
+            .release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleaseViaIntent);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 10_000);
+        assert_eq!(ix.inner().last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_dual_gate_twap_route_takes_precedence_priority_pin() {
+        // AV-597 dual-gate priority pin: with both an AV-128 TWAP
+        // gate and an AV-113 price gate configured, the intent
+        // handler routes TWAP first (TWAP > price > plain) and
+        // the price gate is not separately evaluated on the
+        // intent path — no dual-gate combination on this leg.
+        // Here the TWAP average satisfies its floor while the
+        // spot quote is below the price gate's higher floor: the
+        // price entry point refuses, the TWAP entry point (the
+        // routed one) settles the same signed intent.
+        let key = initializer_key();
+        let mut e = Escrow::initialize(key.public_key(), BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_twap_gate_and_staleness(
+                100,
+                100_000,
+                PriceDirection::AtOrAbove,
+                300,
+            )
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(key.public_key(), T0).unwrap();
+        assert!(e.price_gate().is_some() && e.twap_gate().is_some());
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // Spot 120_000 < price floor 200_000; window average
+        // 120_000 >= TWAP floor 100_000.
+        let feed = twap_feed(120_000, T0 + 10);
+        assert_eq!(
+            e.release_via_intent_price_gated(&i, &sig, T0 + 10, SLOT0, None, &feed),
+            Err(EscrowError::PriceGateNotSatisfied),
+            "the price gate alone would refuse this intent"
+        );
+        assert_eq!(e.last_intent_nonce(), 0);
+        let (payout, fee) = e
+            .release_via_intent_twap_gated(&i, &sig, T0 + 10, SLOT0, None, &feed)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_twap_gate_handler_specs_pinned() {
+        // AV-597: no new instruction — the existing
+        // release_via_intent handler auto-routes through the
+        // TWAP gate when one is configured (routing priority
+        // TWAP > price > plain), taking the gate oracle at
+        // remaining_accounts[0] via read_oracle_history +
+        // read_oracle_quote (history first, missing/short/thin
+        // fails closed with TwapGateNotSatisfied); the ungated
+        // wiring is byte-identical. (The Anchor handler itself
+        // needs a live Context, so the wiring contract is pinned
+        // here in the instruction spec, the AV-594 precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_via_intent")
+            .expect("INSTRUCTIONS carries release_via_intent");
+        assert_eq!(spec.method, "Escrow::release_via_intent");
+        for phrase in [
+            "AV-597",
+            "release_via_intent_twap_gated",
+            "TwapGateNotSatisfied",
+            "remaining_accounts[0]",
+            "read_oracle_history",
+            "TWAP > price > plain",
+            "not separately evaluated",
+            "TWAP gate runs first",
+            "fails closed",
             "not consumed",
             "byte-identical",
             "ReleaseViaIntent",

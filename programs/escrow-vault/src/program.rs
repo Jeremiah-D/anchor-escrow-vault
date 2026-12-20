@@ -1871,7 +1871,22 @@ pub mod escrow_vault {
     /// initializer's authorization rides the intent, not the signer
     /// set. Emits `ReleaseViaIntent` with the gross amount and the
     /// fee (actor == the initializer, never the relayer).
-    /// AV-594: when an AV-113 price gate is configured, the
+    /// AV-597: when an AV-128 TWAP gate is configured, the
+    /// release routes through
+    /// `Escrow::release_via_intent_twap_gated` first and the gate
+    /// oracle account travels as the first remaining account —
+    /// `ctx.remaining_accounts[0]` — read with the same
+    /// `read_oracle_history` / `read_oracle_quote` convention as
+    /// the gated `release` (history read before the quote, so
+    /// missing/short gate oracle data or thin history fails
+    /// closed with `TwapGateNotSatisfied`, code 186), so a
+    /// single-point spike cannot unlock a gasless release around
+    /// the window average. Routing priority is TWAP > price >
+    /// plain: when both gates are configured the TWAP route
+    /// takes precedence and the AV-113 price gate is not
+    /// separately evaluated on the intent path (no dual-gate
+    /// combination on this leg).
+    /// AV-594: when only an AV-113 price gate is configured, the
     /// release routes through
     /// `Escrow::release_via_intent_price_gated` and the gate oracle
     /// account travels as the first remaining account —
@@ -1881,7 +1896,7 @@ pub mod escrow_vault {
     /// (missing/short gate oracle data is
     /// `PriceGateNotSatisfied`, code 175), so a relayer holding a
     /// pre-signed intent cannot pay out around the market
-    /// condition. The gate runs before the signature / nonce /
+    /// condition. Either gate runs before the signature / nonce /
     /// expiry checks inside the state machine; a gate failure
     /// does not advance `last_intent_nonce`, so the same intent
     /// retries once the condition holds. Ungated escrows take the
@@ -1889,9 +1904,7 @@ pub mod escrow_vault {
     /// byte-identical — no oracle account expected or read. No
     /// new instruction: the gate is a check inside this handler,
     /// not a lifecycle move, so the IDL instruction count and the
-    /// `ReleaseViaIntent` event kind are unchanged. (No TWAP
-    /// variant yet: a TWAP-only escrow's intent release remains
-    /// ungated by the TWAP gate.)
+    /// `ReleaseViaIntent` event kind are unchanged.
     pub fn release_via_intent(
         ctx: Context<ReleaseViaIntent>,
         amount: u64,
@@ -1923,20 +1936,51 @@ pub mod escrow_vault {
         let sig: [u8; 64] = signature
             .try_into()
             .map_err(|_| escrow_error(escrow_state::EscrowError::InvalidReleaseIntent))?;
-        // AV-594: when a price gate is configured, route through
-        // the price gate first — the gate oracle account is the
-        // first remaining account (this leg previously took no
-        // remaining account), read with the same
+        // AV-597: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_history` / `read_oracle_quote` convention
+        // as the gated `release`, and the evaluation slot is the
+        // clock sysvar slot already read for the expiry gate —
+        // never an instruction param, so a relayer cannot pick a
+        // friendlier window. History is read before the quote so
+        // a missing or short gate oracle account fails closed as
+        // `TwapGateNotSatisfied` (code 186, the
+        // `read_oracle_history` mapping), not the price gate's
+        // error; thin history fails closed in the state machine.
+        // Routing priority is TWAP > price > plain: when both
+        // gates are configured the TWAP route takes precedence
+        // and the AV-113 price gate is not separately evaluated
+        // on the intent path (no dual-gate combination on this
+        // leg).
+        // AV-594: when only a price gate is configured, route
+        // through the price gate first — the gate oracle account
+        // is the first remaining account (this leg previously
+        // took no remaining account), read with the same
         // `read_oracle_quote` convention as the gated `release`
         // (missing/short gate oracle data is
         // `PriceGateNotSatisfied`, code 175), so a relayer holding
         // a pre-signed intent cannot pay out around the market
-        // condition. The gate runs before the signature / nonce /
-        // expiry checks inside the state machine; a gate failure
-        // does not advance `last_intent_nonce`, so the same intent
-        // retries once the condition holds. Ungated escrows take
-        // the plain path exactly as before.
-        let (payout, fee) = if escrow.price_gate().is_some() {
+        // condition. Either gate runs before the signature /
+        // nonce / expiry checks inside the state machine; a gate
+        // failure does not advance `last_intent_nonce`, so the
+        // same intent retries once the condition holds. Ungated
+        // escrows take the plain path exactly as before.
+        let (payout, fee) = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            escrow
+                .release_via_intent_twap_gated(
+                    &intent,
+                    &sig,
+                    now,
+                    slot,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
             escrow
