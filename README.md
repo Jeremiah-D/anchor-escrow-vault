@@ -6880,6 +6880,37 @@ both legs are `Released` / `Cancelled`, the surviving link is inert
 (`is_terminal` covers `Released`, `Cancelled`, `Settled`, `Split`, and
 `Closed`).
 
+**TWAP gate (AV-601)**: when either leg carries an AV-128 TWAP
+gate, the `release_swap` handler routes through
+`release_swap_twap_gated(a, b, caller, escrow_id_a, escrow_id_b,
+now, now_slot, amount_a, mint_a, payout_to_a, amount_b, mint_b,
+payout_to_b, feed_a, feed_b)` instead — routing priority TWAP >
+plain (there is no price-gated swap variant, and a leg carrying
+both gates has its AV-113 price gate not separately evaluated on
+the swap path, mirroring AV-597/598/600). Each gated leg is judged
+against its own gate with its own feed — the two feeds are never
+merged, because the legs settle different assets — and an ungated
+leg's feed is never read, so a mixed pair settles in one call and
+an all-ungated pair is exactly `release_swap`, even on dark feeds.
+The pair-level gates run after pause → party-only → cross-link and
+before the two-phase dry run (a stranger, a paused vault, or a
+mismatched pair hears `Unauthorized` / `Paused` /
+`InvalidSwapParties`, never a gate verdict), so an unsatisfied,
+stale, dark, or thin-history gate on either leg is
+`TwapGateNotSatisfied` (code 186) with both escrows bit-identical,
+zero events, and the link intact — the same swap release retries
+once the window average holds, and neither leg can settle around
+its gate by riding the counterparty leg. Each gated leg's oracle
+account travels in the remaining accounts in leg order (only gated
+legs consume an account), feeding quote + history via
+`read_oracle_history` + `read_oracle_quote` (history read before
+the quote; a missing or short gate oracle fails closed with
+`TwapGateNotSatisfied`), and the evaluation slot is the clock
+sysvar slot — never an instruction param. The refund direction
+stays ungated (`cancel_swap` / `cancel_swap_expired` carry no
+price condition), so a party can always unwind. No new instruction
+or event kind — the per-leg `Released` events are unchanged.
+
 The single-side refusal: every fund-moving single-side transition
 refuses with `SwapLinkActive` (code 163) while the escrow is live-linked
 and non-terminal — `release`, `release_via_cpi`, `release_split`,

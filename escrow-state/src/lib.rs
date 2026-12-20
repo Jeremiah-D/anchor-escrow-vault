@@ -267,7 +267,10 @@ pub use delegation::{
 // counterparty escrow id rides a fixed 33-byte region appended after
 // the delegation region. Pure logic, zero dependencies.
 mod swap;
-pub use swap::{link_swap, cancel_swap, cancel_swap_expired, release_swap, SWAP_LINK_REGION_LEN};
+pub use swap::{
+    cancel_swap, cancel_swap_expired, link_swap, release_swap, release_swap_twap_gated,
+    SWAP_LINK_REGION_LEN,
+};
 // AV-223: one-way funding chains — an upstream release funds a
 // downstream escrow in order (see `chain.rs`).
 mod chain;
@@ -50652,7 +50655,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "crate::release_swap",
-            input_mapping: "escrow_id_a / escrow_id_b / amount_a / amount_b <- params; caller <- accounts.caller (signer) — party-only, an AV-104 operator is Unauthorized; on-chain the instruction requires both parties as signers and each leg runs under its own initializer; now <- clock sysvar (NOT an instruction param); mint_a / payout_to_a / mint_b / payout_to_b <- accounts (the per-leg token accounts); two-phase atomicity: a dry run on link-stripped copies first, any failure returns with the originals untouched and zero events; the real run takes and restores each leg's link around the inner release (the link persists as the audit trail); returns (payout_a, fee_a, payout_b, fee_b); emits the Released indexer event on each leg (from Funded, actor = that leg's initializer)",
+            input_mapping: "escrow_id_a / escrow_id_b / amount_a / amount_b <- params; caller <- accounts.caller (signer) — party-only, an AV-104 operator is Unauthorized; on-chain the instruction requires both parties as signers and each leg runs under its own initializer; now <- clock sysvar (NOT an instruction param); mint_a / payout_to_a / mint_b / payout_to_b <- accounts (the per-leg token accounts); two-phase atomicity: a dry run on link-stripped copies first, any failure returns with the originals untouched and zero events; the real run takes and restores each leg's link around the inner release (the link persists as the audit trail); returns (payout_a, fee_a, payout_b, fee_b); emits the Released indexer event on each leg (from Funded, actor = that leg's initializer); AV-601: when either leg has an AV-128 TWAP gate configured the handler auto-routes through crate::release_swap_twap_gated (TWAP > plain routing priority; there is no price-gated swap variant, and a leg carrying both gates has its AV-113 price gate not separately evaluated on the swap path) — the pair-level TWAP gates run after pause / party-only / cross-link and before the two-phase dry run, each gated leg judged against its own feed (an ungated leg's feed is never read), so an unsatisfied, stale, dark, or thin-history gate on either leg is TwapGateNotSatisfied (code 186) with both escrows bit-identical, zero events, and the link intact for retry; each gated leg's oracle account travels in the remaining accounts in leg order (only gated legs consume an account) feeding read_oracle_history + read_oracle_quote (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param; an all-ungated pair keeps the wiring byte-identical to before and takes the plain release_swap path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the per-leg Released events are unchanged)",
         },
         InstructionSpec {
             // AV-105: cancel both legs of a linked swap pair atomically

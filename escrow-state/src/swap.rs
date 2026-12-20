@@ -43,9 +43,12 @@
 //! authority → link → state/config — mirroring the single-side
 //! convention (pause first, then reentrancy, then authority → state →
 //! config) with the pair-level gates first, since the single-side
-//! calls repeat their own guards on the real run.
+//! calls repeat their own guards on the real run. The AV-601
+//! [`release_swap_twap_gated`] slots its pair-level TWAP gate checks
+//! into the state/config position — after pause → party → link,
+//! before the dry run — so the pair order is never disturbed.
 
-use super::{Escrow, EscrowError, EscrowState};
+use super::{Escrow, EscrowError, EscrowState, PriceFeed};
 
 /// Serialized length of the swap-link region in `VAULT_FIELDS`:
 /// `Option<[u8; 32]>` = 1-byte Borsh discriminant + the 32-byte
@@ -161,6 +164,12 @@ pub fn link_swap(
 /// takes and restores the link around each public `release` call (the
 /// single-side refusal would otherwise trip on the live link); the
 /// link persists on both vaults as the audit trail.
+///
+/// Note: neither leg's AV-128 TWAP gate is evaluated on this path
+/// itself — when either leg has a TWAP gate configured the handler
+/// routes through [`release_swap_twap_gated`] (AV-601) instead, so a
+/// TWAP-gated leg cannot settle around its window-average condition
+/// by riding the counterparty leg of an atomic swap.
 #[allow(clippy::too_many_arguments)]
 pub fn release_swap(
     a: &mut Escrow,
@@ -209,6 +218,114 @@ pub fn release_swap(
     b.swap_link = link_b;
     let (payout_b, fee_b) = real_b?;
     Ok((payout_a, fee_a, payout_b, fee_b))
+}
+
+/// Release both sides of a linked pair atomically through the
+/// AV-128 TWAP price gate (AV-601; mirrors [`release_swap`]). Each
+/// leg is judged against *its own* gate with *its own* feed —
+/// `feed_a` for leg A, `feed_b` for leg B; the two feeds are never
+/// merged, because the legs settle different assets and each gate
+/// was configured against its leg's market. A leg with no TWAP gate
+/// configured is a `require_twap_gate` no-op (its feed is never
+/// read, so a dark feed on the ungated side cannot block the pair),
+/// so a mixed pair (one gated leg, one plain) settles in one call
+/// and an all-ungated pair is exactly `release_swap`, even on dark
+/// feeds. `now_slot` is the current Solana slot (on-chain: the clock
+/// sysvar — never an instruction param) and doubles as both
+/// windows' right edge.
+///
+/// Ordering (explicit, AV-601): the pair-level gates run *before*
+/// the two-phase dry run, in the pair op's established check order —
+/// pause (both vaults) → party authority → cross-link → leg A's
+/// TWAP gate → leg B's TWAP gate → the [`release_swap`] dry run and
+/// real run unchanged. This deliberately differs from the
+/// single-side gate-first entry points
+/// ([`Escrow::release_twap_gated`](super::Escrow::release_twap_gated)
+/// and the AV-597/598/600 twins), where the gate answers before
+/// pause and authority: a pair op first proves the caller is a
+/// party to a genuinely cross-linked pair, and only then judges
+/// that pair's market conditions — a stranger, a paused vault, or a
+/// mismatched pair hears `Unauthorized` / `Paused` /
+/// `InvalidSwapParties`, never a gate verdict on escrows they have
+/// no standing in, and no oracle read is spent on them. What the
+/// gate still precedes is everything that could move funds: an
+/// unsatisfied, stale, dark, or thin-history gate on either leg is
+/// [`EscrowError::TwapGateNotSatisfied`] (code 186) with both
+/// escrows bit-identical, zero events, and the link intact, so the
+/// same swap release retries once the window average holds — a
+/// single-point spike cannot unlock either leg around the
+/// manipulation-resistant condition, and neither leg can settle
+/// around its gate by riding the counterparty leg.
+///
+/// Dual-gate priority (explicit, AV-601): when a leg carries both
+/// an AV-128 TWAP gate and an AV-113 price gate, the handler routes
+/// here (TWAP > plain — there is no price-gated swap variant) and
+/// that leg's price gate is *not* separately evaluated on the swap
+/// path, mirroring AV-597/598/600: the window average is the
+/// stricter, manipulation-resistant condition, so it alone decides
+/// the pair. The refund direction is deliberately ungated:
+/// [`cancel_swap`] / [`cancel_swap_expired`] carry no price
+/// condition, so a party can always unwind the pair — the gate
+/// guards settlement, never the exit.
+///
+/// The [`IndexedEscrow`](super::IndexedEscrow) wrapper emits
+/// `Released` on each leg exactly like a plain pair release — the
+/// gates are checks, not lifecycle moves — and a gate failure emits
+/// nothing on either leg. The Anchor `release_swap` handler routes
+/// here only when at least one leg has a TWAP gate configured,
+/// feeding each gated leg's oracle account (quote + history) from
+/// the remaining accounts in leg order and the clock sysvar slot as
+/// `now_slot`.
+#[allow(clippy::too_many_arguments)]
+pub fn release_swap_twap_gated(
+    a: &mut Escrow,
+    b: &mut Escrow,
+    caller: [u8; 32],
+    escrow_id_a: [u8; 32],
+    escrow_id_b: [u8; 32],
+    now: u64,
+    now_slot: u64,
+    amount_a: u64,
+    mint_a: Option<[u8; 32]>,
+    payout_to_a: [u8; 32],
+    amount_b: u64,
+    mint_b: Option<[u8; 32]>,
+    payout_to_b: [u8; 32],
+    feed_a: &dyn PriceFeed,
+    feed_b: &dyn PriceFeed,
+) -> Result<(u64, u64, u64, u64), EscrowError> {
+    // Pair-level order first (pause → party → link), exactly as
+    // `release_swap`: only a party to a verified cross-linked pair
+    // reaches the market-condition checks below.
+    a.require_not_paused()?;
+    b.require_not_paused()?;
+    if !is_party(a, caller) {
+        return Err(EscrowError::Unauthorized);
+    }
+    require_cross_link(a, b, escrow_id_a, escrow_id_b)?;
+    // Pair-level TWAP gates, leg order, each leg against its own
+    // feed (a no-op on an ungated leg — that side's feed is never
+    // read). Either failure rejects the whole pair before the dry
+    // run, with both originals untouched and the link intact.
+    a.require_twap_gate(feed_a, now, now_slot)?;
+    b.require_twap_gate(feed_b, now, now_slot)?;
+    // Gates passed: the original two-phase atomic semantics apply
+    // unchanged (the repeated pause / party / link checks inside
+    // are pure and cannot newly fail).
+    release_swap(
+        a,
+        b,
+        caller,
+        escrow_id_a,
+        escrow_id_b,
+        now,
+        amount_a,
+        mint_a,
+        payout_to_a,
+        amount_b,
+        mint_b,
+        payout_to_b,
+    )
 }
 
 /// Cancel both sides of a linked pair atomically (AV-105): one
@@ -931,6 +1048,410 @@ mod swap_tests {
         assert_eq!(ev_a[0].kind, EscrowEventKind::ExpiredCancelled);
         assert_eq!(ev_b.len(), 1);
         assert_eq!(ev_b[0].kind, EscrowEventKind::ExpiredCancelled);
+    }
+
+    // ---- AV-601: TWAP-gated atomic swap release ----
+
+    const SLOT: u64 = 1_000_000;
+
+    /// Constant-price feed whose history covers the full 100-slot
+    /// window ending at `SLOT`: the TWAP is exactly `price`, and the
+    /// quote is fresh at `T0`.
+    fn twap_feed(price: u64) -> super::super::ScriptedPriceFeed {
+        use super::super::{PriceQuote, PriceSample, ScriptedPriceFeed};
+        ScriptedPriceFeed::new(
+            PriceQuote {
+                price,
+                observed_at: T0,
+            },
+            vec![PriceSample {
+                slot: SLOT - 100,
+                price,
+            }],
+        )
+    }
+
+    /// The mirrored pair with an optional 100-slot AtOrAbove TWAP
+    /// gate per leg (target given), linked and funded.
+    fn gated_funded_pair(gate_a: Option<u64>, gate_b: Option<u64>) -> (Escrow, Escrow) {
+        use super::super::PriceDirection;
+        let (mut a, mut b) = pair();
+        if let Some(target) = gate_a {
+            a = a
+                .with_twap_gate(100, target, PriceDirection::AtOrAbove)
+                .unwrap();
+        }
+        if let Some(target) = gate_b {
+            b = b
+                .with_twap_gate(100, target, PriceDirection::AtOrAbove)
+                .unwrap();
+        }
+        link_swap(&mut a, &mut b, ALICE, ID_A, ID_B, 1_000, 500).unwrap();
+        a.fund(ALICE, T0).unwrap();
+        b.fund(BOB, T0).unwrap();
+        (a, b)
+    }
+
+    fn release_gated(
+        a: &mut Escrow,
+        b: &mut Escrow,
+        caller: [u8; 32],
+        feed_a: &dyn PriceFeed,
+        feed_b: &dyn PriceFeed,
+    ) -> Result<(u64, u64, u64, u64), EscrowError> {
+        release_swap_twap_gated(
+            a, b, caller, ID_A, ID_B, T0, SLOT, 1_000, None, BOB, 500, None, ALICE, feed_a, feed_b,
+        )
+    }
+
+    #[test]
+    fn release_swap_twap_gated_ungated_pair_equals_plain() {
+        // No gate on either leg: exactly `release_swap`, even on
+        // dark feeds (the require_twap_gate no-ops never read them).
+        let (mut a, mut b) = gated_funded_pair(None, None);
+        let dark = super::super::ScriptedPriceFeed::empty();
+        let (payout_a, fee_a, payout_b, fee_b) =
+            release_gated(&mut a, &mut b, ALICE, &dark, &dark).unwrap();
+        assert_eq!((payout_a, fee_a, payout_b, fee_b), (1_000, 0, 500, 0));
+        assert_eq!(a.state(), EscrowState::Released);
+        assert_eq!(b.state(), EscrowState::Released);
+        assert_eq!(a.swap_link(), Some(ID_B));
+        assert_eq!(b.swap_link(), Some(ID_A));
+    }
+
+    #[test]
+    fn release_swap_twap_gated_leg_a_failure_blocks_both_and_retries() {
+        let (mut a, mut b) = gated_funded_pair(Some(100), None);
+        // Window average 99 < floor 100 on leg A.
+        let below = twap_feed(99);
+        let dark = super::super::ScriptedPriceFeed::empty();
+        assert_eq!(
+            release_gated(&mut a, &mut b, ALICE, &below, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::TwapGateNotSatisfied.code(), 186);
+        // Both legs bit-untouched, link intact as the audit trail.
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(b.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.released_amount(), 0);
+        assert_eq!(a.swap_link(), Some(ID_B));
+        assert_eq!(b.swap_link(), Some(ID_A));
+        // The same pair release retries once the average holds
+        // (exactly at the floor counts as satisfied, AtOrAbove).
+        let at_floor = twap_feed(100);
+        let (payout_a, _, payout_b, _) =
+            release_gated(&mut a, &mut b, ALICE, &at_floor, &dark).unwrap();
+        assert_eq!((payout_a, payout_b), (1_000, 500));
+        assert_eq!(a.state(), EscrowState::Released);
+        assert_eq!(b.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn release_swap_twap_gated_leg_b_failure_blocks_both() {
+        let (mut a, mut b) = gated_funded_pair(None, Some(200));
+        let dark = super::super::ScriptedPriceFeed::empty();
+        let below = twap_feed(150);
+        assert_eq!(
+            release_gated(&mut a, &mut b, BOB, &dark, &below),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        // Leg A never moved even though its own (ungated) side was
+        // ready: the pair is all-or-nothing.
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.state(), EscrowState::Funded);
+        assert_eq!(a.swap_link(), Some(ID_B));
+    }
+
+    #[test]
+    fn release_swap_twap_gated_both_gates_pass_per_side_feeds() {
+        // Distinct floors per leg, each judged by its own feed: the
+        // feeds are never merged.
+        let (mut a, mut b) = gated_funded_pair(Some(100), Some(200));
+        let feed_a = twap_feed(150);
+        let feed_b = twap_feed(250);
+        // Swapped feeds fail: leg B's floor 200 is unmet by leg A's
+        // 150 feed, proving each gate reads its own side's feed.
+        assert_eq!(
+            release_gated(&mut a, &mut b, ALICE, &feed_b, &feed_a),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(b.state(), EscrowState::Funded);
+        let (payout_a, fee_a, payout_b, fee_b) =
+            release_gated(&mut a, &mut b, ALICE, &feed_a, &feed_b).unwrap();
+        assert_eq!((payout_a, fee_a, payout_b, fee_b), (1_000, 0, 500, 0));
+        assert_eq!(a.state(), EscrowState::Released);
+        assert_eq!(b.state(), EscrowState::Released);
+        assert_eq!(a.swap_link(), Some(ID_B));
+        assert_eq!(b.swap_link(), Some(ID_A));
+    }
+
+    #[test]
+    fn release_swap_twap_gated_ungated_side_dark_feed_skipped() {
+        // Only leg B gated: leg A's dark feed is never read and
+        // cannot block the pair.
+        let (mut a, mut b) = gated_funded_pair(None, Some(200));
+        let dark = super::super::ScriptedPriceFeed::empty();
+        let feed_b = twap_feed(250);
+        let (payout_a, _, payout_b, _) =
+            release_gated(&mut a, &mut b, ALICE, &dark, &feed_b).unwrap();
+        assert_eq!((payout_a, payout_b), (1_000, 500));
+    }
+
+    #[test]
+    fn release_swap_twap_gated_dark_feed_on_gated_side_fails_closed() {
+        let (mut a, mut b) = gated_funded_pair(Some(100), Some(200));
+        let dark = super::super::ScriptedPriceFeed::empty();
+        let feed_b = twap_feed(250);
+        assert_eq!(
+            release_gated(&mut a, &mut b, ALICE, &dark, &feed_b),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(b.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.released_amount(), 0);
+    }
+
+    #[test]
+    fn release_swap_twap_gated_thin_history_fails_closed() {
+        use super::super::{PriceQuote, PriceSample, ScriptedPriceFeed};
+        let (mut a, mut b) = gated_funded_pair(Some(100), None);
+        // History starts mid-window: the left edge is unknown, so
+        // the average cannot be trusted even at a high price.
+        let thin = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 10_000,
+                observed_at: T0,
+            },
+            vec![PriceSample {
+                slot: SLOT - 50,
+                price: 10_000,
+            }],
+        );
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            release_gated(&mut a, &mut b, ALICE, &thin, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(b.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_swap_twap_gated_stale_quote_fails_closed() {
+        use super::super::{PriceQuote, PriceSample, ScriptedPriceFeed};
+        let (mut a, mut b) = gated_funded_pair(Some(100), None);
+        // Full-window history at a passing price, but the latest
+        // quote is older than the default 300s staleness bound.
+        let stale = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 150,
+                observed_at: T0 - 301,
+            },
+            vec![PriceSample {
+                slot: SLOT - 100,
+                price: 150,
+            }],
+        );
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            release_gated(&mut a, &mut b, ALICE, &stale, &dark),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(b.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_swap_twap_gated_ordering_pause_party_link_before_gate() {
+        // AV-601 ordering pin: pause → party-only → cross-link all
+        // answer before either TWAP gate, so a stranger, a paused
+        // vault, or a mismatched pair never hears a gate verdict.
+        use super::super::PriceDirection;
+        let (mut a, mut b) = pair();
+        a = a
+            .with_twap_gate(100, 100, PriceDirection::AtOrAbove)
+            .unwrap()
+            .with_pause_authority(ALICE)
+            .unwrap();
+        link_swap(&mut a, &mut b, ALICE, ID_A, ID_B, 1_000, 500).unwrap();
+        a.fund(ALICE, T0).unwrap();
+        b.fund(BOB, T0).unwrap();
+        let below = twap_feed(99);
+        let dark = super::super::ScriptedPriceFeed::empty();
+        // Stranger (and operator) + failing gate: Unauthorized.
+        assert_eq!(
+            release_gated(&mut a, &mut b, MALLORY, &below, &dark),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            release_gated(&mut a, &mut b, OPERATOR, &below, &dark),
+            Err(EscrowError::Unauthorized)
+        );
+        // Mismatched pair claim + failing gate: InvalidSwapParties.
+        assert_eq!(
+            release_swap_twap_gated(
+                &mut a, &mut b, ALICE, ID_B, ID_A, T0, SLOT, 1_000, None, BOB, 500, None, ALICE,
+                &below, &dark,
+            ),
+            Err(EscrowError::InvalidSwapParties)
+        );
+        // Paused leg + failing gate: Paused.
+        a.pause(ALICE, None).unwrap();
+        assert_eq!(
+            release_gated(&mut a, &mut b, ALICE, &below, &dark),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(b.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_swap_twap_gated_gate_pass_still_atomic_on_dry_run_failure() {
+        // Passing gates never bypass the two-phase atomicity: leg
+        // B's timelock still refuses the whole pair in the dry run.
+        use super::super::PriceDirection;
+        let (mut a, mut b) = pair();
+        a = a
+            .with_twap_gate(100, 100, PriceDirection::AtOrAbove)
+            .unwrap();
+        b = b.with_timelock(T0 + 10_000).unwrap();
+        link_swap(&mut a, &mut b, ALICE, ID_A, ID_B, 1_000, 500).unwrap();
+        a.fund(ALICE, T0).unwrap();
+        b.fund(BOB, T0).unwrap();
+        let feed_a = twap_feed(150);
+        let dark = super::super::ScriptedPriceFeed::empty();
+        assert_eq!(
+            release_gated(&mut a, &mut b, ALICE, &feed_a, &dark),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.state(), EscrowState::Funded);
+        assert_eq!(a.swap_link(), Some(ID_B));
+    }
+
+    #[test]
+    fn release_swap_twap_gated_dual_gate_price_not_separately_evaluated() {
+        // AV-601 dual-gate pin (mirroring AV-597/598/600): leg A
+        // carries both gates; the spot quote sits below the price
+        // floor while the window average clears the TWAP floor, and
+        // the TWAP-routed pair settles — the price gate is not
+        // separately evaluated on the swap path.
+        use super::super::{PriceDirection, PriceGate, PriceQuote, PriceSample, ScriptedPriceFeed};
+        let (mut a, mut b) = pair();
+        a = a
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_twap_gate(100, 100, PriceDirection::AtOrAbove)
+            .unwrap();
+        link_swap(&mut a, &mut b, ALICE, ID_A, ID_B, 1_000, 500).unwrap();
+        a.fund(ALICE, T0).unwrap();
+        b.fund(BOB, T0).unwrap();
+        // Spot 50 < price floor 200; window average 150 >= TWAP
+        // floor 100.
+        let feed_a = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 50,
+                observed_at: T0,
+            },
+            vec![PriceSample {
+                slot: SLOT - 100,
+                price: 150,
+            }],
+        );
+        assert_eq!(
+            a.require_price_gate(&feed_a, T0),
+            Err(EscrowError::PriceGateNotSatisfied),
+            "the price gate alone would refuse leg A"
+        );
+        let dark = ScriptedPriceFeed::empty();
+        let (payout_a, _, payout_b, _) =
+            release_gated(&mut a, &mut b, ALICE, &feed_a, &dark).unwrap();
+        assert_eq!((payout_a, payout_b), (1_000, 500));
+    }
+
+    #[test]
+    fn indexed_release_swap_twap_gated_pair_emits_released_a_then_b() {
+        use super::super::events::EscrowEventKind;
+        let (a, b) = gated_funded_pair(Some(100), None);
+        let mut ia = IndexedEscrow::wrap(ID_A, a);
+        let mut ib = IndexedEscrow::wrap(ID_B, b);
+        let below = twap_feed(99);
+        let dark = super::super::ScriptedPriceFeed::empty();
+        // Gate failure emits nothing on either leg.
+        assert_eq!(
+            IndexedEscrow::release_swap_twap_gated_pair(
+                &mut ia, &mut ib, ALICE, ID_A, ID_B, T0, SLOT, 1_000, None, BOB, 500, None, ALICE,
+                &below, &dark,
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(ia.drain_events().is_empty());
+        assert!(ib.drain_events().is_empty());
+        // Success emits Released per leg, A then B, like the plain
+        // pair release — no new event kind.
+        let feed_a = twap_feed(150);
+        let (payout_a, fee_a, payout_b, fee_b) = IndexedEscrow::release_swap_twap_gated_pair(
+            &mut ia, &mut ib, ALICE, ID_A, ID_B, T0, SLOT, 1_000, None, BOB, 500, None, ALICE,
+            &feed_a, &dark,
+        )
+        .unwrap();
+        assert_eq!((payout_a, fee_a, payout_b, fee_b), (1_000, 0, 500, 0));
+        let ev_a = ia.drain_events();
+        let ev_b = ib.drain_events();
+        assert_eq!(ev_a.len(), 1);
+        assert_eq!(ev_a[0].kind, EscrowEventKind::Released);
+        assert_eq!(ev_a[0].from, EscrowState::Funded);
+        assert_eq!(ev_a[0].to, EscrowState::Released);
+        assert_eq!(ev_b.len(), 1);
+        assert_eq!(ev_b[0].kind, EscrowEventKind::Released);
+    }
+
+    #[test]
+    fn release_swap_twap_gate_handler_specs_pinned() {
+        // AV-601: no new instruction — the existing release_swap
+        // handler auto-routes through the pair-level TWAP gates
+        // when either leg has one configured (routing priority
+        // TWAP > plain), taking each gated leg's oracle account
+        // from the remaining accounts in leg order via
+        // read_oracle_history + read_oracle_quote (history first,
+        // missing/short/thin fails closed with
+        // TwapGateNotSatisfied); the all-ungated wiring is
+        // byte-identical. (The Anchor handler itself needs a live
+        // Context, so the wiring contract is pinned here in the
+        // instruction spec, the AV-597 precedent.)
+        let spec = super::super::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_swap")
+            .expect("INSTRUCTIONS carries release_swap");
+        assert_eq!(spec.method, "crate::release_swap");
+        for phrase in [
+            "AV-601",
+            "release_swap_twap_gated",
+            "TwapGateNotSatisfied",
+            "TWAP > plain",
+            "not separately evaluated",
+            "before the two-phase dry run",
+            "each gated leg judged against its own feed",
+            "remaining accounts in leg order",
+            "read_oracle_history",
+            "fails closed",
+            "byte-identical",
+            "Released",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
     }
 
     fn cpi_invocation() -> super::super::CpiInvocation {

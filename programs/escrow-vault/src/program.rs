@@ -19849,7 +19849,31 @@ pub mod escrow_vault {
     /// comes from the clock sysvar (never an instruction param).
     /// Emits `Released` on each vault (from Funded; partial releases
     /// carry from == to == Funded). Returns
-    /// `(payout_a, fee_a, payout_b, fee_b)`.
+    /// `(payout_a, fee_a, payout_b, fee_b)`. AV-601: when either
+    /// leg has an AV-128 TWAP gate configured, the handler routes
+    /// through `escrow_state::release_swap_twap_gated` instead —
+    /// routing priority TWAP > plain (there is no price-gated swap
+    /// variant, and a leg carrying both gates has its AV-113 price
+    /// gate not separately evaluated on the swap path, mirroring
+    /// AV-597/598/600). Each gated leg's oracle account travels in
+    /// the remaining accounts in leg order (only gated legs consume
+    /// an account, so a single-gated pair passes exactly one oracle
+    /// account and a dual-gated pair passes leg A's then leg B's —
+    /// the two feeds are never merged), feeding quote + history via
+    /// `read_oracle_history` + `read_oracle_quote` (history read
+    /// before the quote, so a missing or short gate oracle fails
+    /// closed with `TwapGateNotSatisfied`, code 186, as does history
+    /// that does not cover the full window); the evaluation slot is
+    /// the clock sysvar slot — never an instruction param, so
+    /// neither party can pick a friendlier window. The pair-level
+    /// gates run after pause / party-only / cross-link and before
+    /// the two-phase dry run, so a gate failure on either leg moves
+    /// nothing, emits nothing, and leaves the link intact for
+    /// retry. With no TWAP gate on either leg the plain wiring
+    /// applies byte-identical. No new instruction: the gates are
+    /// checks inside this handler, not lifecycle moves, so the IDL
+    /// instruction count and the per-leg `Released` event kinds are
+    /// unchanged.
     pub fn release_swap(
         ctx: Context<ReleaseSwap>,
         escrow_id_a: [u8; 32],
@@ -19862,20 +19886,76 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar —
         // never an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
-        let (payout_a, fee_a, payout_b, fee_b) = escrow_state::release_swap(
-            &mut escrow_a,
-            &mut escrow_b,
-            ctx.accounts.caller.key().to_bytes(),
-            escrow_id_a,
-            escrow_id_b,
-            now,
-            amount_a,
-            vault_token_mint(&ctx.accounts.vault_token_account_a),
-            ctx.accounts.payout_to_a.key().to_bytes(),
-            amount_b,
-            vault_token_mint(&ctx.accounts.vault_token_account_b),
-            ctx.accounts.payout_to_b.key().to_bytes(),
-        )
+        // AV-601: when either leg has a TWAP gate configured, route
+        // through the pair-level TWAP gates first (TWAP > plain) —
+        // each gated leg's oracle account is read from the
+        // remaining accounts in leg order (only gated legs consume
+        // an account) with the same `read_oracle_history` /
+        // `read_oracle_quote` convention as the gated `release`
+        // (history read before the quote, so a missing or short
+        // gate oracle is `TwapGateNotSatisfied`, code 186), and the
+        // evaluation slot is the clock sysvar slot, so neither leg
+        // can settle around its window-average condition by riding
+        // the counterparty leg. An ungated leg is fed a dark feed
+        // its `require_twap_gate` no-op never reads. All-ungated
+        // pairs keep the plain wiring byte-identical.
+        let gated_a = escrow_a.twap_gate().is_some();
+        let gated_b = escrow_b.twap_gate().is_some();
+        let (payout_a, fee_a, payout_b, fee_b) = if gated_a || gated_b {
+            let mut next_oracle = 0usize;
+            let mut read_gate_feed = |gated: bool| -> Result<Option<TwapFeed>> {
+                if !gated {
+                    return Ok(None);
+                }
+                let oracle = &ctx.remaining_accounts[next_oracle..];
+                next_oracle += 1;
+                let history = read_oracle_history(oracle)?;
+                let quote = read_oracle_quote(oracle)?;
+                Ok(Some(TwapFeed { quote, history }))
+            };
+            let feed_a = read_gate_feed(gated_a)?;
+            let feed_b = read_gate_feed(gated_b)?;
+            let dark = escrow_state::StaticPriceFeed::empty();
+            let slot = Clock::get()?.slot;
+            escrow_state::release_swap_twap_gated(
+                &mut escrow_a,
+                &mut escrow_b,
+                ctx.accounts.caller.key().to_bytes(),
+                escrow_id_a,
+                escrow_id_b,
+                now,
+                slot,
+                amount_a,
+                vault_token_mint(&ctx.accounts.vault_token_account_a),
+                ctx.accounts.payout_to_a.key().to_bytes(),
+                amount_b,
+                vault_token_mint(&ctx.accounts.vault_token_account_b),
+                ctx.accounts.payout_to_b.key().to_bytes(),
+                match &feed_a {
+                    Some(feed) => feed as &dyn escrow_state::PriceFeed,
+                    None => &dark,
+                },
+                match &feed_b {
+                    Some(feed) => feed as &dyn escrow_state::PriceFeed,
+                    None => &dark,
+                },
+            )
+        } else {
+            escrow_state::release_swap(
+                &mut escrow_a,
+                &mut escrow_b,
+                ctx.accounts.caller.key().to_bytes(),
+                escrow_id_a,
+                escrow_id_b,
+                now,
+                amount_a,
+                vault_token_mint(&ctx.accounts.vault_token_account_a),
+                ctx.accounts.payout_to_a.key().to_bytes(),
+                amount_b,
+                vault_token_mint(&ctx.accounts.vault_token_account_b),
+                ctx.accounts.payout_to_b.key().to_bytes(),
+            )
+        }
         .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault_a, &escrow_a);
         write_escrow(&mut ctx.accounts.vault_b, &escrow_b);
