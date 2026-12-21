@@ -4438,8 +4438,8 @@ path to the taker.
   through `release_chain_twap_gated(a, b, caller,
   escrow_id_a, escrow_id_b, now, now_slot, amount, mint,
   payout_to, feed)` instead — routing priority TWAP >
-  plain (there is no price-gated chain variant, and an A
-  carrying both gates has its AV-113 price gate not
+  price > plain (an A carrying both gates has its AV-113
+  price gate not
   separately evaluated on the chain path, mirroring
   AV-597/598/600/601). Only A is judged: B receives
   funding, it does not release, so a TWAP gate configured
@@ -4469,6 +4469,37 @@ path to the taker.
   route through when A is gated (oracle account via the
   remaining accounts, evaluation slot from the clock
   sysvar, per the AV-601 convention). No new event kind.
+- **Price gate (AV-603)**: when the upstream vault A
+  carries only an AV-113 spot price gate, the chain
+  release routes through `release_chain_price_gated(a, b,
+  caller, escrow_id_a, escrow_id_b, now, amount, mint,
+  payout_to, feed)` instead — routing priority TWAP >
+  price > plain, so an A carrying both gates still routes
+  through the AV-602 TWAP variant and its price gate is
+  not separately evaluated. Only A is judged: B receives
+  funding, it does not release, so a price gate
+  configured on B is not evaluated on the funding leg (it
+  judges B's own eventual release), and an ungated A
+  never reads the feed, so the ungated call is exactly
+  `release_chain`, even on a dark feed. The pair-level
+  gate runs after pause → party-only → chain link and
+  before the two-phase dry run (a stranger, a paused
+  vault, or a mismatched link hears `Unauthorized` /
+  `Paused` / `InvalidChainLink`, never a gate verdict),
+  so an unsatisfied, stale, or dark gate is
+  `PriceGateNotSatisfied` (code 175) with both escrows
+  bit-identical — B's funding leg never happens — and
+  the link intact: the same chain release retries once
+  the spot price holds. Once the gate passes, the
+  diversion and partial-funding refusal semantics are
+  unchanged (full or terminal B takes zero;
+  non-partial-funding B refuses atomically), and the
+  refund direction stays ungated. As with AV-602 there
+  is no Anchor `release_chain` instruction yet, so the
+  gate is enforced at this entry point, which any future
+  handler must route through when A is price-gated
+  (oracle account via the remaining accounts). No new
+  event kind.
 
 Vault tail +33 bytes (BODY 8155 → 8188, SPACE 8163 →
 8196, no-quorum 7673 → 7706); IDL regenerated,

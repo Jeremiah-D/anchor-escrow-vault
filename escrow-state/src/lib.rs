@@ -275,8 +275,8 @@ pub use swap::{
 // downstream escrow in order (see `chain.rs`).
 mod chain;
 pub use chain::{
-    break_chain, link_chain, release_chain, release_chain_twap_gated, ChainRelease,
-    CHAIN_LINK_REGION_LEN,
+    break_chain, link_chain, release_chain, release_chain_price_gated, release_chain_twap_gated,
+    ChainRelease, CHAIN_LINK_REGION_LEN,
 };
 // AV-151: zero-copy hot-field view over raw vault account bytes — the
 // keeper/indexer hot paths read `initializer` / `taker` / `amount` /
