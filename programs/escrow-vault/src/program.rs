@@ -19852,10 +19852,17 @@ pub mod escrow_vault {
     /// `(payout_a, fee_a, payout_b, fee_b)`. AV-601: when either
     /// leg has an AV-128 TWAP gate configured, the handler routes
     /// through `escrow_state::release_swap_twap_gated` instead —
-    /// routing priority TWAP > plain (there is no price-gated swap
-    /// variant, and a leg carrying both gates has its AV-113 price
-    /// gate not separately evaluated on the swap path, mirroring
-    /// AV-597/598/600). Each gated leg's oracle account travels in
+    /// routing priority TWAP > price > plain (completed by AV-604;
+    /// a leg carrying both gates has its AV-113 price gate not
+    /// separately evaluated on the swap path, mirroring
+    /// AV-597/598/600). AV-604: when neither leg has a TWAP gate
+    /// but either leg has an AV-113 price gate configured, the
+    /// handler routes through
+    /// `escrow_state::release_swap_price_gated` instead, each
+    /// price-gated leg's oracle account feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle fails
+    /// closed with `PriceGateNotSatisfied`, code 175). Each gated
+    /// leg's oracle account travels in
     /// the remaining accounts in leg order (only gated legs consume
     /// an account, so a single-gated pair passes exactly one oracle
     /// account and a dual-gated pair passes leg A's then leg B's —
@@ -19869,8 +19876,8 @@ pub mod escrow_vault {
     /// gates run after pause / party-only / cross-link and before
     /// the two-phase dry run, so a gate failure on either leg moves
     /// nothing, emits nothing, and leaves the link intact for
-    /// retry. With no TWAP gate on either leg the plain wiring
-    /// applies byte-identical. No new instruction: the gates are
+    /// retry. With no gate of either kind on either leg the plain
+    /// wiring applies byte-identical. No new instruction: the gates are
     /// checks inside this handler, not lifecycle moves, so the IDL
     /// instruction count and the per-leg `Released` event kinds are
     /// unchanged.
@@ -19887,7 +19894,8 @@ pub mod escrow_vault {
         // never an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         // AV-601: when either leg has a TWAP gate configured, route
-        // through the pair-level TWAP gates first (TWAP > plain) —
+        // through the pair-level TWAP gates first (TWAP > price >
+        // plain, completed by AV-604) —
         // each gated leg's oracle account is read from the
         // remaining accounts in leg order (only gated legs consume
         // an account) with the same `read_oracle_history` /
@@ -19925,6 +19933,54 @@ pub mod escrow_vault {
                 escrow_id_b,
                 now,
                 slot,
+                amount_a,
+                vault_token_mint(&ctx.accounts.vault_token_account_a),
+                ctx.accounts.payout_to_a.key().to_bytes(),
+                amount_b,
+                vault_token_mint(&ctx.accounts.vault_token_account_b),
+                ctx.accounts.payout_to_b.key().to_bytes(),
+                match &feed_a {
+                    Some(feed) => feed as &dyn escrow_state::PriceFeed,
+                    None => &dark,
+                },
+                match &feed_b {
+                    Some(feed) => feed as &dyn escrow_state::PriceFeed,
+                    None => &dark,
+                },
+            )
+        } else if escrow_a.price_gate().is_some() || escrow_b.price_gate().is_some() {
+            // AV-604: no TWAP gate on either leg but a price gate
+            // on at least one — route through the pair-level spot
+            // gates, each price-gated leg's oracle account read
+            // from the remaining accounts in leg order (only gated
+            // legs consume an account) via `read_oracle_quote` (a
+            // missing or short gate oracle is
+            // `PriceGateNotSatisfied`, code 175), so neither leg
+            // can settle around its spot condition by riding the
+            // counterparty leg. An ungated leg is fed a dark feed
+            // its `require_price_gate` no-op never reads.
+            let price_gated_a = escrow_a.price_gate().is_some();
+            let price_gated_b = escrow_b.price_gate().is_some();
+            let mut next_oracle = 0usize;
+            let mut read_quote_feed =
+                |gated: bool| -> Result<Option<QuoteFeed>> {
+                    if !gated {
+                        return Ok(None);
+                    }
+                    let oracle = &ctx.remaining_accounts[next_oracle..];
+                    next_oracle += 1;
+                    Ok(Some(QuoteFeed(read_oracle_quote(oracle)?)))
+                };
+            let feed_a = read_quote_feed(price_gated_a)?;
+            let feed_b = read_quote_feed(price_gated_b)?;
+            let dark = escrow_state::StaticPriceFeed::empty();
+            escrow_state::release_swap_price_gated(
+                &mut escrow_a,
+                &mut escrow_b,
+                ctx.accounts.caller.key().to_bytes(),
+                escrow_id_a,
+                escrow_id_b,
+                now,
                 amount_a,
                 vault_token_mint(&ctx.accounts.vault_token_account_a),
                 ctx.accounts.payout_to_a.key().to_bytes(),

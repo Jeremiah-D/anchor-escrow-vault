@@ -6952,9 +6952,9 @@ gate, the `release_swap` handler routes through
 `release_swap_twap_gated(a, b, caller, escrow_id_a, escrow_id_b,
 now, now_slot, amount_a, mint_a, payout_to_a, amount_b, mint_b,
 payout_to_b, feed_a, feed_b)` instead — routing priority TWAP >
-plain (there is no price-gated swap variant, and a leg carrying
-both gates has its AV-113 price gate not separately evaluated on
-the swap path, mirroring AV-597/598/600). Each gated leg is judged
+price > plain (completed by AV-604; a leg carrying both gates
+has its AV-113 price gate not separately evaluated on the swap
+path, mirroring AV-597/598/600). Each gated leg is judged
 against its own gate with its own feed — the two feeds are never
 merged, because the legs settle different assets — and an ungated
 leg's feed is never read, so a mixed pair settles in one call and
@@ -6977,6 +6977,29 @@ sysvar slot — never an instruction param. The refund direction
 stays ungated (`cancel_swap` / `cancel_swap_expired` carry no
 price condition), so a party can always unwind. No new instruction
 or event kind — the per-leg `Released` events are unchanged.
+
+**Price gate (AV-604)**: when neither leg carries a TWAP gate
+but either leg carries an AV-113 spot price gate, the
+`release_swap` handler routes through
+`release_swap_price_gated(a, b, caller, escrow_id_a, escrow_id_b,
+now, amount_a, mint_a, payout_to_a, amount_b, mint_b, payout_to_b,
+feed_a, feed_b)` instead — the same pair-level shape as AV-601:
+each gated leg is judged against its own gate with its own feed
+(the feeds are never merged, an ungated leg's feed is never
+read, and an all-ungated pair is exactly `release_swap`, even on
+dark feeds), the gates run after pause → party-only → cross-link
+and before the two-phase dry run, and an unsatisfied, stale, or
+dark gate on either leg is `PriceGateNotSatisfied` (code 175)
+with both escrows bit-identical, zero events, and the link
+intact for retry. Each price-gated leg's oracle account travels
+in the remaining accounts in leg order (only gated legs consume
+an account), feeding the quote via `read_oracle_quote` (a
+missing or short gate oracle fails closed with
+`PriceGateNotSatisfied`). A mixed pair (one TWAP-gated leg, one
+price-only leg) still takes the TWAP route and the price-only
+leg's spot gate is not separately evaluated. The refund
+direction stays ungated, and there is no new instruction or
+event kind.
 
 The single-side refusal: every fund-moving single-side transition
 refuses with `SwapLinkActive` (code 163) while the escrow is live-linked

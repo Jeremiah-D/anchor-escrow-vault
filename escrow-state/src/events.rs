@@ -22016,6 +22016,89 @@ impl IndexedEscrow {
         Ok((payout_a, fee_a, payout_b, fee_b))
     }
 
+    /// Release both legs of a linked swap pair atomically through
+    /// the AV-113 spot price gate (AV-604; mirrors
+    /// [`release_swap_price_gated`](super::release_swap_price_gated)).
+    /// Emits `Released` on each leg exactly like
+    /// [`IndexedEscrow::release_swap_pair`] — the gates are checks,
+    /// not lifecycle moves, so no new event kind — in deterministic
+    /// A→B order, with the actor = that leg's initializer. Each leg
+    /// is judged against its own gate with its own feed (`feed_a` /
+    /// `feed_b`, never merged; an ungated leg's feed is never read).
+    /// A gate failure on either leg
+    /// ([`EscrowError::PriceGateNotSatisfied`], code 175) emits
+    /// nothing on either leg, moves nothing, and leaves the link
+    /// intact, so the same pair release retries once the spot
+    /// price holds. `now` doubles as the event timestamp and the
+    /// state machine's clock (gate staleness sees the same clock).
+    ///
+    /// [`release_swap_price_gated`]: super::release_swap_price_gated
+    /// [`IndexedEscrow::release_swap_pair`]: IndexedEscrow::release_swap_pair
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_swap_price_gated_pair(
+        a: &mut IndexedEscrow,
+        b: &mut IndexedEscrow,
+        caller: [u8; 32],
+        escrow_id_a: [u8; 32],
+        escrow_id_b: [u8; 32],
+        now: u64,
+        amount_a: u64,
+        mint_a: Option<[u8; 32]>,
+        payout_to_a: [u8; 32],
+        amount_b: u64,
+        mint_b: Option<[u8; 32]>,
+        payout_to_b: [u8; 32],
+        feed_a: &dyn PriceFeed,
+        feed_b: &dyn PriceFeed,
+    ) -> Result<(u64, u64, u64, u64), EscrowError> {
+        let (payout_a, fee_a, payout_b, fee_b) = super::release_swap_price_gated(
+            &mut a.inner,
+            &mut b.inner,
+            caller,
+            escrow_id_a,
+            escrow_id_b,
+            now,
+            amount_a,
+            mint_a,
+            payout_to_a,
+            amount_b,
+            mint_b,
+            payout_to_b,
+            feed_a,
+            feed_b,
+        )?;
+        // `amount` is the gross payout by construction
+        // (`payout + fee == amount`); it cannot overflow u64
+        // addition.
+        let from_a = EscrowState::Funded;
+        a.push_event(
+            EscrowEventKind::Released,
+            from_a,
+            a.inner.state(),
+            EventAmounts::payout(amount_a, fee_a),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(a.inner.initializer()),
+        );
+        let from_b = EscrowState::Funded;
+        b.push_event(
+            EscrowEventKind::Released,
+            from_b,
+            b.inner.state(),
+            EventAmounts::payout(amount_b, fee_b),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(b.inner.initializer()),
+        );
+        Ok((payout_a, fee_a, payout_b, fee_b))
+    }
+
     /// Cancel both legs of a linked swap pair atomically (AV-105;
     /// mirrors [`cancel_swap`](super::cancel_swap)). On success each
     /// leg emits `Cancelled` exactly like [`IndexedEscrow::cancel`]
