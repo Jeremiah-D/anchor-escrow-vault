@@ -17635,13 +17635,14 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// configured this is exactly `release_via_cpi` (the
     /// `require_twap_gate` no-op) — the Anchor `release_via_cpi`
     /// handler routes here only when `twap_gate` is `Some`
-    /// (routing priority TWAP > plain; there is no price-gated
-    /// CPI variant), feeding the gate oracle account's quote
+    /// (routing priority TWAP > price > plain, completed by
+    /// AV-605), feeding the gate oracle account's quote
     /// and history through the trailing remaining account after
     /// the CPI target and its instruction accounts, so the CPI
     /// account positions never shift.
     ///
-    /// Dual-gate priority (explicit, AV-600): when both an
+    /// Dual-gate priority (explicit, AV-600; routing completed
+    /// by AV-605): when both an
     /// AV-128 TWAP gate and an AV-113 price gate are configured,
     /// the handler routes here first and the price gate is
     /// *not* separately evaluated on the CPI path — no
@@ -17673,6 +17674,94 @@ let fee = self.charge_protocol_fee(net_amount)?;
         F: FnOnce(&CpiInvocation) -> Result<u64, CpiError>,
     {
         self.require_twap_gate(feed, now, now_slot)?;
+        self.release_via_cpi(
+            authority,
+            now,
+            amount,
+            mint,
+            payout_to,
+            min_payout,
+            cpi,
+            execute_cpi,
+        )
+    }
+
+    /// Release `amount` routed through a third-party program via
+    /// CPI through the AV-113 oracle spot price gate (AV-605;
+    /// mirrors [`Escrow::release_via_cpi`] behind
+    /// [`Escrow::require_price_gate`], the AV-594 intent-leg
+    /// shape). The price gate is evaluated *first*, before the
+    /// pause guard, the authority check, the invocation-shape
+    /// and AV-83 allowlist checks, the AV-132 slippage floor,
+    /// and the executor — same gate-first ordering and rationale
+    /// as [`Escrow::release_price_gated`]: the oracle quote is
+    /// the most failure-prone external input (a dark or
+    /// censored feed is the common failure), so an unsatisfied,
+    /// stale, or dark gate fails fast with
+    /// [`EscrowError::PriceGateNotSatisfied`] (code 175) without
+    /// touching escrow state and without ever invoking the
+    /// executor, and the gate's *existence* is already public
+    /// in the vault account bytes, so a pre-authority 175 leaks
+    /// nothing a stranger could not already see. A gate failure
+    /// moves nothing — `released` / `fees_paid` / `state` stay
+    /// bit-identical and no receipt is cut — so the same CPI
+    /// release retries once the spot price holds. Without this
+    /// entry point a price-gate-only escrow could pay out
+    /// straight into a third-party program whenever the spot
+    /// condition is unmet — the CPI leg is the most dangerous
+    /// exit, since the funds leave into untrusted code — around
+    /// the condition the plain `release` routing enforces.
+    /// Once the gate passes, the full
+    /// [`Escrow::release_via_cpi`] check order applies
+    /// unchanged (pause, reentrancy, the exact `release` gates,
+    /// invocation shape, allowlist, executor under the armed
+    /// reentrancy lock, slippage floor), so the payout, the
+    /// protocol fee, and the [`CpiReceipt`] on success are
+    /// exactly the plain CPI release's, and the allowlist /
+    /// slippage semantics are untouched. With no gate
+    /// configured this is exactly `release_via_cpi` (the
+    /// `require_price_gate` no-op) — the Anchor
+    /// `release_via_cpi` handler routes here only when no
+    /// `twap_gate` is configured and `price_gate` is `Some`
+    /// (routing priority TWAP > price > plain), feeding the
+    /// gate oracle account's quote through the trailing
+    /// remaining account after the CPI target and its
+    /// instruction accounts, so the CPI account positions
+    /// never shift.
+    ///
+    /// Dual-gate priority (explicit, AV-605): this variant is
+    /// for price-only escrows. When both an AV-128 TWAP gate
+    /// and an AV-113 price gate are configured, the handler
+    /// routes through [`Escrow::release_via_cpi_twap_gated`]
+    /// instead (TWAP > price > plain) and the price gate is
+    /// *not* separately evaluated on the CPI path — no
+    /// dual-gate combination on this leg, mirroring
+    /// AV-597/600/604; the window average is the stricter,
+    /// manipulation-resistant condition, so it alone decides
+    /// the CPI leg, while the signed `release` leg still
+    /// enforces both.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// with the CPI audit exactly like a plain CPI release —
+    /// the gate is a check, not a lifecycle move, and a gate
+    /// failure emits nothing.
+    pub fn release_via_cpi_price_gated<F>(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        min_payout: u64,
+        cpi: &CpiInvocation,
+        execute_cpi: F,
+        feed: &dyn PriceFeed,
+    ) -> Result<(u64, u64, CpiReceipt), EscrowError>
+    where
+        F: FnOnce(&CpiInvocation) -> Result<u64, CpiError>,
+    {
+        self.require_price_gate(feed, now)?;
         self.release_via_cpi(
             authority,
             now,
@@ -47540,7 +47629,7 @@ pub(crate) mod anchor_idl_tests {
                             no receipt, no event; returns \
                             (taker_payout, fee) plus the CpiReceipt audit \
                             (cpi_target + accounts_hash), which the `Released` \
-                            event carries for the indexer; AV-600: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_via_cpi_twap_gated (TWAP > plain routing priority; there is no price-gated CPI variant, and when both gates are configured the AV-113 price gate is not separately evaluated on the CPI path) — the TWAP gate runs first, before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor (an unsatisfied, stale, dark, or thin-history gate is TwapGateNotSatisfied (code 186), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, so the same CPI release retries once the window average holds — a single-point spike cannot unlock the CPI leg), the gate oracle account trails the CPI accounts as the last remaining account (remaining_accounts[0] stays the target program and remaining_accounts[1..len-1] its instruction accounts, so the CPI account positions never shift) feeding read_oracle_history + read_oracle_quote over that trailing slice (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param; ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_via_cpi path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released event with the CPI audit is unchanged)",
+                            event carries for the indexer; AV-600: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_via_cpi_twap_gated (TWAP > price > plain routing priority, completed by AV-605; when both gates are configured the AV-113 price gate is not separately evaluated on the CPI path) — the TWAP gate runs first, before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor (an unsatisfied, stale, dark, or thin-history gate is TwapGateNotSatisfied (code 186), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, so the same CPI release retries once the window average holds — a single-point spike cannot unlock the CPI leg), the gate oracle account trails the CPI accounts as the last remaining account (remaining_accounts[0] stays the target program and remaining_accounts[1..len-1] its instruction accounts, so the CPI account positions never shift) feeding read_oracle_history + read_oracle_quote over that trailing slice (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param; AV-605: when no TWAP gate is configured but an AV-113 price gate is, the handler auto-routes through Escrow::release_via_cpi_price_gated instead — the price gate runs first, before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor (an unsatisfied, stale, or dark gate is PriceGateNotSatisfied (code 175), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, so the same CPI release retries once the spot price holds), the gate oracle account trails the CPI accounts as the last remaining account (remaining_accounts[0] stays the target program and remaining_accounts[1..len-1] its instruction accounts, so the CPI account positions never shift) feeding read_oracle_quote over that trailing slice (a missing or short gate oracle account fails closed with PriceGateNotSatisfied); ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_via_cpi path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released event with the CPI audit is unchanged)",
         },
         InstructionSpec {
             name: "cancel",
@@ -161315,9 +161404,9 @@ mod cpi_release_tests {
 
     #[test]
     fn cpi_dual_gate_twap_route_takes_precedence_priority_pin() {
-        // AV-600 dual-gate priority pin: with both gates
-        // configured the CPI handler routes TWAP first
-        // (TWAP > plain; no price-gated CPI variant) and the
+        // AV-600 dual-gate priority pin (routing completed by
+        // AV-605): with both gates configured the CPI handler
+        // routes TWAP first (TWAP > price > plain) and the
         // price gate is not separately evaluated on the CPI
         // path, mirroring AV-597. Here the window average
         // satisfies the TWAP floor while the spot quote is
@@ -161356,20 +161445,540 @@ mod cpi_release_tests {
         assert_eq!((payout, fee), (390_000, 10_000));
     }
 
+    // AV-605: CPI-routed release through the AV-113 spot
+    // price gate. Fixture: the AV-35 funded escrow (1_000_000
+    // lockup) plus the AV-113 floor price gate (target
+    // 100_000, 300s staleness) and 250 bps protocol fee, so a
+    // 400_000 CPI release prices fee 10_000 / payout 390_000
+    // exactly, mirroring the AV-600 fixture.
+    fn price_cpi_funded() -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(ALICE, NOW).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        e
+    }
+
+    fn spot_feed(price: u64, observed_at: u64) -> ScriptedPriceFeed {
+        ScriptedPriceFeed::new(PriceQuote { price, observed_at }, vec![])
+    }
+
+    #[test]
+    fn cpi_price_gate_passes_and_settles_exactly() {
+        let mut e = price_cpi_funded();
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        // Spot exactly at the floor counts as satisfied
+        // (AtOrAbove).
+        let feed = spot_feed(100_000, NOW + 10);
+        let (payout, fee, receipt) = e
+            .release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                390_000,
+                &inv,
+                |seen| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(seen.program_id, DEX);
+                    Ok(390_000)
+                },
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(calls.get(), 1, "executor invoked exactly once");
+        assert_eq!(receipt.cpi_target, DEX);
+        assert_eq!(receipt.accounts_hash, cpi_accounts_hash(&inv));
+        assert_eq!((receipt.payout, receipt.fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn cpi_price_gate_unsatisfied_never_invokes_executor_and_retries() {
+        let mut e = price_cpi_funded();
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        // Spot one tick below the floor: the CPI leg cannot
+        // pay out around the market condition, and the
+        // untrusted target is never invoked.
+        let below = spot_feed(99_999, NOW + 10);
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(390_000)
+                },
+                &below,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(EscrowError::PriceGateNotSatisfied.code(), 175);
+        assert_eq!(calls.get(), 0, "gate failure never invokes the executor");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same CPI release retries once the spot holds.
+        let feed = spot_feed(120_000, NOW + 20);
+        let (payout, fee, _) = e
+            .release_via_cpi_price_gated(
+                ALICE,
+                NOW + 20,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(390_000),
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+    }
+
+    #[test]
+    fn cpi_price_gate_dark_and_stale_refuse() {
+        let mut e = price_cpi_funded();
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        let attempt = |e: &mut Escrow, feed: &ScriptedPriceFeed| {
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(390_000)
+                },
+                feed,
+            )
+        };
+        // Dark oracle: no quote is never a passing quote.
+        assert_eq!(
+            attempt(&mut e, &ScriptedPriceFeed::empty()),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        // Stale quote: observed 301s ago, past the 300s bound,
+        // even though the spot itself passes.
+        assert_eq!(
+            attempt(&mut e, &spot_feed(120_000, NOW + 10 - 301)),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(calls.get(), 0, "fail-closed gate never invokes the executor");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn cpi_price_gate_runs_before_pause_and_authority() {
+        let inv = dex_invocation();
+        let below = spot_feed(99_999, NOW + 10);
+        let feed = spot_feed(120_000, NOW + 10);
+        // Pause priority pin: a paused escrow under an
+        // unsatisfied gate answers PriceGateNotSatisfied (the
+        // gate runs first); under a satisfied gate the pause
+        // surfaces with its own code.
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_pause_authority(MALLORY)
+            .unwrap();
+        e.fund(ALICE, NOW).unwrap();
+        e.pause(MALLORY, None).unwrap();
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(400_000),
+                &below,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied),
+            "gate answers before the pause guard"
+        );
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(400_000),
+                &feed,
+            ),
+            Err(EscrowError::Paused)
+        );
+        // Authority: a stranger under an unsatisfied gate gets
+        // the gate answer; under a satisfied gate, Unauthorized.
+        let mut e = price_cpi_funded();
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                MALLORY,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(390_000),
+                &below,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                MALLORY,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(390_000),
+                &feed,
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+    }
+
+    #[test]
+    fn cpi_price_gate_allowlist_still_enforced_after_gate_passes() {
+        // AV-83 semantics untouched: an off-list target under
+        // an unsatisfied gate answers the gate first; under a
+        // satisfied gate the allowlist refuses with
+        // InvalidCpiTarget, the executor never runs, and the
+        // release rolls back bit-identically.
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_cpi_allowlist(&[key(9)])
+            .unwrap();
+        e.fund(ALICE, NOW).unwrap();
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        let below = spot_feed(99_999, NOW + 10);
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(400_000)
+                },
+                &below,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied),
+            "gate answers before the allowlist check"
+        );
+        let feed = spot_feed(120_000, NOW + 10);
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(400_000)
+                },
+                &feed,
+            ),
+            Err(EscrowError::InvalidCpiTarget)
+        );
+        assert_eq!(calls.get(), 0, "allowlist refusal never invokes the executor");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn cpi_price_gate_slippage_floor_still_enforced_after_gate_passes() {
+        // AV-132 semantics untouched: a satisfied gate does
+        // not waive the min_payout floor — a slipped execution
+        // rolls the whole release back.
+        let mut e = price_cpi_funded();
+        let inv = dex_invocation();
+        let feed = spot_feed(120_000, NOW + 10);
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                390_000,
+                &inv,
+                |_| Ok(389_999),
+                &feed,
+            ),
+            Err(EscrowError::SlippageExceeded)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn cpi_price_gate_unconfigured_degenerates_to_plain() {
+        // No gate configured: the gated entry point is exactly
+        // release_via_cpi (the require_price_gate no-op) — even
+        // a dark feed cannot block an ungated escrow.
+        let mut e = funded();
+        assert_eq!(e.price_gate(), None);
+        let inv = dex_invocation();
+        let dark = ScriptedPriceFeed::empty();
+        let (payout, fee, receipt) = e
+            .release_via_cpi_price_gated(
+                ALICE,
+                NOW,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(400_000),
+                &dark,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(receipt.cpi_target, DEX);
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn cpi_price_gate_ceiling_direction_settles_at_or_below() {
+        // The AtOrBelow direction rides the same entry point:
+        // spot at the ceiling settles, one tick above refuses
+        // with the executor uncalled.
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrBelow,
+                target: 100_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap();
+        e.fund(ALICE, NOW).unwrap();
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        let above = spot_feed(100_001, NOW + 10);
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(400_000)
+                },
+                &above,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(calls.get(), 0);
+        let at_ceiling = spot_feed(100_000, NOW + 10);
+        let (payout, fee, _) = e
+            .release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(400_000),
+                &at_ceiling,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+    }
+
+    #[test]
+    fn cpi_price_gate_indexed_mirror_emits_nothing_on_gate_failure() {
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(key(7), price_cpi_funded());
+        let inv = dex_invocation();
+        // Gate failure emits nothing and invokes no executor.
+        let below = spot_feed(99_999, NOW + 10);
+        assert_eq!(
+            ix.release_via_cpi_price_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                0,
+                NOW + 10,
+                &inv,
+                |_| Ok(390_000),
+                &below,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().released_amount(), 0);
+        // Success emits Released with the CPI audit, the same
+        // kind as the plain CPI release — no new event kind.
+        let feed = spot_feed(120_000, NOW + 10);
+        let (payout, fee, receipt) = ix
+            .release_via_cpi_price_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                0,
+                NOW + 10,
+                &inv,
+                |_| Ok(390_000),
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 10_000);
+        let audit = ev.cpi.as_ref().expect("Released carries the CPI audit");
+        assert_eq!(audit.target, receipt.cpi_target);
+        assert_eq!(audit.accounts_hash, receipt.accounts_hash);
+    }
+
+    #[test]
+    fn cpi_dual_gate_price_route_is_not_the_routed_path_priority_pin() {
+        // AV-605 dual-gate priority pin: with both gates
+        // configured the handler routes TWAP first
+        // (TWAP > price > plain) and the price gate is not
+        // separately evaluated on the CPI path. The same
+        // escrow and feed that settle through the routed TWAP
+        // entry point (window average 120_000 over the 100_000
+        // TWAP floor) refuse through the price entry point
+        // (spot 120_000 under the 200_000 price floor) — which
+        // is exactly why the price variant is only routed to
+        // when no TWAP gate is configured.
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_price_gate(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            })
+            .unwrap()
+            .with_twap_gate_and_staleness(100, 100_000, PriceDirection::AtOrAbove, 300)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund(ALICE, NOW).unwrap();
+        assert!(e.price_gate().is_some() && e.twap_gate().is_some());
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        let feed = twap_feed(120_000, NOW + 10);
+        assert_eq!(
+            e.release_via_cpi_price_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(390_000)
+                },
+                &feed,
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(calls.get(), 0, "price refusal never invokes the executor");
+        assert_eq!(e.released_amount(), 0);
+        // The routed TWAP entry point settles the same release.
+        let (payout, fee, _) = e
+            .release_via_cpi_twap_gated(
+                ALICE,
+                NOW + 10,
+                SLOT0,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(390_000),
+                &feed,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+    }
+
     #[test]
     fn cpi_twap_gate_handler_specs_pinned() {
-        // AV-600: no new instruction — the existing
+        // AV-600/605: no new instruction — the existing
         // release_via_cpi handler auto-routes through the TWAP
-        // gate when one is configured (routing priority
-        // TWAP > plain), taking the gate oracle as the last
-        // remaining account after the CPI accounts via
+        // gate when one is configured, else through the price
+        // gate when one is (routing priority
+        // TWAP > price > plain), taking the gate oracle as the
+        // last remaining account after the CPI accounts via
         // read_oracle_history + read_oracle_quote (history
         // first, missing/short/thin fails closed with
-        // TwapGateNotSatisfied) so the CPI account positions
-        // never shift; the ungated wiring is byte-identical.
-        // (The Anchor handler itself needs a live Context, so
-        // the wiring contract is pinned here in the instruction
-        // spec, the AV-597 precedent.)
+        // TwapGateNotSatisfied) on the TWAP route and
+        // read_oracle_quote (missing/short fails closed with
+        // PriceGateNotSatisfied) on the price route, so the CPI
+        // account positions never shift; the ungated wiring is
+        // byte-identical. (The Anchor handler itself needs a
+        // live Context, so the wiring contract is pinned here
+        // in the instruction spec, the AV-597 precedent.)
         let spec = crate::anchor_idl_tests::INSTRUCTIONS
             .iter()
             .find(|s| s.name == "release_via_cpi")
@@ -161379,12 +161988,17 @@ mod cpi_release_tests {
             "AV-600",
             "release_via_cpi_twap_gated",
             "TwapGateNotSatisfied",
-            "TWAP > plain",
+            "AV-605",
+            "release_via_cpi_price_gated",
+            "PriceGateNotSatisfied",
+            "TWAP > price > plain",
             "not separately evaluated",
             "TWAP gate runs first",
+            "price gate runs first",
             "executor is never invoked",
             "last remaining account",
             "read_oracle_history",
+            "read_oracle_quote",
             "fails closed",
             "byte-identical",
             "Released",

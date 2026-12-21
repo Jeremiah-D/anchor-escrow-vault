@@ -2758,10 +2758,10 @@ pub mod escrow_vault {
     /// event. AV-600: when an AV-128 TWAP gate is configured,
     /// the handler routes through
     /// `Escrow::release_via_cpi_twap_gated` instead — routing
-    /// priority TWAP > plain (there is no price-gated CPI
-    /// variant, and when both gates are configured the AV-113
-    /// price gate is not separately evaluated on the CPI path,
-    /// mirroring AV-597) — and the gate oracle account trails
+    /// priority TWAP > price > plain (completed by AV-605;
+    /// when both gates are configured the AV-113 price gate is
+    /// not separately evaluated on the CPI path, mirroring
+    /// AV-597) — and the gate oracle account trails
     /// the CPI accounts as the last remaining account
     /// (`remaining_accounts[0]` stays the target program and
     /// `remaining_accounts[1..len-1]` its instruction
@@ -2778,9 +2778,20 @@ pub mod escrow_vault {
     /// checks, the slippage floor, and the executor, so a
     /// gate failure never invokes the untrusted target and
     /// the same CPI release retries once the window average
-    /// holds. With no TWAP gate the plain wiring above applies
-    /// byte-identical. No new instruction: the gate is a
-    /// check inside this handler, not a lifecycle move, so
+    /// holds. AV-605: when no TWAP gate is configured but an
+    /// AV-113 price gate is, the handler routes through
+    /// `Escrow::release_via_cpi_price_gated` instead, the gate
+    /// oracle account likewise trailing the CPI accounts as
+    /// the last remaining account (so the CPI account
+    /// positions never shift), feeding the quote via
+    /// `read_oracle_quote` (a missing or short gate oracle
+    /// fails closed with `PriceGateNotSatisfied`, code 175);
+    /// the price gate likewise runs first, so a gate failure
+    /// never invokes the untrusted target and the same CPI
+    /// release retries once the spot price holds. With no
+    /// gate of either kind the plain wiring above applies
+    /// byte-identical. No new instruction: the gates are
+    /// checks inside this handler, not lifecycle moves, so
     /// the IDL instruction count and the `Released` event
     /// kind are unchanged.
     pub fn release_via_cpi(
@@ -2795,22 +2806,31 @@ pub mod escrow_vault {
         // an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         // AV-600: when a TWAP gate is configured, route through
-        // the TWAP gate first (TWAP > plain) — the gate oracle
-        // account trails the CPI accounts as the last remaining
-        // account, read with the same `read_oracle_history` /
-        // `read_oracle_quote` convention as the gated `release`
-        // (history read before the quote, so a missing or short
-        // gate oracle is `TwapGateNotSatisfied`, code 186), and
-        // the evaluation slot is the clock sysvar slot, so a
+        // the TWAP gate first (TWAP > price > plain, completed
+        // by AV-605) — the gate oracle account trails the CPI
+        // accounts as the last remaining account, read with the
+        // same `read_oracle_history` / `read_oracle_quote`
+        // convention as the gated `release` (history read
+        // before the quote, so a missing or short gate oracle
+        // is `TwapGateNotSatisfied`, code 186), and the
+        // evaluation slot is the clock sysvar slot, so a
         // single-point spike cannot unlock a TWAP-gated vault
         // through the CPI leg into a third-party program.
+        // AV-605: when no TWAP gate is configured but a price
+        // gate is, route through the spot price gate instead —
+        // the gate oracle account likewise trails the CPI
+        // accounts as the last remaining account, read via
+        // `read_oracle_quote` (a missing or short gate oracle
+        // is `PriceGateNotSatisfied`, code 175), so a
+        // price-gate-only vault cannot pay out into a
+        // third-party program around its spot condition.
         // Ungated escrows keep the plain wiring byte-identical.
         // Build the third-party invocation from the remaining
         // accounts: [0] is the target program, [1..] its
-        // instruction accounts — on the TWAP route the trailing
-        // oracle account is split off first, so the CPI account
-        // positions never shift.
-        let (invocation, twap_feed) = if escrow.twap_gate().is_some() {
+        // instruction accounts — on either gated route the
+        // trailing oracle account is split off first, so the
+        // CPI account positions never shift.
+        let (invocation, twap_feed, price_feed) = if escrow.twap_gate().is_some() {
             let split = ctx.remaining_accounts.len().saturating_sub(1);
             let (cpi_accounts, oracle) = ctx.remaining_accounts.split_at(split);
             let history = read_oracle_history(oracle)?;
@@ -2818,10 +2838,21 @@ pub mod escrow_vault {
             (
                 cpi_invocation_from_remaining_accounts(cpi_accounts, cpi_data)?,
                 Some(TwapFeed { quote, history }),
+                None,
+            )
+        } else if escrow.price_gate().is_some() {
+            let split = ctx.remaining_accounts.len().saturating_sub(1);
+            let (cpi_accounts, oracle) = ctx.remaining_accounts.split_at(split);
+            let quote = read_oracle_quote(oracle)?;
+            (
+                cpi_invocation_from_remaining_accounts(cpi_accounts, cpi_data)?,
+                None,
+                Some(QuoteFeed(quote)),
             )
         } else {
             (
                 cpi_invocation_from_remaining_accounts(ctx.remaining_accounts, cpi_data)?,
+                None,
                 None,
             )
         };
@@ -2831,6 +2862,18 @@ pub mod escrow_vault {
                 ctx.accounts.initializer.key().to_bytes(),
                 now,
                 slot,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                ctx.accounts.payout_to.key().to_bytes(),
+                min_payout,
+                &invocation,
+                |inv| cpi_invoke_target(&ctx, inv),
+                feed,
+            )
+        } else if let Some(feed) = &price_feed {
+            escrow.release_via_cpi_price_gated(
+                ctx.accounts.initializer.key().to_bytes(),
+                now,
                 amount,
                 vault_token_mint(&ctx.accounts.vault_token_account),
                 ctx.accounts.payout_to.key().to_bytes(),

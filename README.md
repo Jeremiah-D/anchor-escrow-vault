@@ -6059,10 +6059,10 @@ becomes a leg of a larger composed transaction:
 - **TWAP gate (AV-600)**: when an AV-128 TWAP gate is configured,
   the handler routes through `release_via_cpi_twap_gated(authority,
   now, now_slot, amount, mint, payout_to, min_payout, cpi,
-  execute_cpi, feed)` instead — routing priority TWAP > plain
-  (there is no price-gated CPI variant, and when both gates are
-  configured the AV-113 price gate is not separately evaluated on
-  the CPI path, mirroring AV-597). The TWAP gate runs first, before
+  execute_cpi, feed)` instead — routing priority TWAP > price >
+  plain (completed by AV-605; when both gates are configured the
+  AV-113 price gate is not separately evaluated on the CPI path,
+  mirroring AV-597). The TWAP gate runs first, before
   the pause guard, the authority check, the invocation-shape and
   AV-83 allowlist checks, the AV-132 slippage floor, and the
   executor, so an unsatisfied, stale, dark, or thin-history gate is
@@ -6083,6 +6083,29 @@ becomes a leg of a larger composed transaction:
   escrows keep the plain wiring byte-identical. No new instruction
   or event kind — the `Released` event with the CPI audit is
   unchanged.
+- **Price gate (AV-605)**: when no TWAP gate is configured but an
+  AV-113 spot price gate is, the handler routes through
+  `release_via_cpi_price_gated(authority, now, amount, mint,
+  payout_to, min_payout, cpi, execute_cpi, feed)` instead — the
+  same shape as AV-600: the price gate runs first, before the
+  pause guard, the authority check, the invocation-shape and
+  AV-83 allowlist checks, the AV-132 slippage floor, and the
+  executor, so an unsatisfied, stale, or dark gate is
+  `PriceGateNotSatisfied` (code 175), the untrusted target is
+  never invoked, and `released` / `fees_paid` / `state` stay
+  bit-identical with no receipt and no event — the same CPI
+  release retries once the spot price holds, and a price-gate-only
+  escrow can no longer pay out into a third-party program around
+  its spot condition. Once the gate passes, the allowlist and
+  slippage semantics apply exactly as above. The gate oracle
+  account trails the CPI accounts as the last remaining account
+  (`remaining_accounts[0]` stays the target program,
+  `remaining_accounts[1..len-1]` its instruction accounts, so the
+  CPI account positions never shift), feeding the quote via
+  `read_oracle_quote` (a missing or short gate oracle fails
+  closed with `PriceGateNotSatisfied`). Ungated escrows keep the
+  plain wiring byte-identical. No new instruction or event kind —
+  the `Released` event with the CPI audit is unchanged.
 - **Reentrancy guard (AV-36)**: the state machine arms a runtime
   reentrancy lock around the injected executor — the one point where
   untrusted code runs while a transition is mid-flight. Every
