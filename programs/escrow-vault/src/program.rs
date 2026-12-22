@@ -2104,6 +2104,27 @@ pub mod escrow_vault {
     /// accepted. No new instruction: the gates are checks inside
     /// this handler, not a lifecycle move, so the IDL instruction
     /// count and the `ReleasedSplit` event kind are unchanged.
+    /// AV-611: the AV-116 slot timelock is checked first, before
+    /// the recipients/bps shape checks, before the TWAP/price
+    /// routing, and before the split guard chain —
+    /// `is_slot_unlock_eligible` at the clock sysvar slot (never
+    /// an instruction param, so the authority cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::release_split_slot_gated`. A still-locked vault
+    /// fails with `TimelockNotReached` (code 118) even when the
+    /// table is malformed or the caller is not the initializer,
+    /// settling nothing, and the same split retries once the
+    /// unlock slot (`fund_slot + slot_timelock_slots`) arrives,
+    /// so the authority can no longer fan the funds out to
+    /// several recipients before the unlock slot while the
+    /// single-recipient `release` routing is slot-blocked. The
+    /// legs stay at `remaining_accounts[0..recipients.len()]`
+    /// and the gate oracle trails them at
+    /// `remaining_accounts[recipients.len()]`, so the account
+    /// positions never shift; the slot check composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain), and with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn release_split(
         ctx: Context<ReleaseSplit>,
         amount: u64,
@@ -2115,6 +2136,18 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar — never
         // an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-611: the AV-116 slot timelock gates the split on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Evaluated first, before the
+        // recipients/bps shape checks and before the TWAP/price
+        // routing, so the gates compose and the authority cannot
+        // fan the funds out to several recipients before the
+        // unlock slot while the single-recipient `release`
+        // routing is slot-blocked; a gate failure settles
+        // nothing; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The legs travel as remaining_accounts in recipients order —
         // the real build's transfer sizing; pin the wiring against the
         // validated params (a swapped recipient account fails closed).
@@ -2307,6 +2340,28 @@ pub mod escrow_vault {
     /// a check inside this handler, not a lifecycle move, so the
     /// IDL instruction count and the `ReleasedSplit` event kind
     /// are unchanged.
+    /// AV-611: the AV-116 slot timelock is checked first, before
+    /// the recipients/bps shape checks, before the TWAP/price
+    /// routing, before the attestation is assembled or verified,
+    /// and before the settlement-mint binding and allowlist —
+    /// `is_slot_unlock_eligible` at the clock sysvar slot (never
+    /// an instruction param, so the authority cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::release_split_with_settlement_rate_slot_gated`. A
+    /// still-locked vault fails with `TimelockNotReached` (code
+    /// 118), the attestation is not consumed and no leg settles,
+    /// and the same split retries under the same quote once the
+    /// unlock slot (`fund_slot + slot_timelock_slots`) arrives,
+    /// so the authority can no longer fan the funds out to
+    /// several recipients before the unlock slot by switching
+    /// denomination to this settled split leg. The legs stay at
+    /// `remaining_accounts[0..recipients.len()]` and the gate
+    /// oracle trails them at
+    /// `remaining_accounts[recipients.len()]`, so the account
+    /// positions never shift; the slot check composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain), and with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn release_split_with_settlement_rate(
         ctx: Context<ReleaseSplitWithSettlementRate>,
         amount: u64,
@@ -2324,6 +2379,20 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar — never
         // an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-611: the AV-116 slot timelock gates the split on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Evaluated first, before the
+        // recipients/bps shape checks, before the TWAP/price
+        // routing, and before the attestation is even assembled
+        // (let alone verified), so the gates compose, the
+        // authority cannot fan the funds out to several
+        // recipients before the unlock slot by switching
+        // denomination to this settled split leg, and a gate
+        // failure does not consume the attestation; a no-op when
+        // no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The legs travel as remaining_accounts in recipients order —
         // the real build's transfer sizing; pin the wiring against the
         // validated params (a swapped recipient account fails closed).
@@ -2576,6 +2645,30 @@ pub mod escrow_vault {
     /// instruction: the gate is a check inside this handler, not
     /// a lifecycle move, so the IDL instruction count and the
     /// `ReleasedSplit` event kind are unchanged.
+    /// AV-611: the AV-116 slot timelock is checked first, before
+    /// the recipients/bps shape checks, before the TWAP/price
+    /// routing, before the gate-oracle reads and the rate decode
+    /// (the rate oracle stays at `remaining_accounts[0]`, the
+    /// legs at `remaining_accounts[1..1 + recipients.len()]`,
+    /// and the gate oracle trails them at
+    /// `remaining_accounts[1 + recipients.len()]`, so the
+    /// account positions never shift and the two oracle accounts
+    /// are never the same read), and before the settlement-mint
+    /// binding and allowlist — `is_slot_unlock_eligible` at the
+    /// clock sysvar slot (never an instruction param, so the
+    /// authority cannot fast-forward the lock), mirroring
+    /// `Escrow::release_split_with_settlement_rate_oracle_slot_gated`.
+    /// A still-locked vault fails with `TimelockNotReached`
+    /// (code 118), settling nothing, and the same split retries
+    /// once the unlock slot (`fund_slot + slot_timelock_slots`)
+    /// arrives, so the authority can no longer fan the funds out
+    /// to several recipients before the unlock slot by switching
+    /// denomination to this oracle-rated settled split leg,
+    /// which needs no attestation at all. The slot check
+    /// composes with either market gate (slot first, then twap >
+    /// price > plain), and with no slot lock configured the
+    /// wiring is byte-identical. No new instruction or event
+    /// kind.
     pub fn release_split_with_settlement_rate_oracle(
         ctx: Context<ReleaseSplitWithSettlementRateOracle>,
         amount: u64,
@@ -2587,6 +2680,22 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar — never
         // an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-611: the AV-116 slot timelock gates the split on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Evaluated first, before the
+        // recipients/bps shape checks, before the TWAP/price
+        // routing, the gate-oracle reads, and the rate decode,
+        // so the gates compose and the authority cannot fan the
+        // funds out to several recipients before the unlock slot
+        // by switching denomination to this oracle-rated settled
+        // split leg; the rate oracle stays at
+        // `remaining_accounts[0]`, the legs at
+        // `remaining_accounts[1..1 + recipients.len()]`, and the
+        // gate oracle trails them, so the account positions
+        // never shift; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The oracle account occupies remaining_accounts[0] and the
         // legs travel as remaining_accounts[1..] in recipients order
         // — the real build's transfer sizing; pin the wiring against

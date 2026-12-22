@@ -18358,6 +18358,69 @@ let fee = self.charge_protocol_fee(amount)?;
     }
 
     /// Release `amount` split across several recipients by basis-point
+    /// weights through the AV-116 slot-based relative timelock
+    /// (AV-611; mirrors [`Escrow::release_split`], AV-93, behind the
+    /// slot predicate, the AV-608/AV-609/AV-610 shape). The slot
+    /// gate is evaluated *first*, before the pause guard, the
+    /// reentrancy guard, the initializer authority, the `Funded`
+    /// state, the mint binding, the share-table shape, the
+    /// per-recipient payout policy, and the milestone /
+    /// subscription / quorum / timelock gates — same gate-first
+    /// ordering as [`Escrow::claim_deadman_slot_gated`], via the
+    /// single predicate [`Escrow::is_slot_unlock_eligible`]: a
+    /// still-locked escrow answers
+    /// [`EscrowError::TimelockNotReached`] (code 118) even when the
+    /// escrow is paused, the caller is not the initializer, or the
+    /// recipients/bps table is malformed. The lock's existence and
+    /// unlock slot are already public in the vault account bytes,
+    /// so a pre-authority `TimelockNotReached` leaks nothing a
+    /// stranger could not already see. A gate failure consumes
+    /// nothing — `released`, `fees_paid`, and the state stay
+    /// untouched and no leg is sized, so the same split can settle
+    /// once the unlock slot (`fund_slot + slot_timelock_slots`)
+    /// arrives; without this entry point the authority on a
+    /// slot-locked escrow could fan the funds out to several
+    /// recipients before the unlock slot while the
+    /// single-recipient `release` routing is slot-blocked. Once
+    /// the gate passes, the full AV-93 check order applies
+    /// unchanged, with the AV-17 fee charged on the gross first
+    /// and the bps-floor dust landing on the first recipient, so
+    /// the legs and fee are byte-identical to the plain split's
+    /// and a cumulative full split still moves `Funded ->
+    /// Released`. With no slot lock configured this is exactly
+    /// `release_split` (the predicate no-ops) — the Anchor
+    /// `release_split` handler evaluates the slot check (clock
+    /// sysvar slot, never an instruction param) before the
+    /// recipients/bps shape checks and before the TWAP/price
+    /// routing, keeping the legs at
+    /// `remaining_accounts[0..recipients.len()]` and the gate
+    /// oracle trailing them at
+    /// `remaining_accounts[recipients.len()]`, so the account
+    /// positions never shift, the slot lock composes with either
+    /// market gate (slot first, then twap > price > plain), and
+    /// ungated wiring is byte-identical.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleasedSplit`](crate::EscrowEventKind::ReleasedSplit)
+    /// exactly like a plain split, roster stamp included — the
+    /// gate is a check, not a lifecycle move, and a gate failure
+    /// emits nothing.
+    pub fn release_split_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        shares: &[([u8; 32], u16)],
+        clock: &dyn SlotClock,
+    ) -> Result<(Vec<([u8; 32], u64)>, u64), EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
+        self.release_split(authority, now, amount, mint, shares)
+    }
+
+    /// Release `amount` split across several recipients by basis-point
     /// weights, in the settlement mint at a dual-signed rate (AV-540
     /// — Solana / payment fintech: the AV-93 multi-party payout —
     /// a revenue share, a creator royalty split, a payroll run —
@@ -18857,6 +18920,137 @@ let fee = self.charge_protocol_fee(amount)?;
         // Both gates configured -> both must pass (the single-point
         // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
+        self.release_split_with_settlement_rate_oracle(
+            authority, now, amount, mint, shares, rate,
+        )
+    }
+
+    /// Release `amount` split across several recipients by basis-point
+    /// weights, in the settlement mint at a dual-signed rate,
+    /// through the AV-116 slot-based relative timelock (AV-611;
+    /// mirrors [`Escrow::release_split_with_settlement_rate`],
+    /// AV-540). The slot gate is evaluated *first*, before the
+    /// pause guard, the initializer authority, the share-table
+    /// shape, the settlement-mint binding, and the AV-525 rate
+    /// gate's allowlist and signature verification — same
+    /// gate-first ordering and rationale as
+    /// [`Escrow::release_split_slot_gated`]: a still-locked escrow
+    /// answers [`EscrowError::TimelockNotReached`] (code 118) even
+    /// when the escrow is paused, the caller is not the
+    /// initializer, the recipients/bps table is malformed, the
+    /// settlement mint is unbound, or the attestation would fail
+    /// verification. A gate failure consumes nothing — `released`
+    /// and `fees_paid` stay untouched, no leg is sized, and the
+    /// attestation is not consumed, so the initializer can retry
+    /// the same split under the same attestation once the unlock
+    /// slot (`fund_slot + slot_timelock_slots`) arrives; without
+    /// this entry point the authority on a slot-locked escrow
+    /// could fan the funds out to several recipients before the
+    /// unlock slot by switching denomination to stablecoin on the
+    /// settled split leg. Once the gate passes, the full AV-540
+    /// check order applies unchanged (settlement-mint binding,
+    /// allowlist, rate verification, then the shared split
+    /// settlement), so the settle-unit legs, fee, and penalty are
+    /// exactly the plain settled split release's and a cumulative
+    /// full split still moves `Funded -> Released`. With no slot
+    /// lock configured this is exactly
+    /// `release_split_with_settlement_rate` (the predicate
+    /// no-ops) — the Anchor `release_split_with_settlement_rate`
+    /// handler evaluates the slot check (clock sysvar slot, never
+    /// an instruction param) before the recipients/bps shape
+    /// checks, before the attestation is even assembled, and
+    /// before the TWAP/price routing, keeping the legs at
+    /// `remaining_accounts[0..recipients.len()]` and the gate
+    /// oracle trailing them at
+    /// `remaining_accounts[recipients.len()]`, so the account
+    /// positions never shift, the slot lock composes with either
+    /// market gate (slot first, then twap > price > plain), and
+    /// ungated wiring is byte-identical.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleasedSplit`](crate::EscrowEventKind::ReleasedSplit)
+    /// exactly like a plain settled split release, roster stamp
+    /// included — the gate is a check, not a lifecycle move, and
+    /// a gate failure emits nothing.
+    pub fn release_split_with_settlement_rate_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        shares: &[([u8; 32], u16)],
+        attestation: &SettlementRateAttestation,
+        clock: &dyn SlotClock,
+    ) -> Result<SettledSplitRelease, EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
+        self.release_split_with_settlement_rate(
+            authority, now, amount, mint, shares, attestation,
+        )
+    }
+
+    /// Release `amount` split across several recipients by basis-point
+    /// weights, in the settlement mint at a live on-chain oracle
+    /// rate, through the AV-116 slot-based relative timelock
+    /// (AV-611; mirrors
+    /// [`Escrow::release_split_with_settlement_rate_oracle`],
+    /// AV-541). The slot gate is evaluated *first*, before the
+    /// pause guard, the initializer authority, the share-table
+    /// shape, the settlement-mint binding, and the AV-528 oracle
+    /// rate gate's allowlist and rate sanity — same gate-first
+    /// ordering and rationale as
+    /// [`Escrow::release_split_slot_gated`]: a still-locked escrow
+    /// answers [`EscrowError::TimelockNotReached`] (code 118) even
+    /// when the escrow is paused, the caller is not the
+    /// initializer, the recipients/bps table is malformed, the
+    /// settlement mint is unbound, or the rate is zero. A gate
+    /// failure consumes nothing — `released` and `fees_paid` stay
+    /// untouched and no leg is sized, so the initializer can
+    /// retry the same split once the unlock slot (`fund_slot +
+    /// slot_timelock_slots`) arrives; without this entry point
+    /// the authority on a slot-locked escrow could fan the funds
+    /// out to several recipients before the unlock slot by
+    /// switching denomination on the oracle-rated settled split
+    /// leg — which needs no attestation at all. Once the gate
+    /// passes, the full AV-541 check order applies unchanged
+    /// (settlement-mint binding, allowlist, rate sanity, then the
+    /// shared split settlement), so the settle-unit legs, fee,
+    /// and penalty are exactly the plain oracle-rated settled
+    /// split release's and a cumulative full split still moves
+    /// `Funded -> Released`. With no slot lock configured this is
+    /// exactly `release_split_with_settlement_rate_oracle` (the
+    /// predicate no-ops) — the Anchor
+    /// `release_split_with_settlement_rate_oracle` handler
+    /// evaluates the slot check (clock sysvar slot, never an
+    /// instruction param) before the recipients/bps shape checks,
+    /// before the gate-oracle reads, and before the rate decode,
+    /// keeping the rate oracle at `remaining_accounts[0]`, the
+    /// legs at `remaining_accounts[1..1 + recipients.len()]`, and
+    /// the gate oracle trailing them at
+    /// `remaining_accounts[1 + recipients.len()]`, so the account
+    /// positions never shift and the slot lock composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain); ungated wiring is byte-identical.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleasedSplit`](crate::EscrowEventKind::ReleasedSplit)
+    /// exactly like a plain oracle-rated settled split release,
+    /// roster stamp included — the gate is a check, not a
+    /// lifecycle move, and a gate failure emits nothing.
+    pub fn release_split_with_settlement_rate_oracle_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        shares: &[([u8; 32], u16)],
+        rate: SettlementRate,
+        clock: &dyn SlotClock,
+    ) -> Result<SettledSplitRelease, EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
         self.release_split_with_settlement_rate_oracle(
             authority, now, amount, mint, shares, rate,
         )
@@ -48299,7 +48493,33 @@ pub(crate) mod anchor_idl_tests {
                             Funded, to == Funded/Released; amounts follow the \
                             Released shape — payout = gross amount, fee = the \
                             protocol fee — and the (recipient, net_share) legs \
-                            ride the event's release_split field)",
+                            ride the event's release_split field); AV-611: \
+                            the AV-116 slot timelock is checked first, \
+                            before the recipients/bps shape checks, before \
+                            the TWAP/price routing, and before the split \
+                            guard chain (slot first, then twap > price > \
+                            plain) — is_slot_unlock_eligible at the clock \
+                            sysvar slot (never an instruction param), \
+                            mirroring Escrow::release_split_slot_gated; a \
+                            still-locked vault is TimelockNotReached \
+                            (code 118) even when the table is malformed, \
+                            the escrow is paused, or the caller is not \
+                            the initializer, and a gate failure settles \
+                            nothing, so the same split retries once the \
+                            unlock slot (fund_slot + \
+                            slot_timelock_slots) arrives — the authority \
+                            cannot fan the funds out to several \
+                            recipients before the unlock slot while the \
+                            single-recipient release routing is \
+                            slot-blocked; the legs stay at \
+                            remaining_accounts[0..recipients.len()] and \
+                            the gate oracle trails them at \
+                            remaining_accounts[recipients.len()], so the \
+                            account positions never shift; with no slot \
+                            lock configured the wiring is byte-identical \
+                            — no new instruction, the IDL instruction \
+                            count is unchanged, and no new event kind \
+                            (the ReleasedSplit event is unchanged)",
         },
         InstructionSpec {
             // AV-540: the attested settled split release — the
@@ -48363,7 +48583,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_split_with_settlement_rate",
-            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_split initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); amount + recipients + bps + the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's expiry); mint <- the vault token account's mint, pinned exactly like release_split; the legs travel as remaining_accounts in recipients order — the handler asserts the account keys match the validated params (a swapped recipient account fails closed with InvalidReleaseSplit); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, the share-table shape — empty / oversized / zero address / zero weight / weight sum != 10_000 is InvalidReleaseSplit, code 150 — every recipient pinned against the AV-49 payout policy, the milestone / subscription / quorum / timelock gates, then the amount math — 0 is AmountMismatch; cumulative releases above the locked remainder are ReleaseExceedsLocked; the AV-205 per-call cap binds the gross split total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release`), then the net (amount - fee) is split — each leg is floor(net * bps / 10_000) and the dust lands on the first recipient, so the legs sum to the net exactly — and each funded-unit leg and the fee are then converted at the verified rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the funded-unit table order; `released` accumulates the funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-539 precedent) — zero on this path, because `release_split` prices no late-delivery penalty; partial splits carry from == to == Funded, the closing one to == Released; the real build transfers leg i to accounts.remaining_accounts[i] (must key-match the params' recipients order); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored); AV-578: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_price_gated (price > plain routing priority) — the price gate runs first, before the AV-525 rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same split under the same attestation once the market condition holds), the legs keep occupying accounts.remaining_accounts[0..recipients.len()] exactly as on the ungated path and the gate oracle account trails them as accounts.remaining_accounts[recipients.len()] feeding read_oracle_quote over the remaining_accounts[recipients.len()..] slice (the AV-556 trailing-oracle convention; a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150), so a price-gated escrow cannot be fanned out to several recipients around the market condition by switching denomination to the settled split leg the plain release_split routing does not cover; AV-580: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_twap_gated first (TWAP > price > plain, the release_split routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-525 rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same split under the same attestation once the window average holds — a single-point spike cannot unlock the split), the legs keep occupying accounts.remaining_accounts[0..recipients.len()] exactly as on the ungated path and the gate oracle account trails them as accounts.remaining_accounts[recipients.len()] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[recipients.len()..] slice (the AV-556 trailing-oracle convention; history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be fanned out to several recipients around the manipulation-resistant condition by switching denomination to the settled split leg; with no TWAP gate the AV-578 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (exactly recipients.len() leg accounts, no gate account expected or read) and take the plain release_split_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
+            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_split initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); amount + recipients + bps + the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's expiry); mint <- the vault token account's mint, pinned exactly like release_split; the legs travel as remaining_accounts in recipients order — the handler asserts the account keys match the validated params (a swapped recipient account fails closed with InvalidReleaseSplit); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, the share-table shape — empty / oversized / zero address / zero weight / weight sum != 10_000 is InvalidReleaseSplit, code 150 — every recipient pinned against the AV-49 payout policy, the milestone / subscription / quorum / timelock gates, then the amount math — 0 is AmountMismatch; cumulative releases above the locked remainder are ReleaseExceedsLocked; the AV-205 per-call cap binds the gross split total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release`), then the net (amount - fee) is split — each leg is floor(net * bps / 10_000) and the dust lands on the first recipient, so the legs sum to the net exactly — and each funded-unit leg and the fee are then converted at the verified rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the funded-unit table order; `released` accumulates the funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-539 precedent) — zero on this path, because `release_split` prices no late-delivery penalty; partial splits carry from == to == Funded, the closing one to == Released; the real build transfers leg i to accounts.remaining_accounts[i] (must key-match the params' recipients order); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint and allowlist are already stored); AV-578: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_price_gated (price > plain routing priority) — the price gate runs first, before the AV-525 rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same split under the same attestation once the market condition holds), the legs keep occupying accounts.remaining_accounts[0..recipients.len()] exactly as on the ungated path and the gate oracle account trails them as accounts.remaining_accounts[recipients.len()] feeding read_oracle_quote over the remaining_accounts[recipients.len()..] slice (the AV-556 trailing-oracle convention; a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150), so a price-gated escrow cannot be fanned out to several recipients around the market condition by switching denomination to the settled split leg the plain release_split routing does not cover; AV-580: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_twap_gated first (TWAP > price > plain, the release_split routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-525 rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same split under the same attestation once the window average holds — a single-point spike cannot unlock the split), the legs keep occupying accounts.remaining_accounts[0..recipients.len()] exactly as on the ungated path and the gate oracle account trails them as accounts.remaining_accounts[recipients.len()] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[recipients.len()..] slice (the AV-556 trailing-oracle convention; history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be fanned out to several recipients around the manipulation-resistant condition by switching denomination to the settled split leg; with no TWAP gate the AV-578 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (exactly recipients.len() leg accounts, no gate account expected or read) and take the plain release_split_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged); AV-611: the AV-116 slot timelock is checked first, before the recipients/bps shape checks, before the TWAP/price routing, before the attestation is assembled or verified, before the settlement-mint binding and allowlist, and before the split guard chain (slot first, then twap > price > plain) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param), mirroring Escrow::release_split_with_settlement_rate_slot_gated; a still-locked vault is TimelockNotReached (code 118) even when the table is malformed, the escrow is paused, the caller is not the initializer, the settlement mint is unbound, or the attestation would fail verification, and a gate failure does not consume the attestation and settles nothing, so the same split retries under the same quote once the unlock slot (fund_slot + slot_timelock_slots) arrives — the authority cannot fan the funds out to several recipients before the unlock slot by switching denomination to this settled split leg; the legs stay at remaining_accounts[0..recipients.len()] and the gate oracle trails them at remaining_accounts[recipients.len()], so the account positions never shift; with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
         },
         InstructionSpec {
             // AV-541: the oracle-rated settled split release — the
@@ -48399,7 +48619,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_split_with_settlement_rate_oracle",
-            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_split initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — no attestation is signed here at all: the rate comes from the oracle account, the AV-540 dual-signed quote is the other rate source, never mixed into this path); amount + recipients + bps <- params; now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's freshness); mint <- the vault token account's mint, pinned exactly like release_split; the oracle account travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; the legs travel as remaining_accounts in recipients order AFTER the oracle account — remaining_accounts[0] is the oracle, remaining_accounts[1..] are the legs — the handler asserts the account keys match the validated params (a swapped recipient account fails closed with InvalidReleaseSplit); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, the share-table shape — empty / oversized / zero address / zero weight / weight sum != 10_000 is InvalidReleaseSplit, code 150 — every recipient pinned against the AV-49 payout policy, the milestone / subscription / quorum / timelock gates, then the amount math — 0 is AmountMismatch; cumulative releases above the locked remainder are ReleaseExceedsLocked; the AV-205 per-call cap binds the gross split total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release`), then the net (amount - fee) is split — each leg is floor(net * bps / 10_000) and the dust lands on the first recipient, so the legs sum to the net exactly — and each funded-unit leg and the fee are then converted at the oracle rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the funded-unit table order; `released` accumulates the funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-539 precedent) — zero on this path, because `release_split` prices no late-delivery penalty; partial splits carry from == to == Funded, the closing one to == Released; the real build transfers leg i to accounts.remaining_accounts[i + 1] (must key-match the params' recipients order, the oracle account occupying remaining_accounts[0]); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored); AV-578: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_oracle_price_gated (price > plain routing priority) — the price gate runs first, before the AV-528 oracle rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched, so the initializer retries the same split once the market condition holds), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the legs keep occupying accounts.remaining_accounts[1..1 + recipients.len()] and the gate oracle account trails them as accounts.remaining_accounts[1 + recipients.len()] feeding read_oracle_quote over the remaining_accounts[1 + recipients.len()..] slice, read before the rate decode (a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150; the two oracle accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), so a price-gated escrow cannot be fanned out to several recipients around the market condition by switching denomination to the oracle-rated settled split leg, which needs no attestation at all; AV-580: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_oracle_twap_gated first (TWAP > price > plain, the release_split routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-528 oracle rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched, so the initializer retries the same split once the window average holds — a single-point spike cannot unlock the split), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the legs keep occupying accounts.remaining_accounts[1..1 + recipients.len()] and the gate oracle account trails them as accounts.remaining_accounts[1 + recipients.len()] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[1 + recipients.len()..] slice, read before the rate decode (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150; the two oracle accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be fanned out to several recipients around the manipulation-resistant condition by switching denomination to the oracle-rated settled split leg, which needs no attestation at all; with no TWAP gate the AV-578 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0] plus the leg accounts, no gate account expected or read) and take the plain release_split_with_settlement_rate_oracle path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
+            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_split initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — no attestation is signed here at all: the rate comes from the oracle account, the AV-540 dual-signed quote is the other rate source, never mixed into this path); amount + recipients + bps <- params; now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's freshness); mint <- the vault token account's mint, pinned exactly like release_split; the oracle account travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; the legs travel as remaining_accounts in recipients order AFTER the oracle account — remaining_accounts[0] is the oracle, remaining_accounts[1..] are the legs — the handler asserts the account keys match the validated params (a swapped recipient account fails closed with InvalidReleaseSplit); the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only, the AV-105 swap-link refusal, the funded-mint binding, the share-table shape — empty / oversized / zero address / zero weight / weight sum != 10_000 is InvalidReleaseSplit, code 150 — every recipient pinned against the AV-49 payout policy, the milestone / subscription / quorum / timelock gates, then the amount math — 0 is AmountMismatch; cumulative releases above the locked remainder are ReleaseExceedsLocked; the AV-205 per-call cap binds the gross split total); AV-17: the protocol fee is charged on the gross amount first (after every gate, like `release`), then the net (amount - fee) is split — each leg is floor(net * bps / 10_000) and the dust lands on the first recipient, so the legs sum to the net exactly — and each funded-unit leg and the fee are then converted at the oracle rate with floor rounding (see SettlementRate::convert), so the settle-unit legs keep the funded-unit table order; `released` accumulates the funded-unit gross amount, so the conservation invariant inflow == locked + released + refunded is untouched by the split and the settle-unit legs are transfer sizings, not a second ledger; the penalty leg is the `penalty_paid` delta across the shared settlement (the AV-527 / AV-539 precedent) — zero on this path, because `release_split` prices no late-delivery penalty; partial splits carry from == to == Funded, the closing one to == Released; the real build transfers leg i to accounts.remaining_accounts[i + 1] (must key-match the params' recipients order, the oracle account occupying remaining_accounts[0]); returns (legs, fee, penalty) — the per-recipient (recipient, net_share) settle-unit legs in table order so the real build can size each transfer, plus the settle-unit fee and penalty legs; emits the ReleasedSplit indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the settle-unit gross (Σ settle legs + settle fee), fee = the settle-unit protocol fee — and the (recipient, net_share) settle-unit legs ride the event's release_split field; no new event kind — the split family keeps its split event, the AV-93 precedent; the fold books a ReleasedSplit gross as released, so an indexer must treat a settle-unit ReleasedSplit gross as the transfer sizing, not the funded-unit release); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the oracle price is re-read and re-validated on every call (a live quote, not a stored rate); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint and allowlist are already stored); AV-578: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_oracle_price_gated (price > plain routing priority) — the price gate runs first, before the AV-528 oracle rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched, so the initializer retries the same split once the market condition holds), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the legs keep occupying accounts.remaining_accounts[1..1 + recipients.len()] and the gate oracle account trails them as accounts.remaining_accounts[1 + recipients.len()] feeding read_oracle_quote over the remaining_accounts[1 + recipients.len()..] slice, read before the rate decode (a missing or short gate oracle account fails closed with PriceGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150; the two oracle accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), so a price-gated escrow cannot be fanned out to several recipients around the market condition by switching denomination to the oracle-rated settled split leg, which needs no attestation at all; AV-580: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_split_with_settlement_rate_oracle_twap_gated first (TWAP > price > plain, the release_split routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-528 oracle rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched, so the initializer retries the same split once the window average holds — a single-point spike cannot unlock the split), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before, the legs keep occupying accounts.remaining_accounts[1..1 + recipients.len()] and the gate oracle account trails them as accounts.remaining_accounts[1 + recipients.len()] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[1 + recipients.len()..] slice, read before the rate decode (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, and more than one trailing account is InvalidReleaseSplit, code 150; the two oracle accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be fanned out to several recipients around the manipulation-resistant condition by switching denomination to the oracle-rated settled split leg, which needs no attestation at all; with no TWAP gate the AV-578 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0] plus the leg accounts, no gate account expected or read) and take the plain release_split_with_settlement_rate_oracle path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged); AV-611: the AV-116 slot timelock is checked first, before the recipients/bps shape checks, before the TWAP/price routing, before the gate-oracle reads and the rate decode (the rate oracle stays at remaining_accounts[0], the legs at remaining_accounts[1..1 + recipients.len()], and the gate oracle trails them at remaining_accounts[1 + recipients.len()] fed as the remaining_accounts[1 + recipients.len()..] slice, so the account positions never shift and the two oracle accounts are never the same read — read_oracle_quote's keeper layout would misread a Pyth rate account's magic header as a price), before the settlement-mint binding and allowlist, and before the split guard chain (slot first, then twap > price > plain) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param), mirroring Escrow::release_split_with_settlement_rate_oracle_slot_gated; a still-locked vault is TimelockNotReached (code 118) even when the table is malformed, the escrow is paused, the caller is not the initializer, the settlement mint is unbound, or the rate is zero, and a gate failure settles nothing, so the same split retries once the unlock slot (fund_slot + slot_timelock_slots) arrives — the authority cannot fan the funds out to several recipients before the unlock slot by switching denomination to this oracle-rated settled split leg; with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ReleasedSplit event is unchanged)",
         },
         InstructionSpec {
             name: "release_via_cpi",
@@ -120287,6 +120507,663 @@ pub(crate) mod anchor_idl_tests {
             "clock sysvar",
             "byte-identical",
             "DeadmanClaimed",
+            "magic header",
+        ] {
+            assert!(
+                oracle.input_mapping.contains(phrase),
+                "oracle input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // AV-611: multi-recipient split release (plain + both
+    // settlement rate sources) through the AV-116 slot
+    // timelock. Fixture: the AV-540 settled-split escrow
+    // (1_000_000 lockup, 250 bps protocol fee, payout allowlist
+    // covering the taker / SPLIT_CAROL / SPLIT_DAVE, settlement
+    // mint bound when `settlement`, pause authority bound to the
+    // initializer for the gate-order pin) plus a 1_000-slot
+    // lock funded at SPLIT_SLOT0 (unlock at SPLIT_SLOT0 +
+    // 1_000) when `locked`. A 400_000 split at 5000/5000 bps
+    // prices fee 10_000 and legs 195_000 / 195_000 funded,
+    // converting at 3/2 to legs 292_500 / 292_500 and fee
+    // 15_000 settle units.
+    const SPLIT_SLOT0: u64 = 300_000;
+
+    fn slot_split_escrow(
+        locked: bool,
+        settlement: bool,
+    ) -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT).unwrap();
+        if locked {
+            e = e.with_slot_timelock(1_000).unwrap();
+        }
+        if settlement {
+            e = e.with_settlement_mint(SETTLE_MINT).unwrap();
+        }
+        let mut e = e
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_payout_allowlist(&[tak, SPLIT_CAROL, SPLIT_DAVE])
+            .unwrap()
+            .with_pause_authority(init)
+            .unwrap();
+        e.fund_with_slot(init, EXPIRES_AT - 3_600, SPLIT_SLOT0)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        if locked {
+            assert_eq!(e.slot_unlock_slot(), SPLIT_SLOT0 + 1_000);
+        }
+        (e, init_key, taker_key)
+    }
+
+    #[test]
+    fn release_split_slot_gate_plain_passes_at_unlock_and_settles_exactly() {
+        let (mut e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        const NOW: u64 = 1_750_000_000;
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        // Exactly at the unlock slot counts as eligible.
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        let (legs, fee) = e
+            .release_split_slot_gated(init, NOW, 400_000, None, &shares, &at)
+            .unwrap();
+        assert_eq!(legs, vec![(tak, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(fee, 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.remaining_amount(), 600_000);
+        // The cumulative closing split still moves to Released.
+        let (legs, fee) = e
+            .release_split_slot_gated(init, NOW, 600_000, None, &shares, &at)
+            .unwrap();
+        assert_eq!(legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(fee, 15_000);
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.remaining_amount(), 0);
+    }
+
+    #[test]
+    fn release_split_slot_gate_plain_locked_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        const NOW: u64 = 1_750_000_000;
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        // One slot before the unlock: the funds cannot be
+        // fanned out to several recipients early.
+        let early = StaticSlotClock::new(SPLIT_SLOT0 + 999);
+        assert_eq!(
+            e.release_split_slot_gated(init, NOW, 400_000, None, &shares, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.remaining_amount(), 1_000_000);
+        // Nothing was spent: the same split settles once the
+        // unlock slot arrives.
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        let (legs, fee) = e
+            .release_split_slot_gated(init, NOW, 400_000, None, &shares, &at)
+            .unwrap();
+        assert_eq!(legs, vec![(tak, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(fee, 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_slot_gate_attested_passes_and_settles_exactly() {
+        let (mut e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        const NOW: u64 = 1_750_000_000;
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        let settled = e
+            .release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+    }
+
+    #[test]
+    fn release_split_slot_gate_attested_locked_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        const NOW: u64 = 1_750_000_000;
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let early = StaticSlotClock::new(SPLIT_SLOT0 + 999);
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        // The attestation was not consumed: the same quote
+        // settles the same split once the unlock slot arrives.
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        let settled = e
+            .release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_slot_gate_oracle_passes_and_settles_exactly() {
+        let (mut e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        const NOW: u64 = 1_750_000_000;
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        let settled = e
+            .release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+    }
+
+    #[test]
+    fn release_split_slot_gate_oracle_locked_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        const NOW: u64 = 1_750_000_000;
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let early = StaticSlotClock::new(SPLIT_SLOT0 + 999);
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        let settled = e
+            .release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_slot_gate_runs_before_shape_pause_authority_and_rate_gates() {
+        // Gate-first ordering: a still-locked escrow answers
+        // TimelockNotReached even when the recipients/bps table
+        // is malformed, the caller is not the initializer, the
+        // settlement mint is unbound, the attestation signature
+        // is tampered, the oracle rate is zero, or the escrow is
+        // paused; at the unlock slot all refusals still apply
+        // unchanged.
+        const NOW: u64 = 1_750_000_000;
+        let early = StaticSlotClock::new(SPLIT_SLOT0 + 999);
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        let (mut e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let bad_shares = [(tak, 5000), (SPLIT_CAROL, 4000)];
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        // Share-table shape, on all three legs.
+        assert_eq!(
+            e.release_split_slot_gated(init, NOW, 400_000, None, &bad_shares, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_slot_gated(init, NOW, 400_000, None, &bad_shares, &at),
+            Err(EscrowError::InvalidReleaseSplit)
+        );
+        assert_eq!(EscrowError::InvalidReleaseSplit.code(), 150);
+        assert_eq!(
+            e.release_split_slot_gated(init, NOW, 400_000, None, &[], &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &bad_shares, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &bad_shares, &quote, &at,
+            ),
+            Err(EscrowError::InvalidReleaseSplit)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &bad_shares, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &bad_shares, rate, &at,
+            ),
+            Err(EscrowError::InvalidReleaseSplit)
+        );
+        // Authority, on all three legs.
+        assert_eq!(
+            e.release_split_slot_gated(MALLORY, NOW, 400_000, None, &shares, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_slot_gated(MALLORY, NOW, 400_000, None, &shares, &at),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                MALLORY, NOW, 400_000, None, &shares, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                MALLORY, NOW, 400_000, None, &shares, &quote, &at,
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                MALLORY, NOW, 400_000, None, &shares, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                MALLORY, NOW, 400_000, None, &shares, rate, &at,
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        // Settlement verification: tampered attestation and
+        // zero oracle rate.
+        let mut tampered =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        tampered.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &tampered, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &tampered, &at,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let zero = SettlementRate {
+            numerator: 0,
+            denominator: 1,
+        };
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, zero, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, zero, &at,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        // Paused: the slot gate still answers first on all
+        // three legs, then the pause guard at the unlock slot.
+        e.pause(init, None).unwrap();
+        assert_eq!(
+            e.release_split_slot_gated(init, NOW, 400_000, None, &shares, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_slot_gated(init, NOW, 400_000, None, &shares, &at),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(EscrowError::Paused.code(), 124);
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &at,
+            ),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &at,
+            ),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 0);
+        // Unbound settlement mint: the gate still answers first
+        // on both settlement legs.
+        let (mut unbound, init_key, taker_key) = slot_split_escrow(true, false);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            unbound.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            unbound.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            unbound.release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &at,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(
+            unbound.release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &at,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(unbound.state(), EscrowState::Funded);
+        assert_eq!(unbound.released_amount(), 0);
+    }
+
+    #[test]
+    fn release_split_slot_gate_ungated_degrades_to_plain() {
+        // No slot lock configured: the predicate no-ops even
+        // at slot zero, on all three legs.
+        const NOW: u64 = 1_750_000_000;
+        let zero = StaticSlotClock::new(0);
+        let (mut e, init_key, taker_key) = slot_split_escrow(false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let (legs, fee) = e
+            .release_split_slot_gated(init, NOW, 400_000, None, &shares, &zero)
+            .unwrap();
+        assert_eq!(legs, vec![(tak, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(fee, 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let (mut e, init_key, taker_key) = slot_split_escrow(false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_split_with_settlement_rate_slot_gated(
+                init, NOW, 400_000, None, &shares, &quote, &zero,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        let (mut e, init_key, taker_key) = slot_split_escrow(false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let settled = e
+            .release_split_with_settlement_rate_oracle_slot_gated(
+                init, NOW, 400_000, None, &shares, rate, &zero,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_split_slot_gate_indexed_mirrors_emit_released_split() {
+        use crate::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = 1_750_000_000;
+        let early = StaticSlotClock::new(SPLIT_SLOT0 + 999);
+        let at = StaticSlotClock::new(SPLIT_SLOT0 + 1_000);
+        // Plain leg mirror.
+        let (e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let mut ix = IndexedEscrow::wrap([0xEA; 32], e);
+        assert_eq!(
+            ix.release_split_slot_gated(init, 400_000, None, &shares, NOW, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let (legs, fee) = ix
+            .release_split_slot_gated(init, 400_000, None, &shares, NOW, &at)
+            .unwrap();
+        assert_eq!(legs, vec![(tak, 195_000), (SPLIT_CAROL, 195_000)]);
+        assert_eq!(fee, 10_000);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000, "funded-unit gross");
+        assert_eq!(ev.amounts.fee, 10_000);
+        let (roster, count) = ev.release_split.as_ref().unwrap();
+        assert_eq!(*count, 2);
+        assert_eq!(roster[0].recipient, tak);
+        assert_eq!(roster[0].net_share, 195_000);
+        assert_eq!(roster[1].recipient, SPLIT_CAROL);
+        assert_eq!(roster[1].net_share, 195_000);
+        // Attested leg mirror.
+        let (e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut ix = IndexedEscrow::wrap([0xEA; 32], e);
+        assert_eq!(
+            ix.release_split_with_settlement_rate_slot_gated(
+                init, 400_000, None, &shares, &quote, NOW, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .release_split_with_settlement_rate_slot_gated(
+                init, 400_000, None, &shares, &quote, NOW, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 600_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 15_000);
+        let (roster, count) = ev.release_split.as_ref().unwrap();
+        assert_eq!(*count, 2);
+        assert_eq!(roster[0].recipient, tak);
+        assert_eq!(roster[0].net_share, 292_500);
+        assert_eq!(roster[1].recipient, SPLIT_CAROL);
+        assert_eq!(roster[1].net_share, 292_500);
+        // Oracle leg mirror.
+        let (e, init_key, taker_key) = slot_split_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let shares = [(tak, 5000), (SPLIT_CAROL, 5000)];
+        let rate = oracle_rate_from_pyth(150_000_000, NOW);
+        let mut ix = IndexedEscrow::wrap([0xEA; 32], e);
+        assert_eq!(
+            ix.release_split_with_settlement_rate_oracle_slot_gated(
+                init, 400_000, None, &shares, rate, NOW, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .release_split_with_settlement_rate_oracle_slot_gated(
+                init, 400_000, None, &shares, rate, NOW, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.legs, vec![(tak, 292_500), (SPLIT_CAROL, 292_500)]);
+        assert_eq!(settled.fee, 15_000);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleasedSplit);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 600_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 15_000);
+        let (roster, count) = ev.release_split.as_ref().unwrap();
+        assert_eq!(*count, 2);
+        assert_eq!(roster[0].recipient, tak);
+        assert_eq!(roster[0].net_share, 292_500);
+        assert_eq!(roster[1].recipient, SPLIT_CAROL);
+        assert_eq!(roster[1].net_share, 292_500);
+    }
+
+    #[test]
+    fn release_split_slot_gate_handler_specs_pinned() {
+        // AV-611: no new instruction — the three split handlers
+        // check the AV-116 slot timelock first, before the
+        // recipients/bps shape checks and before the TWAP/price
+        // routing (slot first, then twap > price > plain), at
+        // the clock sysvar slot; the attested leg checks before
+        // the attestation is assembled or verified (a gate
+        // failure does not consume it), and the oracle leg
+        // checks before the gate-oracle reads and the rate
+        // decode, keeping the rate oracle at
+        // remaining_accounts[0], the legs at
+        // remaining_accounts[1..1 + recipients.len()], and the
+        // gate oracle trailing them so the account positions
+        // never shift. The ungated wiring is unchanged. (The
+        // Anchor handlers themselves need a live Context, so the
+        // wiring contract is pinned here in the instruction
+        // specs, the AV-556/AV-578/AV-610 handler-test precedent.)
+        let plain = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_split")
+            .expect("INSTRUCTIONS carries release_split");
+        assert_eq!(plain.method, "Escrow::release_split");
+        for phrase in [
+            "AV-611",
+            "release_split_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "clock sysvar",
+            "byte-identical",
+            "ReleasedSplit",
+            "remaining_accounts[recipients.len()]",
+        ] {
+            assert!(
+                plain.input_mapping.contains(phrase),
+                "plain input_mapping must mention {phrase}"
+            );
+        }
+        let attested = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_split_with_settlement_rate")
+            .expect("INSTRUCTIONS carries release_split_with_settlement_rate");
+        assert_eq!(
+            attested.method,
+            "Escrow::release_split_with_settlement_rate"
+        );
+        for phrase in [
+            "AV-611",
+            "release_split_with_settlement_rate_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "clock sysvar",
+            "byte-identical",
+            "ReleasedSplit",
+            "not consumed",
+            "remaining_accounts[recipients.len()]",
+        ] {
+            assert!(
+                attested.input_mapping.contains(phrase),
+                "attested input_mapping must mention {phrase}"
+            );
+        }
+        let oracle = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_split_with_settlement_rate_oracle")
+            .expect("INSTRUCTIONS carries release_split_with_settlement_rate_oracle");
+        assert_eq!(
+            oracle.method,
+            "Escrow::release_split_with_settlement_rate_oracle"
+        );
+        for phrase in [
+            "AV-611",
+            "release_split_with_settlement_rate_oracle_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "remaining_accounts[0]",
+            "remaining_accounts[1..1 + recipients.len()]",
+            "remaining_accounts[1 + recipients.len()..]",
+            "before the rate decode",
+            "clock sysvar",
+            "byte-identical",
+            "ReleasedSplit",
             "magic header",
         ] {
             assert!(
