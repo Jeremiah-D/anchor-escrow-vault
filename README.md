@@ -4500,6 +4500,35 @@ path to the taker.
   handler must route through when A is price-gated
   (oracle account via the remaining accounts). No new
   event kind.
+- **Slot timelock (AV-607)**: when the upstream vault A
+  carries an AV-116 slot lock, the chain release routes
+  through `release_chain_slot_gated(a, b, caller,
+  escrow_id_a, escrow_id_b, now, amount, mint, payout_to,
+  clock)` instead. Only A is judged, against its own
+  `fund_slot + slot_timelock_slots` unlock slot: B receives
+  funding, it does not release, so a slot lock configured
+  on B is not evaluated on the funding leg (it judges B's
+  own eventual release), and an unlocked A makes the call
+  exactly `release_chain` at any slot. The pair-level gate
+  runs after pause → party-only → chain link and before
+  the two-phase dry run (a stranger, a paused vault, or a
+  mismatched link hears `Unauthorized` / `Paused` /
+  `InvalidChainLink`, never a gate verdict), so a
+  still-locked A is `TimelockNotReached` (code 118) with
+  both escrows bit-identical — B's funding leg never
+  happens — and the link intact: the same chain release
+  retries once A's unlock slot arrives, and the diversion
+  cannot launder a slot-locked release into downstream
+  funding. Once the gate passes, the diversion and
+  partial-funding refusal semantics are unchanged (full or
+  terminal B takes zero; non-partial-funding B refuses
+  atomically), and the refund direction stays ungated
+  (cancel / expiry / dispute break the chain with no slot
+  condition). As with AV-602/603 there is no Anchor
+  `release_chain` instruction yet, so the gate is enforced
+  at this entry point, which any future handler must route
+  through (slot check at the clock sysvar slot, before any
+  TWAP/price routing). No new event kind.
 
 Vault tail +33 bytes (BODY 8155 → 8188, SPACE 8163 →
 8196, no-quorum 7673 → 7706); IDL regenerated,
@@ -6106,6 +6135,30 @@ becomes a leg of a larger composed transaction:
   closed with `PriceGateNotSatisfied`). Ungated escrows keep the
   plain wiring byte-identical. No new instruction or event kind —
   the `Released` event with the CPI audit is unchanged.
+- **Slot timelock (AV-607)**: the AV-116 slot timelock is
+  checked first, before the TWAP/price routing and before
+  the pause guard, the authority check, the
+  invocation-shape and AV-83 allowlist checks, the AV-132
+  slippage floor, and the executor — mirroring
+  `release_via_cpi_slot_gated(authority, now, amount, mint,
+  payout_to, min_payout, cpi, execute_cpi, clock)`, with
+  `is_slot_unlock_eligible` at the clock sysvar slot (never
+  an instruction param). A still-locked vault is
+  `TimelockNotReached` (code 118), the untrusted target is
+  never invoked, and `released` / `fees_paid` / `state`
+  stay bit-identical with no receipt and no event — the
+  same CPI release retries once the unlock slot
+  (`fund_slot + slot_timelock_slots`) arrives, so a
+  slot-locked vault can no longer pay out into a
+  third-party program before its unlock slot. Once the
+  gate passes, the allowlist and slippage semantics apply
+  exactly as above. The slot check composes with either
+  market gate (slot first, then TWAP > price > plain),
+  the gate oracle account keeps trailing the CPI accounts
+  so the CPI account positions never shift, and with no
+  slot lock configured the wiring is byte-identical. No
+  new instruction or event kind — the `Released` event
+  with the CPI audit is unchanged.
 - **Reentrancy guard (AV-36)**: the state machine arms a runtime
   reentrancy lock around the injected executor — the one point where
   untrusted code runs while a transition is mid-flight. Every
@@ -7023,6 +7076,34 @@ price-only leg) still takes the TWAP route and the price-only
 leg's spot gate is not separately evaluated. The refund
 direction stays ungated, and there is no new instruction or
 event kind.
+
+**Slot timelock (AV-607)**: both legs' AV-116 slot
+timelocks are checked first, before the TWAP/price
+routing — mirroring `release_swap_slot_gated(a, b, caller,
+escrow_id_a, escrow_id_b, now, amount_a, mint_a,
+payout_to_a, amount_b, mint_b, payout_to_b, clock)`, each
+leg judged against its own `fund_slot +
+slot_timelock_slots` unlock slot at the clock sysvar slot
+(never an instruction param; an unlocked leg is a no-op,
+so a mixed pair settles once the locked leg unlocks, and
+an all-unlocked pair is exactly `release_swap`). In the
+state machine the pair-level gates run after pause →
+party-only → cross-link and before the two-phase dry run
+(a stranger, a paused vault, or a mismatched pair hears
+`Unauthorized` / `Paused` / `InvalidSwapParties`, never a
+gate verdict), so a still-locked leg on either side is
+`TimelockNotReached` (code 118) with both escrows
+bit-identical, zero events, and the link intact — the
+same pair release retries once every leg's unlock slot
+arrives, and neither leg can settle before its unlock
+slot by riding the counterparty leg. The slot check
+composes with either market gate (slot first, then TWAP >
+price > plain), each gated leg's oracle account keeps its
+remaining-accounts position, and with no leg slot-locked
+the wiring is byte-identical. The refund direction stays
+ungated (`cancel_swap` / `cancel_swap_expired` carry no
+slot condition), and there is no new instruction or event
+kind — the per-leg `Released` events are unchanged.
 
 The single-side refusal: every fund-moving single-side transition
 refuses with `SwapLinkActive` (code 163) while the escrow is live-linked

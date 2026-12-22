@@ -269,14 +269,14 @@ pub use delegation::{
 mod swap;
 pub use swap::{
     cancel_swap, cancel_swap_expired, link_swap, release_swap, release_swap_price_gated,
-    release_swap_twap_gated, SWAP_LINK_REGION_LEN,
+    release_swap_slot_gated, release_swap_twap_gated, SWAP_LINK_REGION_LEN,
 };
 // AV-223: one-way funding chains — an upstream release funds a
 // downstream escrow in order (see `chain.rs`).
 mod chain;
 pub use chain::{
-    break_chain, link_chain, release_chain, release_chain_price_gated, release_chain_twap_gated,
-    ChainRelease, CHAIN_LINK_REGION_LEN,
+    break_chain, link_chain, release_chain, release_chain_price_gated, release_chain_slot_gated,
+    release_chain_twap_gated, ChainRelease, CHAIN_LINK_REGION_LEN,
 };
 // AV-151: zero-copy hot-field view over raw vault account bytes — the
 // keeper/indexer hot paths read `initializer` / `taker` / `amount` /
@@ -17987,6 +17987,84 @@ let fee = self.charge_protocol_fee(net_amount)?;
         F: FnOnce(&CpiInvocation) -> Result<u64, CpiError>,
     {
         self.require_price_gate(feed, now)?;
+        self.release_via_cpi(
+            authority,
+            now,
+            amount,
+            mint,
+            payout_to,
+            min_payout,
+            cpi,
+            execute_cpi,
+        )
+    }
+
+    /// Release `amount` routed through a third-party program via
+    /// CPI through the AV-116 slot-based relative timelock
+    /// (AV-607; mirrors [`Escrow::release_via_cpi`] behind the
+    /// slot predicate, the AV-606 intent-leg shape). The slot
+    /// gate is evaluated *first*, before the pause guard, the
+    /// authority check, the invocation-shape and AV-83
+    /// allowlist checks, the AV-132 slippage floor, and the
+    /// executor — same gate-first ordering as
+    /// [`Escrow::release_slot_gated`], via the single predicate
+    /// [`Escrow::is_slot_unlock_eligible`]: a still-locked
+    /// escrow answers [`EscrowError::TimelockNotReached`]
+    /// (code 118) even when the escrow is paused, the caller
+    /// is a stranger, or the target is off the allowlist. The
+    /// lock's existence and unlock slot are already public in
+    /// the vault account bytes, so a pre-authority
+    /// `TimelockNotReached` leaks nothing a stranger could not
+    /// already see. A gate failure moves nothing —
+    /// `released` / `fees_paid` / `state` stay bit-identical,
+    /// no receipt is cut, and the executor is never invoked —
+    /// so the same CPI release retries once the unlock slot
+    /// (`fund_slot + slot_timelock_slots`) arrives. Without
+    /// this entry point a slot-locked escrow could pay out
+    /// straight into a third-party program before its unlock
+    /// slot — the CPI leg is the most dangerous exit, since
+    /// the funds leave into untrusted code — making the plain
+    /// `release` slot routing guard the signed path but not
+    /// the composed one. Once the gate passes, the full
+    /// [`Escrow::release_via_cpi`] check order applies
+    /// unchanged (pause, reentrancy, the exact `release`
+    /// gates, invocation shape, allowlist, executor under the
+    /// armed reentrancy lock, slippage floor), so the payout,
+    /// the protocol fee, and the [`CpiReceipt`] on success are
+    /// exactly the plain CPI release's, and the allowlist /
+    /// slippage semantics are untouched. With no slot lock
+    /// configured this is exactly `release_via_cpi` (the
+    /// predicate no-ops) — the Anchor `release_via_cpi`
+    /// handler evaluates the slot check (clock sysvar slot,
+    /// never an instruction param) before the TWAP/price
+    /// routing, so the slot lock composes with either market
+    /// gate (slot first, then TWAP > price > plain), the gate
+    /// oracle account keeps trailing the CPI accounts, and
+    /// ungated wiring is byte-identical.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// with the CPI audit exactly like a plain CPI release —
+    /// the gate is a check, not a lifecycle move, and a gate
+    /// failure emits nothing.
+    pub fn release_via_cpi_slot_gated<F>(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        min_payout: u64,
+        cpi: &CpiInvocation,
+        execute_cpi: F,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64, CpiReceipt), EscrowError>
+    where
+        F: FnOnce(&CpiInvocation) -> Result<u64, CpiError>,
+    {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
         self.release_via_cpi(
             authority,
             now,
@@ -47854,7 +47932,7 @@ pub(crate) mod anchor_idl_tests {
                             no receipt, no event; returns \
                             (taker_payout, fee) plus the CpiReceipt audit \
                             (cpi_target + accounts_hash), which the `Released` \
-                            event carries for the indexer; AV-600: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_via_cpi_twap_gated (TWAP > price > plain routing priority, completed by AV-605; when both gates are configured the AV-113 price gate is not separately evaluated on the CPI path) — the TWAP gate runs first, before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor (an unsatisfied, stale, dark, or thin-history gate is TwapGateNotSatisfied (code 186), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, so the same CPI release retries once the window average holds — a single-point spike cannot unlock the CPI leg), the gate oracle account trails the CPI accounts as the last remaining account (remaining_accounts[0] stays the target program and remaining_accounts[1..len-1] its instruction accounts, so the CPI account positions never shift) feeding read_oracle_history + read_oracle_quote over that trailing slice (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param; AV-605: when no TWAP gate is configured but an AV-113 price gate is, the handler auto-routes through Escrow::release_via_cpi_price_gated instead — the price gate runs first, before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor (an unsatisfied, stale, or dark gate is PriceGateNotSatisfied (code 175), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, so the same CPI release retries once the spot price holds), the gate oracle account trails the CPI accounts as the last remaining account (remaining_accounts[0] stays the target program and remaining_accounts[1..len-1] its instruction accounts, so the CPI account positions never shift) feeding read_oracle_quote over that trailing slice (a missing or short gate oracle account fails closed with PriceGateNotSatisfied); ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_via_cpi path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released event with the CPI audit is unchanged)",
+                            event carries for the indexer; AV-600: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_via_cpi_twap_gated (TWAP > price > plain routing priority, completed by AV-605; when both gates are configured the AV-113 price gate is not separately evaluated on the CPI path) — the TWAP gate runs first, before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor (an unsatisfied, stale, dark, or thin-history gate is TwapGateNotSatisfied (code 186), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, so the same CPI release retries once the window average holds — a single-point spike cannot unlock the CPI leg), the gate oracle account trails the CPI accounts as the last remaining account (remaining_accounts[0] stays the target program and remaining_accounts[1..len-1] its instruction accounts, so the CPI account positions never shift) feeding read_oracle_history + read_oracle_quote over that trailing slice (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param; AV-605: when no TWAP gate is configured but an AV-113 price gate is, the handler auto-routes through Escrow::release_via_cpi_price_gated instead — the price gate runs first, before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor (an unsatisfied, stale, or dark gate is PriceGateNotSatisfied (code 175), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, so the same CPI release retries once the spot price holds), the gate oracle account trails the CPI accounts as the last remaining account (remaining_accounts[0] stays the target program and remaining_accounts[1..len-1] its instruction accounts, so the CPI account positions never shift) feeding read_oracle_quote over that trailing slice (a missing or short gate oracle account fails closed with PriceGateNotSatisfied); ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_via_cpi path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released event with the CPI audit is unchanged); AV-607: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the pause guard, the authority check, the invocation-shape and AV-83 allowlist checks, the AV-132 slippage floor, and the executor — the handler evaluates is_slot_unlock_eligible at the clock sysvar slot (never an instruction param, so the initializer cannot fast-forward the lock) and a still-locked vault fails with TimelockNotReached (code 118), the executor is never invoked, and released / fees_paid / state stay bit-identical with no receipt and no event, mirroring Escrow::release_via_cpi_slot_gated, so the same CPI release retries once the unlock slot (fund_slot + slot_timelock_slots) arrives; the slot check composes with either market gate (slot first, then TWAP > price > plain), the gate oracle account keeps trailing the CPI accounts as the last remaining account so the CPI account positions never shift, and with no slot lock configured the wiring is byte-identical; no new instruction or event kind (the Released event with the CPI audit is unchanged)",
         },
         InstructionSpec {
             name: "cancel",
@@ -50972,7 +51050,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "crate::release_swap",
-            input_mapping: "escrow_id_a / escrow_id_b / amount_a / amount_b <- params; caller <- accounts.caller (signer) — party-only, an AV-104 operator is Unauthorized; on-chain the instruction requires both parties as signers and each leg runs under its own initializer; now <- clock sysvar (NOT an instruction param); mint_a / payout_to_a / mint_b / payout_to_b <- accounts (the per-leg token accounts); two-phase atomicity: a dry run on link-stripped copies first, any failure returns with the originals untouched and zero events; the real run takes and restores each leg's link around the inner release (the link persists as the audit trail); returns (payout_a, fee_a, payout_b, fee_b); emits the Released indexer event on each leg (from Funded, actor = that leg's initializer); AV-601: when either leg has an AV-128 TWAP gate configured the handler auto-routes through crate::release_swap_twap_gated (TWAP > price > plain routing priority, completed by AV-604; a leg carrying both gates has its AV-113 price gate not separately evaluated on the swap path) — the pair-level TWAP gates run after pause / party-only / cross-link and before the two-phase dry run, each gated leg judged against its own feed (an ungated leg's feed is never read), so an unsatisfied, stale, dark, or thin-history gate on either leg is TwapGateNotSatisfied (code 186) with both escrows bit-identical, zero events, and the link intact for retry; each gated leg's oracle account travels in the remaining accounts in leg order (only gated legs consume an account) feeding read_oracle_history + read_oracle_quote (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param; AV-604: when neither leg has a TWAP gate but either leg has an AV-113 price gate configured the handler auto-routes through crate::release_swap_price_gated — the pair-level price gates run after pause / party-only / cross-link and before the two-phase dry run, each gated leg judged against its own feed (an ungated leg's feed is never read), so an unsatisfied, stale, or dark gate on either leg is PriceGateNotSatisfied (code 175) with both escrows bit-identical, zero events, and the link intact for retry; each price-gated leg's oracle account travels in the remaining accounts in leg order (only gated legs consume an account) feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied); an all-ungated pair keeps the wiring byte-identical to before and takes the plain release_swap path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the per-leg Released events are unchanged)",
+            input_mapping: "escrow_id_a / escrow_id_b / amount_a / amount_b <- params; caller <- accounts.caller (signer) — party-only, an AV-104 operator is Unauthorized; on-chain the instruction requires both parties as signers and each leg runs under its own initializer; now <- clock sysvar (NOT an instruction param); mint_a / payout_to_a / mint_b / payout_to_b <- accounts (the per-leg token accounts); two-phase atomicity: a dry run on link-stripped copies first, any failure returns with the originals untouched and zero events; the real run takes and restores each leg's link around the inner release (the link persists as the audit trail); returns (payout_a, fee_a, payout_b, fee_b); emits the Released indexer event on each leg (from Funded, actor = that leg's initializer); AV-601: when either leg has an AV-128 TWAP gate configured the handler auto-routes through crate::release_swap_twap_gated (TWAP > price > plain routing priority, completed by AV-604; a leg carrying both gates has its AV-113 price gate not separately evaluated on the swap path) — the pair-level TWAP gates run after pause / party-only / cross-link and before the two-phase dry run, each gated leg judged against its own feed (an ungated leg's feed is never read), so an unsatisfied, stale, dark, or thin-history gate on either leg is TwapGateNotSatisfied (code 186) with both escrows bit-identical, zero events, and the link intact for retry; each gated leg's oracle account travels in the remaining accounts in leg order (only gated legs consume an account) feeding read_oracle_history + read_oracle_quote (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param; AV-604: when neither leg has a TWAP gate but either leg has an AV-113 price gate configured the handler auto-routes through crate::release_swap_price_gated — the pair-level price gates run after pause / party-only / cross-link and before the two-phase dry run, each gated leg judged against its own feed (an ungated leg's feed is never read), so an unsatisfied, stale, or dark gate on either leg is PriceGateNotSatisfied (code 175) with both escrows bit-identical, zero events, and the link intact for retry; each price-gated leg's oracle account travels in the remaining accounts in leg order (only gated legs consume an account) feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied); an all-ungated pair keeps the wiring byte-identical to before and takes the plain release_swap path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the per-leg Released events are unchanged); AV-607: both legs' AV-116 slot timelocks are checked first, before the TWAP/price routing — the handler evaluates is_slot_unlock_eligible per leg at the clock sysvar slot (never an instruction param, so neither party can fast-forward a leg's lock; each leg is judged against its own fund_slot + slot_timelock_slots, an unlocked leg is a no-op) and a still-locked leg on either side fails the whole pair with TimelockNotReached (code 118) with both escrows bit-identical, zero events, and the link intact for retry, mirroring crate::release_swap_slot_gated (whose pair-level gates run after pause / party-only / cross-link and before the two-phase dry run); the slot check composes with either market gate (slot first, then TWAP > price > plain), each gated leg's oracle account keeps its remaining-accounts position in leg order, and with no leg slot-locked the wiring is byte-identical; no new instruction or event kind (the per-leg Released events are unchanged)",
         },
         InstructionSpec {
             // AV-105: cancel both legs of a linked swap pair atomically
@@ -162390,6 +162468,337 @@ mod cpi_release_tests {
         assert_eq!((payout, fee), (390_000, 10_000));
     }
 
+    // AV-607: CPI-routed release through the AV-116 slot
+    // timelock. Fixture: the AV-35 funded escrow (1_000_000
+    // lockup) plus a 1_000-slot lock funded at SLOT0 (unlock
+    // at SLOT0 + 1_000) and 250 bps protocol fee, so a
+    // 400_000 CPI release prices fee 10_000 / payout 390_000
+    // exactly, mirroring the AV-600/605 fixtures.
+    fn slot_cpi_funded() -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(1_000)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund_with_slot(ALICE, NOW, SLOT0).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.slot_unlock_slot(), SLOT0 + 1_000);
+        e
+    }
+
+    #[test]
+    fn cpi_slot_gate_passes_at_unlock_and_settles_exactly() {
+        let mut e = slot_cpi_funded();
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        // Exactly at the unlock slot counts as eligible.
+        let at = StaticSlotClock::new(SLOT0 + 1_000);
+        let (payout, fee, receipt) = e
+            .release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                390_000,
+                &inv,
+                |seen| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(seen.program_id, DEX);
+                    Ok(390_000)
+                },
+                &at,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(calls.get(), 1, "executor invoked exactly once");
+        assert_eq!(receipt.cpi_target, DEX);
+        assert_eq!(receipt.accounts_hash, cpi_accounts_hash(&inv));
+        assert_eq!((receipt.payout, receipt.fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.fees_paid(), 10_000);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn cpi_slot_gate_locked_never_invokes_executor_and_retries() {
+        let mut e = slot_cpi_funded();
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        // One slot before the unlock: the CPI leg cannot pay
+        // out into a third-party program early, and the
+        // untrusted target is never invoked.
+        let early = StaticSlotClock::new(SLOT0 + 999);
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(390_000)
+                },
+                &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_eq!(calls.get(), 0, "gate failure never invokes the executor");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same CPI release retries once the unlock slot
+        // arrives.
+        let at = StaticSlotClock::new(SLOT0 + 1_000);
+        let (payout, fee, _) = e
+            .release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 20,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(390_000),
+                &at,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+    }
+
+    #[test]
+    fn cpi_slot_gate_runs_before_pause_authority_and_allowlist() {
+        let inv = dex_invocation();
+        let early = StaticSlotClock::new(SLOT0 + 999);
+        let at = StaticSlotClock::new(SLOT0 + 1_000);
+        // Pause priority pin: a paused escrow still locked
+        // answers TimelockNotReached (the gate runs first);
+        // once unlocked the pause surfaces with its own code.
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(1_000)
+            .unwrap()
+            .with_pause_authority(MALLORY)
+            .unwrap();
+        e.fund_with_slot(ALICE, NOW, SLOT0).unwrap();
+        e.pause(MALLORY, None).unwrap();
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(400_000),
+                &early,
+            ),
+            Err(EscrowError::TimelockNotReached),
+            "gate answers before the pause guard"
+        );
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(400_000),
+                &at,
+            ),
+            Err(EscrowError::Paused)
+        );
+        // Authority: a stranger while locked gets the gate
+        // answer; once unlocked, Unauthorized.
+        let mut e = slot_cpi_funded();
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                MALLORY,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(390_000),
+                &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                MALLORY,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| Ok(390_000),
+                &at,
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0);
+        // Allowlist: an off-list target while locked answers
+        // the gate first; once unlocked the allowlist refuses
+        // with InvalidCpiTarget and the executor never runs.
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(1_000)
+            .unwrap()
+            .with_cpi_allowlist(&[key(9)])
+            .unwrap();
+        e.fund_with_slot(ALICE, NOW, SLOT0).unwrap();
+        let calls = std::cell::Cell::new(0u32);
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(400_000)
+                },
+                &early,
+            ),
+            Err(EscrowError::TimelockNotReached),
+            "gate answers before the allowlist check"
+        );
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                0,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(400_000)
+                },
+                &at,
+            ),
+            Err(EscrowError::InvalidCpiTarget)
+        );
+        assert_eq!(calls.get(), 0, "allowlist refusal never invokes the executor");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn cpi_slot_gate_slippage_floor_still_enforced_after_unlock() {
+        // AV-132 semantics untouched: passing the slot gate
+        // does not waive the min_payout floor — a slipped
+        // execution rolls the whole release back.
+        let mut e = slot_cpi_funded();
+        let inv = dex_invocation();
+        let at = StaticSlotClock::new(SLOT0 + 1_000);
+        assert_eq!(
+            e.release_via_cpi_slot_gated(
+                ALICE,
+                NOW + 10,
+                400_000,
+                None,
+                BOB,
+                390_000,
+                &inv,
+                |_| Ok(389_999),
+                &at,
+            ),
+            Err(EscrowError::SlippageExceeded)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn cpi_slot_gate_unconfigured_degenerates_to_plain() {
+        // No slot lock configured: the gated entry point is
+        // exactly release_via_cpi (the predicate no-op) — even
+        // a slot-0 clock cannot block an unlocked escrow.
+        let mut e = funded();
+        assert_eq!(e.slot_timelock_slots(), 0);
+        let inv = dex_invocation();
+        let zero = StaticSlotClock::new(0);
+        let (payout, fee, receipt) = e
+            .release_via_cpi_slot_gated(ALICE, NOW, 400_000, None, BOB, 0, &inv, |_| Ok(400_000), &zero)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(receipt.cpi_target, DEX);
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn cpi_slot_gate_indexed_mirror_emits_nothing_on_gate_failure() {
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        let mut ix = IndexedEscrow::wrap(key(7), slot_cpi_funded());
+        let inv = dex_invocation();
+        let calls = std::cell::Cell::new(0u32);
+        // Gate failure emits nothing and invokes no executor.
+        let early = StaticSlotClock::new(SLOT0 + 999);
+        assert_eq!(
+            ix.release_via_cpi_slot_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                0,
+                NOW + 10,
+                &inv,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(390_000)
+                },
+                &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(calls.get(), 0, "gate failure never invokes the executor");
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().released_amount(), 0);
+        // Success emits Released with the CPI audit, the same
+        // kind as the plain CPI release — no new event kind.
+        let at = StaticSlotClock::new(SLOT0 + 1_000);
+        let (payout, fee, receipt) = ix
+            .release_via_cpi_slot_gated(
+                ALICE,
+                400_000,
+                None,
+                BOB,
+                0,
+                NOW + 10,
+                &inv,
+                |_| Ok(390_000),
+                &at,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 10_000);
+        let audit = ev.cpi.as_ref().expect("Released carries the CPI audit");
+        assert_eq!(audit.target, receipt.cpi_target);
+        assert_eq!(audit.accounts_hash, receipt.accounts_hash);
+    }
+
     #[test]
     fn cpi_twap_gate_handler_specs_pinned() {
         // AV-600/605: no new instruction — the existing
@@ -162430,6 +162839,12 @@ mod cpi_release_tests {
             "fails closed",
             "byte-identical",
             "Released",
+            "AV-607",
+            "release_via_cpi_slot_gated",
+            "TimelockNotReached",
+            "slot timelock is checked first",
+            "clock sysvar slot",
+            "fund_slot + slot_timelock_slots",
         ] {
             assert!(
                 spec.input_mapping.contains(phrase),

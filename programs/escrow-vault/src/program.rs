@@ -2818,6 +2818,24 @@ pub mod escrow_vault {
     /// checks inside this handler, not lifecycle moves, so
     /// the IDL instruction count and the `Released` event
     /// kind are unchanged.
+    /// AV-607: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and before the pause
+    /// guard, the authority check, the invocation-shape and
+    /// allowlist checks, the slippage floor, and the executor
+    /// — `is_slot_unlock_eligible` at the clock sysvar slot
+    /// (never an instruction param, so the initializer cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::release_via_cpi_slot_gated`. A still-locked
+    /// vault fails with `TimelockNotReached` (code 118), the
+    /// untrusted target is never invoked, and the same CPI
+    /// release retries once the unlock slot
+    /// (`fund_slot + slot_timelock_slots`) arrives. The slot
+    /// check composes with either market gate (slot first,
+    /// then TWAP > price > plain), the gate oracle account
+    /// keeps trailing the CPI accounts so the CPI account
+    /// positions never shift, and with no slot lock configured
+    /// the wiring is byte-identical. No new instruction or
+    /// event kind.
     pub fn release_via_cpi(
         ctx: Context<ReleaseViaCpi>,
         amount: u64,
@@ -2829,6 +2847,18 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar — never
         // an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-607: the AV-116 slot timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Evaluated first, before the
+        // TWAP/price routing (and before the oracle account is
+        // split off the remaining accounts, so the CPI account
+        // positions never shift), so the gates compose and a
+        // slot-locked vault cannot pay out into a third-party
+        // program before the unlock slot; a no-op when no slot
+        // lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-600: when a TWAP gate is configured, route through
         // the TWAP gate first (TWAP > price > plain, completed
         // by AV-605) — the gate oracle account trails the CPI
@@ -20007,6 +20037,22 @@ pub mod escrow_vault {
     /// checks inside this handler, not lifecycle moves, so the IDL
     /// instruction count and the per-leg `Released` event kinds are
     /// unchanged.
+    /// AV-607: both legs' AV-116 slot timelocks are checked
+    /// first, before the TWAP/price routing — each leg judged
+    /// against its own `fund_slot + slot_timelock_slots` via
+    /// `is_slot_unlock_eligible` at the clock sysvar slot
+    /// (never an instruction param, so neither party can
+    /// fast-forward a leg's lock), mirroring
+    /// `escrow_state::release_swap_slot_gated`. A still-locked
+    /// leg on either side fails the whole pair with
+    /// `TimelockNotReached` (code 118), both vaults untouched
+    /// and the link intact, so the same pair release retries
+    /// once every leg's unlock slot arrives. The slot check
+    /// composes with either market gate (slot first, then
+    /// TWAP > price > plain), each gated leg's oracle account
+    /// keeps its remaining-accounts position, and with no leg
+    /// slot-locked the wiring is byte-identical. No new
+    /// instruction or event kind.
     pub fn release_swap(
         ctx: Context<ReleaseSwap>,
         escrow_id_a: [u8; 32],
@@ -20019,6 +20065,20 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar —
         // never an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-607: both legs' AV-116 slot timelocks gate the
+        // payout on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`. Each leg
+        // is judged against its own fund_slot anchor, evaluated
+        // first, before the TWAP/price routing (and before any
+        // oracle account is read from the remaining accounts,
+        // so the oracle positions never shift), so the gates
+        // compose and a slot-locked leg cannot settle before
+        // its unlock slot by riding the counterparty leg; a
+        // no-op on an unlocked leg.
+        let slot = Clock::get()?.slot;
+        if !escrow_a.is_slot_unlock_eligible(slot) || !escrow_b.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-601: when either leg has a TWAP gate configured, route
         // through the pair-level TWAP gates first (TWAP > price >
         // plain, completed by AV-604) —

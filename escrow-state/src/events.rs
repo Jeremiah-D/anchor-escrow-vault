@@ -9917,6 +9917,89 @@ impl IndexedEscrow {
         Ok((payout, fee, receipt))
     }
 
+    /// Release `amount` routed through a third-party program via
+    /// CPI through the AV-116 slot-based relative timelock
+    /// (mirrors [`Escrow::release_via_cpi_slot_gated`], AV-607).
+    /// Emits `Released` with the CPI audit exactly like
+    /// [`IndexedEscrow::release_via_cpi`] — the gate is a check,
+    /// not a lifecycle move, so no new event kind. A gate
+    /// failure (still locked) emits nothing, moves nothing, and
+    /// never invokes the executor, so the same CPI release
+    /// retries once the unlock slot arrives. `at` doubles as
+    /// the state machine's `now` and the event timestamp;
+    /// `clock` is the slot source the timelock is judged
+    /// against (the clock sysvar on-chain, never an instruction
+    /// param).
+    ///
+    /// [`Escrow::release_via_cpi_slot_gated`]: super::Escrow::release_via_cpi_slot_gated
+    /// [`IndexedEscrow::release_via_cpi`]: IndexedEscrow::release_via_cpi
+    pub fn release_via_cpi_slot_gated<F>(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        min_payout: u64,
+        at: u64,
+        cpi: &CpiInvocation,
+        execute_cpi: F,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64, CpiReceipt), EscrowError>
+    where
+        F: FnOnce(&CpiInvocation) -> Result<u64, CpiError>,
+    {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The slot gate itself runs before
+        // the pause guard and the executor (see
+        // `Escrow::release_via_cpi_slot_gated`); a gate failure
+        // is not a reentrant entry and emits nothing.
+        // AV-133: scheduled auto-recovery before the transition
+        // (the inner method repeats the check idempotently; a
+        // gate failure restores it, so nothing is written).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_via_cpi_slot_gated(
+            authority,
+            at,
+            amount,
+            mint,
+            payout_to,
+            min_payout,
+            cpi,
+            execute_cpi,
+            clock,
+        );
+        let (payout, fee, receipt) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `amount` is the gross payout by construction
+        // (`payout + fee == amount`); it cannot overflow u64
+        // addition.
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(amount, fee),
+            at,
+            None,
+            None,
+            Some(CpiRouteAudit {
+                target: receipt.cpi_target,
+                accounts_hash: receipt.accounts_hash,
+                return_data: None,
+            }),
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee, receipt))
+    }
+
     /// Release `amount` split across several recipients by
     /// basis-point weights (mirrors [`Escrow::release_split`], AV-93).
     /// Emits `ReleasedSplit` on every successful call — partial splits
@@ -22349,6 +22432,88 @@ impl IndexedEscrow {
             payout_to_b,
             feed_a,
             feed_b,
+        )?;
+        // `amount` is the gross payout by construction
+        // (`payout + fee == amount`); it cannot overflow u64
+        // addition.
+        let from_a = EscrowState::Funded;
+        a.push_event(
+            EscrowEventKind::Released,
+            from_a,
+            a.inner.state(),
+            EventAmounts::payout(amount_a, fee_a),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(a.inner.initializer()),
+        );
+        let from_b = EscrowState::Funded;
+        b.push_event(
+            EscrowEventKind::Released,
+            from_b,
+            b.inner.state(),
+            EventAmounts::payout(amount_b, fee_b),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(b.inner.initializer()),
+        );
+        Ok((payout_a, fee_a, payout_b, fee_b))
+    }
+
+    /// Release both legs of a linked swap pair atomically through
+    /// the AV-116 slot-based relative timelock (AV-607; mirrors
+    /// [`release_swap_slot_gated`](super::release_swap_slot_gated)).
+    /// Emits `Released` on each leg exactly like
+    /// [`IndexedEscrow::release_swap_pair`] — the gates are checks,
+    /// not lifecycle moves, so no new event kind — in deterministic
+    /// A→B order, with the actor = that leg's initializer. Each leg
+    /// is judged against its own `fund_slot` anchor under the one
+    /// `clock` (an unlocked leg is a predicate no-op). A gate
+    /// failure on either leg
+    /// ([`EscrowError::TimelockNotReached`], code 118) emits
+    /// nothing on either leg, moves nothing, and leaves the link
+    /// intact, so the same pair release retries once every leg's
+    /// unlock slot arrives. `now` doubles as the event timestamp
+    /// and the state machine's clock; `clock` is the slot source
+    /// (the clock sysvar on-chain, never an instruction param).
+    ///
+    /// [`release_swap_slot_gated`]: super::release_swap_slot_gated
+    /// [`IndexedEscrow::release_swap_pair`]: IndexedEscrow::release_swap_pair
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_swap_slot_gated_pair(
+        a: &mut IndexedEscrow,
+        b: &mut IndexedEscrow,
+        caller: [u8; 32],
+        escrow_id_a: [u8; 32],
+        escrow_id_b: [u8; 32],
+        now: u64,
+        amount_a: u64,
+        mint_a: Option<[u8; 32]>,
+        payout_to_a: [u8; 32],
+        amount_b: u64,
+        mint_b: Option<[u8; 32]>,
+        payout_to_b: [u8; 32],
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64, u64, u64), EscrowError> {
+        let (payout_a, fee_a, payout_b, fee_b) = super::release_swap_slot_gated(
+            &mut a.inner,
+            &mut b.inner,
+            caller,
+            escrow_id_a,
+            escrow_id_b,
+            now,
+            amount_a,
+            mint_a,
+            payout_to_a,
+            amount_b,
+            mint_b,
+            payout_to_b,
+            clock,
         )?;
         // `amount` is the gross payout by construction
         // (`payout + fee == amount`); it cannot overflow u64

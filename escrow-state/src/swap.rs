@@ -44,12 +44,13 @@
 //! convention (pause first, then reentrancy, then authority → state →
 //! config) with the pair-level gates first, since the single-side
 //! calls repeat their own guards on the real run. The AV-601
-//! [`release_swap_twap_gated`] and AV-604
-//! [`release_swap_price_gated`] slot their pair-level gate checks
+//! [`release_swap_twap_gated`], AV-604
+//! [`release_swap_price_gated`] and AV-607
+//! [`release_swap_slot_gated`] slot their pair-level gate checks
 //! into the state/config position — after pause → party → link,
 //! before the dry run — so the pair order is never disturbed.
 
-use super::{Escrow, EscrowError, EscrowState, PriceFeed};
+use super::{Escrow, EscrowError, EscrowState, PriceFeed, SlotClock};
 
 /// Serialized length of the swap-link region in `VAULT_FIELDS`:
 /// `Option<[u8; 32]>` = 1-byte Borsh discriminant + the 32-byte
@@ -172,7 +173,12 @@ pub fn link_swap(
 /// when neither leg has a TWAP gate but either has an AV-113 price
 /// gate it routes through [`release_swap_price_gated`] (AV-604),
 /// so a gated leg cannot settle around its market condition by
-/// riding the counterparty leg of an atomic swap.
+/// riding the counterparty leg of an atomic swap. Likewise the
+/// AV-116 slot lock: the handler evaluates both legs' slot gates
+/// before the market-gate routing
+/// ([`release_swap_slot_gated`], AV-607), so a slot-locked leg
+/// cannot settle before its unlock slot by riding the
+/// counterparty leg.
 #[allow(clippy::too_many_arguments)]
 pub fn release_swap(
     a: &mut Escrow,
@@ -415,6 +421,103 @@ pub fn release_swap_price_gated(
     // run, with both originals untouched and the link intact.
     a.require_price_gate(feed_a, now)?;
     b.require_price_gate(feed_b, now)?;
+    // Gates passed: the original two-phase atomic semantics apply
+    // unchanged (the repeated pause / party / link checks inside
+    // are pure and cannot newly fail).
+    release_swap(
+        a,
+        b,
+        caller,
+        escrow_id_a,
+        escrow_id_b,
+        now,
+        amount_a,
+        mint_a,
+        payout_to_a,
+        amount_b,
+        mint_b,
+        payout_to_b,
+    )
+}
+
+/// Release both sides of a linked pair atomically through the
+/// AV-116 slot-based relative timelock (AV-607; mirrors
+/// [`release_swap`]). One `clock` serves the whole pair: each
+/// leg is judged against its own
+/// `fund_slot + slot_timelock_slots` unlock slot (legs funded
+/// at different slots unlock at different slots — there is no
+/// pair-wide unlock), via the single predicate
+/// [`Escrow::is_slot_unlock_eligible`]. A leg with no slot
+/// lock configured is a predicate no-op, so a mixed pair (one
+/// locked leg, one plain) settles in one call once the locked
+/// leg's unlock slot has arrived, and an all-unlocked pair is
+/// exactly `release_swap` at any slot.
+///
+/// Ordering (explicit, AV-607): identical to the AV-601/604
+/// market-gate variants — the pair-level gates run *before*
+/// the two-phase dry run, in the pair op's established check
+/// order: pause (both vaults) → party authority → cross-link
+/// → leg A's slot gate → leg B's slot gate → the
+/// [`release_swap`] dry run and real run unchanged. A
+/// stranger, a paused vault, or a mismatched pair hears
+/// `Unauthorized` / `Paused` / `InvalidSwapParties`, never a
+/// gate verdict on escrows they have no standing in. What
+/// the gates still precede is everything that could move
+/// funds: a still-locked leg on either side is
+/// [`EscrowError::TimelockNotReached`] (code 118) with both
+/// escrows bit-identical, zero events, and the link intact,
+/// so the same swap release retries once every leg's unlock
+/// slot arrives — neither leg can settle before its unlock
+/// slot by riding the counterparty leg. The refund direction
+/// is deliberately ungated: [`cancel_swap`] /
+/// [`cancel_swap_expired`] carry no slot condition, so a
+/// party can always unwind the pair — the gate guards
+/// settlement, never the exit.
+///
+/// The [`IndexedEscrow`](super::IndexedEscrow) wrapper emits
+/// `Released` on each leg exactly like a plain pair release —
+/// the gates are checks, not lifecycle moves — and a gate
+/// failure emits nothing on either leg. The Anchor
+/// `release_swap` handler evaluates both legs' slot checks
+/// (clock sysvar slot, never an instruction param) before
+/// the TWAP/price routing, so the slot lock composes with
+/// either market gate (slot first, then TWAP > price >
+/// plain), each gated leg's oracle account keeps its
+/// remaining-accounts position, and with no leg slot-locked
+/// the wiring is byte-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn release_swap_slot_gated(
+    a: &mut Escrow,
+    b: &mut Escrow,
+    caller: [u8; 32],
+    escrow_id_a: [u8; 32],
+    escrow_id_b: [u8; 32],
+    now: u64,
+    amount_a: u64,
+    mint_a: Option<[u8; 32]>,
+    payout_to_a: [u8; 32],
+    amount_b: u64,
+    mint_b: Option<[u8; 32]>,
+    payout_to_b: [u8; 32],
+    clock: &dyn SlotClock,
+) -> Result<(u64, u64, u64, u64), EscrowError> {
+    // Pair-level order first (pause → party → link), exactly as
+    // `release_swap`: only a party to a verified cross-linked pair
+    // reaches the slot checks below.
+    a.require_not_paused()?;
+    b.require_not_paused()?;
+    if !is_party(a, caller) {
+        return Err(EscrowError::Unauthorized);
+    }
+    require_cross_link(a, b, escrow_id_a, escrow_id_b)?;
+    // Pair-level slot gates, leg order, each leg against its own
+    // fund_slot anchor (a no-op on an unlocked leg). Either
+    // failure rejects the whole pair before the dry run, with
+    // both originals untouched and the link intact.
+    let slot = clock.slot();
+    if !a.is_slot_unlock_eligible(slot) || !b.is_slot_unlock_eligible(slot) {
+        return Err(EscrowError::TimelockNotReached);
+    }
     // Gates passed: the original two-phase atomic semantics apply
     // unchanged (the repeated pause / party / link checks inside
     // are pure and cannot newly fail).
@@ -1557,6 +1660,12 @@ mod swap_tests {
             "fails closed",
             "byte-identical",
             "Released",
+            "AV-607",
+            "release_swap_slot_gated",
+            "TimelockNotReached",
+            "slot timelocks are checked first",
+            "clock sysvar slot",
+            "fund_slot + slot_timelock_slots",
         ] {
             assert!(
                 spec.input_mapping.contains(phrase),
@@ -1855,6 +1964,223 @@ mod swap_tests {
         let (payout_a, fee_a, payout_b, fee_b) = IndexedEscrow::release_swap_price_gated_pair(
             &mut ia, &mut ib, ALICE, ID_A, ID_B, T0, 1_000, None, BOB, 500, None, ALICE, &feed_a,
             &dark,
+        )
+        .unwrap();
+        assert_eq!((payout_a, fee_a, payout_b, fee_b), (1_000, 0, 500, 0));
+        let ev_a = ia.drain_events();
+        let ev_b = ib.drain_events();
+        assert_eq!(ev_a.len(), 1);
+        assert_eq!(ev_a[0].kind, EscrowEventKind::Released);
+        assert_eq!(ev_a[0].from, EscrowState::Funded);
+        assert_eq!(ev_a[0].to, EscrowState::Released);
+        assert_eq!(ev_b.len(), 1);
+        assert_eq!(ev_b[0].kind, EscrowEventKind::Released);
+    }
+
+    // ---- AV-607: slot-gated atomic swap release ----
+
+    /// The mirrored pair with an optional slot lock per leg
+    /// (`(fund_slot, lock_slots)` given), linked and funded at
+    /// each leg's funding slot (slot 0 when unlocked).
+    fn slot_locked_funded_pair(
+        lock_a: Option<(u64, u64)>,
+        lock_b: Option<(u64, u64)>,
+    ) -> (Escrow, Escrow) {
+        let (mut a, mut b) = pair();
+        if let Some((_, slots)) = lock_a {
+            a = a.with_slot_timelock(slots).unwrap();
+        }
+        if let Some((_, slots)) = lock_b {
+            b = b.with_slot_timelock(slots).unwrap();
+        }
+        link_swap(&mut a, &mut b, ALICE, ID_A, ID_B, 1_000, 500).unwrap();
+        a.fund_with_slot(ALICE, T0, lock_a.map_or(0, |(slot, _)| slot))
+            .unwrap();
+        b.fund_with_slot(BOB, T0, lock_b.map_or(0, |(slot, _)| slot))
+            .unwrap();
+        (a, b)
+    }
+
+    fn release_slot_gated(
+        a: &mut Escrow,
+        b: &mut Escrow,
+        caller: [u8; 32],
+        slot: u64,
+    ) -> Result<(u64, u64, u64, u64), EscrowError> {
+        let clock = super::super::StaticSlotClock::new(slot);
+        release_swap_slot_gated(
+            a, b, caller, ID_A, ID_B, T0, 1_000, None, BOB, 500, None, ALICE, &clock,
+        )
+    }
+
+    #[test]
+    fn release_swap_slot_gated_ungated_pair_equals_plain() {
+        // No slot lock on either leg: exactly `release_swap`,
+        // even at slot 0 (the predicate no-ops).
+        let (mut a, mut b) = slot_locked_funded_pair(None, None);
+        let (payout_a, fee_a, payout_b, fee_b) =
+            release_slot_gated(&mut a, &mut b, ALICE, 0).unwrap();
+        assert_eq!((payout_a, fee_a, payout_b, fee_b), (1_000, 0, 500, 0));
+        assert_eq!(a.state(), EscrowState::Released);
+        assert_eq!(b.state(), EscrowState::Released);
+        assert_eq!(a.swap_link(), Some(ID_B));
+        assert_eq!(b.swap_link(), Some(ID_A));
+    }
+
+    #[test]
+    fn release_swap_slot_gated_leg_a_locked_blocks_both_and_retries() {
+        // Leg A funded at 100_000 with a 1_000-slot lock
+        // (unlock 101_000); leg B unlocked.
+        let (mut a, mut b) = slot_locked_funded_pair(Some((100_000, 1_000)), None);
+        let (before_a, before_b) = (a, b);
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, ALICE, 100_999),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        // Both legs bit-identical, link intact as the audit
+        // trail — the unlocked leg never moved either.
+        assert_eq!(a, before_a);
+        assert_eq!(b, before_b);
+        assert_eq!(a.swap_link(), Some(ID_B));
+        assert_eq!(b.swap_link(), Some(ID_A));
+        // The same pair release retries at the unlock slot
+        // (exactly at the unlock counts as eligible).
+        let (payout_a, _, payout_b, _) =
+            release_slot_gated(&mut a, &mut b, ALICE, 101_000).unwrap();
+        assert_eq!((payout_a, payout_b), (1_000, 500));
+        assert_eq!(a.state(), EscrowState::Released);
+        assert_eq!(b.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn release_swap_slot_gated_leg_b_locked_blocks_both() {
+        // Only leg B locked (funded 100_000, unlock 101_000):
+        // leg A never moves even though its own side was ready
+        // — the pair is all-or-nothing.
+        let (mut a, mut b) = slot_locked_funded_pair(None, Some((100_000, 1_000)));
+        let (before_a, before_b) = (a, b);
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, BOB, 100_999),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(a, before_a);
+        assert_eq!(b, before_b);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.released_amount(), 0);
+        assert_eq!(a.swap_link(), Some(ID_B));
+        assert_eq!(b.swap_link(), Some(ID_A));
+    }
+
+    #[test]
+    fn release_swap_slot_gated_each_leg_judged_on_its_own_fund_slot() {
+        // Leg A unlocks at 100_500, leg B at 100_900: at leg
+        // A's unlock slot the pair still refuses on leg B —
+        // there is no pair-wide unlock.
+        let (mut a, mut b) = slot_locked_funded_pair(Some((100_000, 500)), Some((100_400, 500)));
+        let (before_a, before_b) = (a, b);
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, ALICE, 100_500),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(a, before_a);
+        assert_eq!(b, before_b);
+        // Once the later leg unlocks, the pair settles.
+        let (payout_a, fee_a, payout_b, fee_b) =
+            release_slot_gated(&mut a, &mut b, ALICE, 100_900).unwrap();
+        assert_eq!((payout_a, fee_a, payout_b, fee_b), (1_000, 0, 500, 0));
+    }
+
+    #[test]
+    fn release_swap_slot_gated_ordering_pause_party_link_before_gate() {
+        // AV-607 ordering pin (mirroring AV-601/604): pause →
+        // party-only → cross-link all answer before either slot
+        // gate, so a stranger, a paused vault, or a mismatched
+        // pair never hears a gate verdict.
+        let (mut a, mut b) = pair();
+        a = a
+            .with_slot_timelock(1_000)
+            .unwrap()
+            .with_pause_authority(ALICE)
+            .unwrap();
+        link_swap(&mut a, &mut b, ALICE, ID_A, ID_B, 1_000, 500).unwrap();
+        a.fund_with_slot(ALICE, T0, 100_000).unwrap();
+        b.fund(BOB, T0).unwrap();
+        // Stranger (and operator) + locked leg: Unauthorized.
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, MALLORY, 100_999),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, OPERATOR, 100_999),
+            Err(EscrowError::Unauthorized)
+        );
+        // Mismatched pair claim + locked leg:
+        // InvalidSwapParties.
+        let early = super::super::StaticSlotClock::new(100_999);
+        assert_eq!(
+            release_swap_slot_gated(
+                &mut a, &mut b, ALICE, ID_B, ID_A, T0, 1_000, None, BOB, 500, None, ALICE, &early,
+            ),
+            Err(EscrowError::InvalidSwapParties)
+        );
+        // Paused leg + locked leg: Paused.
+        a.pause(ALICE, None).unwrap();
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, ALICE, 100_999),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(b.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.released_amount(), 0);
+    }
+
+    #[test]
+    fn release_swap_slot_gated_gate_pass_still_atomic_on_dry_run_failure() {
+        // Passing slot gates never bypass the two-phase
+        // atomicity: leg B's absolute timelock still refuses
+        // the whole pair in the dry run.
+        let (mut a, mut b) = pair();
+        a = a.with_slot_timelock(1_000).unwrap();
+        b = b.with_timelock(T0 + 10_000).unwrap();
+        link_swap(&mut a, &mut b, ALICE, ID_A, ID_B, 1_000, 500).unwrap();
+        a.fund_with_slot(ALICE, T0, 100_000).unwrap();
+        b.fund(BOB, T0).unwrap();
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, ALICE, 101_000),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.state(), EscrowState::Funded);
+        assert_eq!(a.swap_link(), Some(ID_B));
+    }
+
+    #[test]
+    fn indexed_release_swap_slot_gated_pair_emits_released_a_then_b() {
+        use super::super::events::EscrowEventKind;
+        let (a, b) = slot_locked_funded_pair(Some((100_000, 1_000)), None);
+        let mut ia = IndexedEscrow::wrap(ID_A, a);
+        let mut ib = IndexedEscrow::wrap(ID_B, b);
+        // Gate failure emits nothing on either leg.
+        let early = super::super::StaticSlotClock::new(100_999);
+        assert_eq!(
+            IndexedEscrow::release_swap_slot_gated_pair(
+                &mut ia, &mut ib, ALICE, ID_A, ID_B, T0, 1_000, None, BOB, 500, None, ALICE,
+                &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ia.drain_events().is_empty());
+        assert!(ib.drain_events().is_empty());
+        assert_eq!(ia.inner().released_amount(), 0);
+        assert_eq!(ib.inner().released_amount(), 0);
+        // Success emits Released per leg, A then B, like the
+        // plain pair release — no new event kind.
+        let at = super::super::StaticSlotClock::new(101_000);
+        let (payout_a, fee_a, payout_b, fee_b) = IndexedEscrow::release_swap_slot_gated_pair(
+            &mut ia, &mut ib, ALICE, ID_A, ID_B, T0, 1_000, None, BOB, 500, None, ALICE, &at,
         )
         .unwrap();
         assert_eq!((payout_a, fee_a, payout_b, fee_b), (1_000, 0, 500, 0));

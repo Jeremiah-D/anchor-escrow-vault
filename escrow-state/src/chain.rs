@@ -58,7 +58,9 @@
 //!   is the AV-113 spot-price counterpart for an A carrying only
 //!   a price gate, in the same pair-level position; when A
 //!   carries both gates the TWAP variant decides (TWAP > price >
-//!   plain) and the price gate is not separately evaluated.
+//!   plain) and the price gate is not separately evaluated. The
+//!   AV-607 [`release_chain_slot_gated`] is the AV-116 slot-lock
+//!   counterpart in the same position, likewise judging only A.
 //! - A downstream that is already full (`Funded`, funded_total ==
 //!   amount) or terminal settles nothing into B: the diversion is
 //!   zero and the whole payout follows A's normal release path.
@@ -71,7 +73,7 @@
 //! [`Escrow::with_partial_funding`]: super::Escrow::with_partial_funding
 //! [`EscrowEventKind::ChainBroken`]: super::EscrowEventKind::ChainBroken
 
-use super::{partial_fund, Escrow, EscrowError, EscrowState, PriceFeed};
+use super::{partial_fund, Escrow, EscrowError, EscrowState, PriceFeed, SlotClock};
 
 /// Serialized length of the chain-link region in `VAULT_FIELDS`:
 /// `Option<[u8; 32]>` = 1-byte Borsh discriminant + the 32-byte
@@ -218,7 +220,10 @@ fn apply_chain_funding(b: &mut Escrow, deposit: u64, now: u64) -> Result<u64, Es
 /// carries only an AV-113 price gate through
 /// [`release_chain_price_gated`] (AV-603), so a gated upstream
 /// cannot settle around its market condition by diverting its
-/// payout down the chain.
+/// payout down the chain. Likewise A's AV-116 slot lock: the
+/// caller routes through [`release_chain_slot_gated`]
+/// (AV-607), so a slot-locked upstream cannot fund the
+/// downstream before its unlock slot.
 #[allow(clippy::too_many_arguments)]
 pub fn release_chain(
     a: &mut Escrow,
@@ -472,6 +477,99 @@ pub fn release_chain_price_gated(
     // with both originals untouched and the link intact. B is
     // deliberately not gated: funding is not a release.
     a.require_price_gate(feed, now)?;
+    // Gate passed: the original two-phase atomic semantics apply
+    // unchanged (the repeated pause / party / link checks inside
+    // are pure and cannot newly fail).
+    release_chain(
+        a,
+        b,
+        caller,
+        escrow_id_a,
+        escrow_id_b,
+        now,
+        amount,
+        mint,
+        payout_to,
+    )
+}
+
+/// Release A through the AV-116 slot-based relative timelock
+/// and divert the taker payout into B (AV-607; mirrors
+/// [`release_chain`]). Only the upstream leg is judged: A's
+/// slot gate is evaluated against `clock` via the single
+/// predicate [`Escrow::is_slot_unlock_eligible`], while B
+/// carries no gate on this path — B receives funding, it
+/// does not release, so even a slot lock configured on B is
+/// not evaluated on the funding leg (it will judge B's own
+/// eventual release). An A with no slot lock configured is a
+/// predicate no-op, making the ungated call exactly
+/// `release_chain` at any slot.
+///
+/// Ordering (explicit, AV-607): identical to the AV-602/603
+/// market-gate variants — the pair-level gate runs *before*
+/// the two-phase dry run, in the pair op's established check
+/// order: pause (both vaults) → party authority → chain link
+/// → A's slot gate → the [`release_chain`] dry run and real
+/// run unchanged. A stranger, a paused vault, or a mismatched
+/// link hears `Unauthorized` / `Paused` / `InvalidChainLink`,
+/// never a gate verdict on escrows they have no standing in.
+/// What the gate still precedes is everything that could
+/// move funds: a still-locked A is
+/// [`EscrowError::TimelockNotReached`] (code 118) with both
+/// escrows bit-identical — B's funding leg never happens —
+/// and the link intact, so the same chain release retries
+/// once A's unlock slot (`fund_slot + slot_timelock_slots`)
+/// arrives, and the diversion cannot launder a slot-locked
+/// release into downstream funding. Once the gate passes, the
+/// diversion and partial-funding refusal semantics apply
+/// exactly as in [`release_chain`] — a full or terminal
+/// downstream still takes zero, and a non-partial-funding
+/// downstream still refuses the whole call atomically. The
+/// refund direction is deliberately ungated: A's cancel /
+/// expiry / dispute paths break the chain with no slot
+/// condition, so a party can always unwind — the gate guards
+/// settlement, never the exit. There is no Anchor
+/// `release_chain` instruction yet, so the gate is enforced
+/// at this entry point, which any future handler must route
+/// through (evaluating the slot check at the clock sysvar
+/// slot, never an instruction param, before any TWAP/price
+/// routing so the slot lock composes with either market
+/// gate).
+#[allow(clippy::too_many_arguments)]
+pub fn release_chain_slot_gated(
+    a: &mut Escrow,
+    b: &mut Escrow,
+    caller: [u8; 32],
+    escrow_id_a: [u8; 32],
+    escrow_id_b: [u8; 32],
+    now: u64,
+    amount: u64,
+    mint: Option<[u8; 32]>,
+    payout_to: [u8; 32],
+    clock: &dyn SlotClock,
+) -> Result<ChainRelease, EscrowError> {
+    // Pair-level order first (pause → party → link), exactly as
+    // `release_chain`: only a party to a verified chain reaches
+    // the slot check below.
+    a.require_not_paused()?;
+    b.require_not_paused()?;
+    if !is_party(a, caller) {
+        return Err(EscrowError::Unauthorized);
+    }
+    match a.chain_link() {
+        Some(link) if link == escrow_id_b => {}
+        _ => return Err(EscrowError::InvalidChainLink),
+    }
+    if escrow_id_a == [0u8; 32] || escrow_id_b == [0u8; 32] || escrow_id_a == escrow_id_b {
+        return Err(EscrowError::InvalidChainLink);
+    }
+    // A's slot gate (a no-op when unlocked). Failure rejects the
+    // whole chain before the dry run, with both originals
+    // untouched and the link intact. B is deliberately not
+    // gated: funding is not a release.
+    if !a.is_slot_unlock_eligible(clock.slot()) {
+        return Err(EscrowError::TimelockNotReached);
+    }
     // Gate passed: the original two-phase atomic semantics apply
     // unchanged (the repeated pause / party / link checks inside
     // are pure and cannot newly fail).
@@ -1218,6 +1316,180 @@ mod chain_tests {
             .unwrap();
         let feed = spot_feed(150);
         let out = release_price_gated(&mut a, &mut b, ALICE, 1_000, &feed).unwrap();
+        assert_eq!(out.downstream_funding, 600);
+        assert_eq!(out.downstream_state, EscrowState::Funded);
+    }
+
+    // ---- AV-607: slot-gated chain release ----
+
+    /// The chain with an optional slot lock on A
+    /// (`(fund_slot, lock_slots)` given), linked and A funded
+    /// at its funding slot (slot 0 when unlocked).
+    fn slot_locked_linked_funded_a(b_amount: u64, lock_a: Option<(u64, u64)>) -> (Escrow, Escrow) {
+        let (mut a, b) = setup(b_amount);
+        if let Some((_, slots)) = lock_a {
+            a = a.with_slot_timelock(slots).unwrap();
+        }
+        link_chain(&mut a, ALICE, ID_A, ID_B).unwrap();
+        a.fund_with_slot(ALICE, T0, lock_a.map_or(0, |(slot, _)| slot))
+            .unwrap();
+        (a, b)
+    }
+
+    fn release_slot_gated(
+        a: &mut Escrow,
+        b: &mut Escrow,
+        caller: [u8; 32],
+        amount: u64,
+        slot: u64,
+    ) -> Result<ChainRelease, EscrowError> {
+        let clock = super::super::StaticSlotClock::new(slot);
+        release_chain_slot_gated(a, b, caller, ID_A, ID_B, T0, amount, None, BOB, &clock)
+    }
+
+    #[test]
+    fn release_chain_slot_gated_ungated_equals_plain() {
+        // No slot lock on A: exactly `release_chain`, even at
+        // slot 0 (the predicate no-op).
+        let (mut a, mut b) = slot_locked_linked_funded_a(600, None);
+        let out = release_slot_gated(&mut a, &mut b, ALICE, 1_000, 0).unwrap();
+        assert_eq!(out.downstream_funding, 600);
+        assert_eq!(out.taker_payout, 400);
+        assert_eq!(out.downstream_state, EscrowState::Funded);
+        assert_eq!(a.chain_link(), Some(ID_B));
+    }
+
+    #[test]
+    fn release_chain_slot_gated_locked_blocks_both_and_retries() {
+        // A funded at 100_000 with a 1_000-slot lock (unlock
+        // 101_000): one slot early the whole chain refuses —
+        // B's funding leg never happens.
+        let (mut a, mut b) = slot_locked_linked_funded_a(600, Some((100_000, 1_000)));
+        let (before_a, before_b) = (a, b);
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, ALICE, 1_000, 100_999),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        // Both sides bit-identical, link intact.
+        assert_eq!(a, before_a);
+        assert_eq!(b, before_b);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.funded_total(), 0);
+        assert_eq!(a.chain_link(), Some(ID_B));
+        // The same chain release retries at the unlock slot
+        // (exactly at the unlock counts as eligible).
+        let out = release_slot_gated(&mut a, &mut b, ALICE, 1_000, 101_000).unwrap();
+        assert_eq!(out.downstream_funding, 600);
+        assert_eq!(out.taker_payout, 400);
+        assert_eq!(b.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_chain_slot_gated_pass_diverts_only_remaining_need() {
+        let (mut a, mut b) = slot_locked_linked_funded_a(600, Some((100_000, 1_000)));
+        b.fund_partial(CAROL, 500, T0).unwrap();
+        let out = release_slot_gated(&mut a, &mut b, ALICE, 400, 101_000).unwrap();
+        assert_eq!(out.downstream_funding, 100);
+        assert_eq!(out.taker_payout, 300);
+        assert_eq!(out.downstream_funded_total, 600);
+        assert_eq!(out.downstream_state, EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_chain_slot_gated_full_downstream_taker_takes_all() {
+        let (mut a, mut b) = slot_locked_linked_funded_a(600, Some((100_000, 1_000)));
+        b.fund_partial(CAROL, 600, T0).unwrap();
+        let out = release_slot_gated(&mut a, &mut b, ALICE, 1_000, 101_000).unwrap();
+        assert_eq!(out.downstream_funding, 0);
+        assert_eq!(out.taker_payout, 1_000);
+        assert_eq!(out.downstream_funded_total, 600);
+    }
+
+    #[test]
+    fn release_chain_slot_gated_terminal_downstream_taker_takes_all() {
+        let (mut a, mut b) = slot_locked_linked_funded_a(600, Some((100_000, 1_000)));
+        b.fund_partial(CAROL, 600, T0).unwrap();
+        b.cancel(CAROL, None, CAROL, T0).unwrap();
+        let out = release_slot_gated(&mut a, &mut b, ALICE, 1_000, 101_000).unwrap();
+        assert_eq!(out.downstream_funding, 0);
+        assert_eq!(out.taker_payout, 1_000);
+    }
+
+    #[test]
+    fn release_chain_slot_gated_non_partial_downstream_still_refuses() {
+        // Gate passes, but the partial-funding refusal
+        // semantics are unchanged: the whole call refuses
+        // atomically.
+        let mut a = Escrow::initialize(ALICE, BOB, 1_000, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(1_000)
+            .unwrap();
+        let mut b = Escrow::initialize(CAROL, DAVE, 600, EXPIRES_AT).unwrap();
+        link_chain(&mut a, ALICE, ID_A, ID_B).unwrap();
+        a.fund_with_slot(ALICE, T0, 100_000).unwrap();
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, ALICE, 1_000, 101_000),
+            Err(EscrowError::InvalidPartialFunding)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.funded_total(), 0);
+    }
+
+    #[test]
+    fn release_chain_slot_gated_ordering_pause_party_link_before_gate() {
+        // AV-607 ordering pin (mirroring AV-602/603): pause →
+        // party-only → chain link all answer before A's slot
+        // gate, so a stranger, a paused vault, or a mismatched
+        // link never hears a gate verdict.
+        let (mut a, mut b) = setup(600);
+        a = a
+            .with_slot_timelock(1_000)
+            .unwrap()
+            .with_pause_authority(ALICE)
+            .unwrap();
+        link_chain(&mut a, ALICE, ID_A, ID_B).unwrap();
+        a.fund_with_slot(ALICE, T0, 100_000).unwrap();
+        // Stranger + locked A: Unauthorized.
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, MALLORY, 1_000, 100_999),
+            Err(EscrowError::Unauthorized)
+        );
+        // Mismatched link claim + locked A: InvalidChainLink.
+        let early = super::super::StaticSlotClock::new(100_999);
+        assert_eq!(
+            release_chain_slot_gated(
+                &mut a, &mut b, ALICE, ID_A, [0xC3; 32], T0, 1_000, None, BOB, &early,
+            ),
+            Err(EscrowError::InvalidChainLink)
+        );
+        // Paused A + locked A: Paused.
+        a.pause(ALICE, None).unwrap();
+        assert_eq!(
+            release_slot_gated(&mut a, &mut b, ALICE, 1_000, 100_999),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(a.state(), EscrowState::Funded);
+        assert_eq!(a.released_amount(), 0);
+        assert_eq!(b.funded_total(), 0);
+    }
+
+    #[test]
+    fn release_chain_slot_gated_downstream_lock_not_evaluated() {
+        // B carries its own slot lock, but funding is not a
+        // release: the chain funds B without judging B's lock
+        // (B was never funded, so its anchor is still 0 and
+        // the lock would read as locked at any early slot).
+        // B's lock will judge B's own eventual release.
+        let (mut a, _b) = slot_locked_linked_funded_a(600, Some((100_000, 1_000)));
+        let mut b = Escrow::initialize(CAROL, DAVE, 600, EXPIRES_AT)
+            .unwrap()
+            .with_partial_funding()
+            .unwrap()
+            .with_slot_timelock(1_000_000)
+            .unwrap();
+        let out = release_slot_gated(&mut a, &mut b, ALICE, 1_000, 101_000).unwrap();
         assert_eq!(out.downstream_funding, 600);
         assert_eq!(out.downstream_state, EscrowState::Funded);
     }
