@@ -1905,6 +1905,20 @@ pub mod escrow_vault {
     /// new instruction: the gate is a check inside this handler,
     /// not a lifecycle move, so the IDL instruction count and the
     /// `ReleaseViaIntent` event kind are unchanged.
+    /// AV-606: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and before the signature /
+    /// nonce / expiry checks — `is_slot_unlock_eligible` at the
+    /// clock sysvar slot (never an instruction param, so a
+    /// relayer cannot fast-forward the lock), mirroring
+    /// `Escrow::release_via_intent_slot_gated`. A still-locked
+    /// vault fails with `TimelockNotReached` (code 118) even
+    /// for a forged, replayed, or expired intent; the failure
+    /// settles nothing and does not advance
+    /// `last_intent_nonce`, so the same signed intent retries
+    /// once the unlock slot arrives. The slot check composes
+    /// with either market gate (slot first, then TWAP > price
+    /// > plain); with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn release_via_intent(
         ctx: Context<ReleaseViaIntent>,
         amount: u64,
@@ -1926,6 +1940,16 @@ pub mod escrow_vault {
         // never an instruction param, so a relayer cannot
         // fast-forward an intent's life (the AV-27 rule).
         let slot = Clock::get()?.slot;
+        // AV-606: the AV-116 slot timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Evaluated first, before the
+        // TWAP/price routing and the signature / nonce / expiry
+        // checks, so the gates compose and a pre-signed intent
+        // cannot pay out before the unlock slot; a no-op when no
+        // slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         let intent = escrow_state::ReleaseIntent::new(
             ctx.accounts.vault.key().to_bytes(),
             amount,
@@ -9337,6 +9361,23 @@ pub mod escrow_vault {
     /// this handler, not a lifecycle move, so the IDL instruction
     /// count and the `DualControlConfirmed` event kind are
     /// unchanged.
+    /// AV-606: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and before the
+    /// dual-control / checker-identity / freshness checks —
+    /// `is_slot_unlock_eligible` at the clock sysvar slot
+    /// (never an instruction param, so the checker cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::confirm_release_slot_gated`. A still-locked
+    /// vault fails with `TimelockNotReached` (code 118) even
+    /// for an unconfigured escrow, a wrong checker, or an
+    /// expired declaration; the failure settles nothing and
+    /// leaves the declaration live (not consumed, unlike the
+    /// `DualControlExpired` clearing), so the checker retries
+    /// the same declaration once the unlock slot arrives. The
+    /// slot check composes with either market gate (slot
+    /// first, then TWAP > price > plain); with no slot lock
+    /// configured the wiring is byte-identical. No new
+    /// instruction or event kind.
     pub fn confirm_release(ctx: Context<ConfirmRelease>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -9344,6 +9385,18 @@ pub mod escrow_vault {
         // never an instruction param, so the checker cannot
         // fast-forward the declaration's life.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-606: the AV-116 slot timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Evaluated first, before the
+        // TWAP/price routing and the dual-control /
+        // checker-identity / freshness checks, so the gates
+        // compose and the sole payout leg of a dual-control
+        // escrow cannot settle before the unlock slot; a no-op
+        // when no slot lock is configured.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-598: route through the TWAP gate when one is
         // configured — the gate oracle account is the first
         // remaining account, read with the same
@@ -9666,6 +9719,22 @@ pub mod escrow_vault {
     /// a price-only leg in a TWAP-routed batch cannot settle
     /// around its single-point condition either. With no TWAP
     /// gate on any leg the AV-596 price routing above applies.
+    /// AV-606: every leg's AV-116 slot timelock is checked
+    /// first, before the TWAP/price routing and before any
+    /// leg's shadow release — `is_slot_unlock_eligible` per
+    /// leg at the clock sysvar slot (never an instruction
+    /// param, so the initializer cannot fast-forward a leg's
+    /// lock; each leg is judged against its own
+    /// `fund_slot + slot_timelock_slots`, ungated legs are a
+    /// no-op), mirroring `Escrow::release_many_slot_gated`.
+    /// Any still-locked leg fails the whole batch with
+    /// `TimelockNotReached` (code 118) with every vault
+    /// untouched and zero events, so the same batch retries
+    /// once every leg's unlock slot arrives. The slot check
+    /// composes with either market gate (slot first, then
+    /// TWAP > price > plain); with no leg slot-locked the
+    /// wiring is byte-identical. No new instruction or event
+    /// kind.
     pub fn release_many(
         ctx: Context<ReleaseMany>,
         legs: Vec<ReleaseLegArg>,
@@ -9700,6 +9769,20 @@ pub mod escrow_vault {
                 payout_to: l.payout_to.to_bytes(),
             })
             .collect();
+        // AV-606: every leg's AV-116 slot timelock gates the
+        // batch on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`. Evaluated
+        // first, per leg against its own fund_slot, before the
+        // TWAP/price routing and any leg's shadow release, so
+        // the gates compose and a still-locked vault cannot
+        // settle by riding along in a fleet batch; a no-op on
+        // legs with no slot lock configured.
+        let slot = Clock::get()?.slot;
+        for escrow in escrows.iter() {
+            if !escrow.is_slot_unlock_eligible(slot) {
+                return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+            }
+        }
         // AV-599: when any leg has a TWAP gate configured, route
         // through the TWAP gate first (TWAP > price > plain,
         // mirroring AV-597/598) — the gate oracle account is the

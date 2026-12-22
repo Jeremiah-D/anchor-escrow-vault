@@ -13557,6 +13557,11 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// Likewise the AV-128 TWAP gate: when any leg has a TWAP gate
     /// configured the handler routes through
     /// [`Escrow::release_many_twap_gated`] (AV-599) instead.
+    /// Likewise the AV-116 slot lock: the handler evaluates each
+    /// leg's slot gate before the market-gate routing
+    /// ([`Escrow::release_many_slot_gated`], AV-606), so a
+    /// still-locked leg cannot settle by riding along in a fleet
+    /// batch.
     pub fn release_many(
         escrows: &mut [Escrow],
         authority: [u8; 32],
@@ -13792,6 +13797,105 @@ let fee = self.charge_protocol_fee(net_amount)?;
         Ok(out)
     }
 
+    /// Atomically release N escrows through the AV-116 slot-based
+    /// relative timelock (AV-606; mirrors
+    /// [`Escrow::release_many`], AV-141). One `clock` serves the
+    /// whole batch: each leg is judged against its own
+    /// `fund_slot + slot_timelock_slots` unlock slot (legs funded
+    /// at different slots unlock at different slots — there is no
+    /// fleet-wide unlock). A leg with no slot lock configured is
+    /// an [`Escrow::is_slot_unlock_eligible`] no-op, so a mixed
+    /// fleet (locked and unlocked vaults) settles in one batch
+    /// once every locked leg's unlock slot has arrived, and an
+    /// all-unlocked batch is exactly `release_many` at any slot.
+    ///
+    /// Ordering: the `legs.len() != escrows.len()` shape check
+    /// ([`EscrowError::LegsCountMismatch`], code 208) still runs
+    /// first — it is the caller's shape bug and it defines which
+    /// escrows are legs at all. Then every leg's slot gate is
+    /// evaluated, in leg order, before any leg's shadow
+    /// `release` — the slot gate is first, exactly like
+    /// [`Escrow::release_slot_gated`], so a still-locked leg
+    /// answers [`EscrowError::TimelockNotReached`] (code 118)
+    /// even when an earlier leg would fail its own release
+    /// guards (a stranger authority, an over-release). This is
+    /// deliberately stricter than the price/TWAP batch variants'
+    /// interleaved gate-then-shadow walk: the slot is a local,
+    /// deterministic input (no oracle to fail fast on), and the
+    /// Anchor handler evaluates the same per-leg check before
+    /// the TWAP/price routing, so the state machine and the
+    /// handler answer identically.
+    ///
+    /// Any leg's gate failure rejects the whole batch with the
+    /// real escrows bit-identical — the gates run before phase
+    /// 1 touches even a shadow copy, so a locked leg mixed into
+    /// a fleet batch cannot pay out before its
+    /// `fund_slot + slot_timelock_slots`, and the same batch
+    /// retries once the unlock slot arrives. Phase 1 (shadow
+    /// validation) and phase 2 (real execution with the
+    /// defensive whole-batch snapshot) are unchanged from
+    /// `release_many`. Without this entry point a slot-locked
+    /// vault mixed into a fleet batch would pay out whenever
+    /// the batch ran, unlock slot or not — and the batch is the
+    /// initializer's largest single payout leg.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// one [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// per leg exactly like a plain batch — the gate is a check,
+    /// not a lifecycle move — and a gate failure emits nothing.
+    /// The Anchor `release_many` handler evaluates the per-leg
+    /// slot check (clock sysvar slot, never an instruction
+    /// param) before the TWAP/price routing, so the slot lock
+    /// composes with either market gate; with no leg locked the
+    /// wiring is byte-identical to before.
+    pub fn release_many_slot_gated(
+        escrows: &mut [Escrow],
+        authority: [u8; 32],
+        now: u64,
+        legs: &[ReleaseLeg],
+        mint: Option<[u8; 32]>,
+        clock: &dyn SlotClock,
+    ) -> Result<Vec<(u64, u64)>, EscrowError> {
+        // Caller-shape bug — fail closed before touching any escrow,
+        // exactly like `release_many`: the shape check defines the
+        // legs the gates below are judged on.
+        if legs.len() != escrows.len() {
+            return Err(EscrowError::LegsCountMismatch);
+        }
+        // AV-606: every leg's slot gate first, in leg order,
+        // before any shadow release — a leg with no slot lock
+        // configured is a no-op. The first still-locked leg
+        // rejects the whole batch with the real escrows
+        // bit-identical to the caller's input.
+        let slot = clock.slot();
+        for escrow in escrows.iter() {
+            if !escrow.is_slot_unlock_eligible(slot) {
+                return Err(EscrowError::TimelockNotReached);
+            }
+        }
+        // Phase 1: dry-run shadow validation, unchanged from
+        // `release_many`.
+        for (escrow, leg) in escrows.iter().zip(legs.iter()) {
+            let mut shadow = *escrow;
+            shadow.release(authority, now, leg.amount, mint, leg.payout_to)?;
+        }
+        // Phase 2: real execution, unchanged from `release_many` —
+        // defensive whole-batch snapshot, restore on the
+        // pure-model-unreachable failure path.
+        let snapshot: Vec<Escrow> = escrows.to_vec();
+        let mut out = Vec::with_capacity(legs.len());
+        for i in 0..escrows.len() {
+            match escrows[i].release(authority, now, legs[i].amount, mint, legs[i].payout_to) {
+                Ok(detail) => out.push(detail),
+                Err(e) => {
+                    escrows.clone_from_slice(&snapshot);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Release `intent.amount` authorized by the initializer's
     /// off-chain Ed25519 signature instead of an on-chain transaction
     /// signature (AV-123 — the Solana gasless / meta-transaction
@@ -13859,6 +13963,10 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// gate before the signature / nonce / expiry checks, so a
     /// pre-signed intent cannot pay out around the market
     /// condition the plain `release` routing enforces.
+    /// Likewise the AV-116 slot lock: the handler evaluates the
+    /// slot gate before the market-gate routing
+    /// ([`Escrow::release_via_intent_slot_gated`], AV-606), so a
+    /// pre-signed intent cannot pay out before the unlock slot.
     ///
     /// [`ReleaseIntent::canonical_bytes`]: crate::ReleaseIntent::canonical_bytes
     /// [`IndexedEscrow::release_via_intent`]: crate::events::IndexedEscrow::release_via_intent
@@ -14040,6 +14148,67 @@ let fee = self.charge_protocol_fee(net_amount)?;
         feed: &dyn PriceFeed,
     ) -> Result<(u64, u64), EscrowError> {
         self.require_twap_gate(feed, now, now_slot)?;
+        self.release_via_intent(intent, signature, now, now_slot, mint)
+    }
+
+    /// Release `intent.amount` authorized by the initializer's
+    /// off-chain Ed25519 intent through the AV-116 slot-based
+    /// relative timelock (AV-606; mirrors
+    /// [`Escrow::release_via_intent`], AV-123). The slot gate is
+    /// evaluated *first*, before the pause guard and the
+    /// intent's own signature / nonce / expiry checks — same
+    /// gate-first ordering as [`Escrow::release_slot_gated`],
+    /// via the single predicate
+    /// [`Escrow::is_slot_unlock_eligible`]: a still-locked
+    /// escrow answers [`EscrowError::TimelockNotReached`]
+    /// (code 118) even when the signature is forged, the nonce
+    /// is replayed, or the intent has expired. The lock's
+    /// existence and unlock slot are already public in the
+    /// vault account bytes, so a pre-signature
+    /// `TimelockNotReached` leaks nothing a relayer could not
+    /// already see. A gate failure consumes nothing —
+    /// `released` / `fees_paid` stay untouched and
+    /// `last_intent_nonce` does not advance, so the same
+    /// signed intent stays retryable once the unlock slot
+    /// arrives (until its `expiry_slot`): the slot lock can
+    /// only be installed while `Uninitialized`, so both parties
+    /// funded knowing the lock and any pre-signed intent
+    /// coexist, and a gate failure delays the payout rather
+    /// than voiding the intent. Without this entry point a
+    /// relayer holding a pre-signed intent could pay out on a
+    /// slot-locked escrow before `fund_slot +
+    /// slot_timelock_slots`, making the plain `release` slot
+    /// routing guard the signed path but not the gasless one.
+    /// Once the gate passes, the full
+    /// [`Escrow::release_via_intent`] check order applies
+    /// unchanged (pause, signature, nonce, expiry, then the
+    /// entire `release` guard chain with the authority pinned
+    /// to the initializer), so the payout, the protocol fee,
+    /// and the nonce advance on success are exactly the plain
+    /// intent release's. With no slot lock configured this is
+    /// exactly `release_via_intent` (the predicate no-ops) —
+    /// the Anchor `release_via_intent` handler evaluates the
+    /// slot check (clock sysvar slot, never an instruction
+    /// param) before the TWAP/price routing, so the slot lock
+    /// composes with either market gate and ungated wiring is
+    /// byte-identical.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::ReleaseViaIntent`](crate::EscrowEventKind::ReleaseViaIntent)
+    /// exactly like a plain intent release — the gate is a check,
+    /// not a lifecycle move.
+    pub fn release_via_intent_slot_gated(
+        &mut self,
+        intent: &ReleaseIntent,
+        signature: &[u8; 64],
+        now: u64,
+        now_slot: u64,
+        mint: Option<[u8; 32]>,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
         self.release_via_intent(intent, signature, now, now_slot, mint)
     }
 
@@ -16973,7 +17142,10 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// the gate before the dual-control configuration,
     /// checker-identity, and freshness checks, so the one payout
     /// leg a dual-control escrow has cannot settle around the
-    /// market condition.
+    /// market condition. Likewise the AV-116 slot lock: the
+    /// handler evaluates the slot gate before the market-gate
+    /// routing ([`Escrow::confirm_release_slot_gated`], AV-606),
+    /// so the checker leg cannot settle before the unlock slot.
     pub fn confirm_release(
         &mut self,
         checker: [u8; 32],
@@ -17146,6 +17318,59 @@ let fee = self.charge_protocol_fee(net_amount)?;
         feed: &dyn PriceFeed,
     ) -> Result<(u64, u64), EscrowError> {
         self.require_twap_gate(feed, now, now_slot)?;
+        self.confirm_release(checker, now)
+    }
+
+    /// Approve the live release declaration through the AV-116
+    /// slot-based relative timelock (AV-606; mirrors
+    /// [`Escrow::confirm_release`], AV-130). The slot gate is
+    /// evaluated *first*, before the pause guard and the
+    /// dual-control configuration / live-intent /
+    /// checker-identity / freshness checks — same gate-first
+    /// ordering as [`Escrow::release_slot_gated`], via the
+    /// single predicate [`Escrow::is_slot_unlock_eligible`]: a
+    /// still-locked escrow answers
+    /// [`EscrowError::TimelockNotReached`] (code 118) even when
+    /// dual control was never configured, the checker key is
+    /// wrong, or the declaration has already expired. A gate
+    /// failure consumes nothing — the declaration stays live
+    /// and retryable once the unlock slot arrives (until
+    /// `intent_expires_at`): this deliberately differs from
+    /// the freshness failure inside
+    /// [`Escrow::confirm_release`], where an expired
+    /// declaration is cleared and dies unexecuted
+    /// ([`EscrowError::DualControlExpired`]) — a gate failure
+    /// only delays settlement, it never extinguishes the
+    /// declaration. Without this entry point the checker leg
+    /// would be the one ungated payout path on a dual-control
+    /// + slot-lock escrow: direct `release` is refused with
+    /// `DualControlRequired` and the slot routing hangs off
+    /// that direct leg, so the sole remaining exit would
+    /// settle before `fund_slot + slot_timelock_slots`. Once
+    /// the gate passes, the full [`Escrow::confirm_release`]
+    /// check order applies unchanged, so the payout, the
+    /// protocol fee, and the declaration clearing on success
+    /// are exactly the plain confirm's. With no slot lock
+    /// configured this is exactly `confirm_release` (the
+    /// predicate no-ops) — the Anchor `confirm_release`
+    /// handler evaluates the slot check (clock sysvar slot,
+    /// never an instruction param) before the TWAP/price
+    /// routing, so the slot lock composes with either market
+    /// gate and ungated wiring is byte-identical.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::DualControlConfirmed`](crate::EscrowEventKind::DualControlConfirmed)
+    /// exactly like a plain confirm — the gate is a check, not a
+    /// lifecycle move.
+    pub fn confirm_release_slot_gated(
+        &mut self,
+        checker: [u8; 32],
+        now: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
         self.confirm_release(checker, now)
     }
 
@@ -47401,7 +47626,7 @@ pub(crate) mod anchor_idl_tests {
                 ("signature", "Vec<u8>", "the initializer's 64-byte Ed25519 signature over the intent's canonical bytes (ESCROW-RELEASE-v1 domain); must verify against the initializer key (InvalidReleaseIntent otherwise)"),
             ],
             method: "Escrow::release_via_intent",
-            input_mapping: "intent <- the five params (escrow identity <- accounts.vault; the params' escrow binding is the vault account itself); signature <- param (64 bytes); now <- clock sysvar (NOT an instruction param — see module docs); now_slot <- clock sysvar slot (NOT an instruction param — same rule as the AV-27 timelock, so a relayer cannot fast-forward the intent's life); mint <- the vault token account's mint, pinned exactly like release; the program additionally introspects the Instructions sysvar for a present Ed25519 precompile program instruction (the on-chain double-insurance for the state machine's own signature check); check order pause -> signature verify (the authority gate — InvalidReleaseIntent, deliberately not Unauthorized: the relayer is permissionless) -> nonce replay (IntentNonceReused, code 182) -> expiry (IntentExpired, code 183) -> the entire Escrow::release guard chain with the authority pinned to the initializer (every guard that would stop a signed release stops the intent-driven one with the identical code); only a successful release advances last_intent_nonce to intent.nonce (persisted); returns (taker_payout, fee) like release; emits the ReleaseViaIntent indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the initializer, never the relayer); AV-594: when an AV-113 price gate is configured the handler routes through Escrow::release_via_intent_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for a forged, replayed, or expired intent), so a relayer holding a pre-signed intent cannot pay out around the market condition; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ReleaseViaIntent unchanged); AV-597: when an AV-128 TWAP gate is configured the handler routes through Escrow::release_via_intent_twap_gated instead — routing priority TWAP > price > plain, so when both gates are configured the TWAP route takes precedence and the AV-113 price gate is not separately evaluated on the intent path (no dual-gate combination on this leg) — the gate oracle account travels as remaining_accounts[0] feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover the full window), the evaluation slot is the clock sysvar slot already read for the expiry gate, and the TWAP gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even for a forged, replayed, or expired intent), so a single-point spike cannot unlock a gasless release around the window average; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the window average holds; with no TWAP gate the AV-594 price routing applies)",
+            input_mapping: "intent <- the five params (escrow identity <- accounts.vault; the params' escrow binding is the vault account itself); signature <- param (64 bytes); now <- clock sysvar (NOT an instruction param — see module docs); now_slot <- clock sysvar slot (NOT an instruction param — same rule as the AV-27 timelock, so a relayer cannot fast-forward the intent's life); mint <- the vault token account's mint, pinned exactly like release; the program additionally introspects the Instructions sysvar for a present Ed25519 precompile program instruction (the on-chain double-insurance for the state machine's own signature check); check order pause -> signature verify (the authority gate — InvalidReleaseIntent, deliberately not Unauthorized: the relayer is permissionless) -> nonce replay (IntentNonceReused, code 182) -> expiry (IntentExpired, code 183) -> the entire Escrow::release guard chain with the authority pinned to the initializer (every guard that would stop a signed release stops the intent-driven one with the identical code); only a successful release advances last_intent_nonce to intent.nonce (persisted); returns (taker_payout, fee) like release; emits the ReleaseViaIntent indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the initializer, never the relayer); AV-594: when an AV-113 price gate is configured the handler routes through Escrow::release_via_intent_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for a forged, replayed, or expired intent), so a relayer holding a pre-signed intent cannot pay out around the market condition; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ReleaseViaIntent unchanged); AV-597: when an AV-128 TWAP gate is configured the handler routes through Escrow::release_via_intent_twap_gated instead — routing priority TWAP > price > plain, so when both gates are configured the TWAP route takes precedence and the AV-113 price gate is not separately evaluated on the intent path (no dual-gate combination on this leg) — the gate oracle account travels as remaining_accounts[0] feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover the full window), the evaluation slot is the clock sysvar slot already read for the expiry gate, and the TWAP gate runs first, before the signature verify, the nonce replay gate and the expiry gate (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even for a forged, replayed, or expired intent), so a single-point spike cannot unlock a gasless release around the window average; a gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the window average holds; with no TWAP gate the AV-594 price routing applies); AV-606: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the signature verify, the nonce replay gate and the expiry gate — the handler evaluates is_slot_unlock_eligible at the clock sysvar slot (never an instruction param, so a relayer cannot fast-forward the lock) and a still-locked vault fails with TimelockNotReached (code 118) even for a forged, replayed, or expired intent, mirroring Escrow::release_via_intent_slot_gated; a slot-gate failure settles nothing and does not advance last_intent_nonce (not consumed), so the same signed intent retries once the unlock slot (fund_slot + slot_timelock_slots) arrives; the slot check composes with either market gate (slot first, then TWAP > price > plain), and with no slot lock configured the wiring is byte-identical; no new instruction or event kind (the ReleaseViaIntent event is unchanged)",
         },
         InstructionSpec {
             // AV-93: the taker payout split across several recipients
@@ -53005,7 +53230,7 @@ pub(crate) mod anchor_idl_tests {
             name: "confirm_release",
             params: &[],
             method: "Escrow::confirm_release",
-            input_mapping: "no params; authority <- accounts.checker (signer) — must equal the bound checker key (Unauthorized otherwise: the maker cannot self-approve, and neither can a stranger); now <- clock sysvar (NOT an instruction param — see module docs); check order pause -> reentrancy -> dual-control configured (InvalidDualControl, code 188) -> live intent (DualControlNotInitiated, code 190, when nothing is pending) -> checker identity (Unauthorized) -> intent freshness (now >= intent_expires_at clears the stale declaration and fails with DualControlExpired, code 191); the frozen {amount, mint, payout_to} then runs the exact Escrow::release settlement engine with the authority pinned to the initializer (via_dual_control = true — the AV-123 release_via_intent precedent); a failed settlement leaves the intent live (retryable), a successful one clears it; returns (taker_payout, fee) like release; emits the DualControlConfirmed indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the checker); AV-595: when an AV-113 price gate is configured the handler routes through Escrow::confirm_release_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the dual-control configuration, checker-identity and freshness checks (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for an unconfigured escrow, a wrong checker, or an expired declaration), so the sole payout leg of a dual-control escrow cannot settle around the market condition; a gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DualControlConfirmed unchanged); AV-598: when an AV-128 TWAP gate is configured the handler routes through Escrow::confirm_release_twap_gated instead — routing priority TWAP > price > plain, so when both gates are configured the TWAP route takes precedence and the AV-113 price gate is not separately evaluated on the confirm path (no dual-gate combination on this leg) — the gate oracle account travels as remaining_accounts[0] feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover the full window), the evaluation slot is the clock sysvar slot (never an instruction param, so the checker cannot pick a friendlier window), and the TWAP gate runs first, before the dual-control configuration, checker-identity and freshness checks (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even for an unconfigured escrow, a wrong checker, or an expired declaration), so a single-point spike cannot unlock the sole payout leg of a dual-control escrow around the window average; a gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the window average holds; with no TWAP gate the AV-595 price routing applies)",
+            input_mapping: "no params; authority <- accounts.checker (signer) — must equal the bound checker key (Unauthorized otherwise: the maker cannot self-approve, and neither can a stranger); now <- clock sysvar (NOT an instruction param — see module docs); check order pause -> reentrancy -> dual-control configured (InvalidDualControl, code 188) -> live intent (DualControlNotInitiated, code 190, when nothing is pending) -> checker identity (Unauthorized) -> intent freshness (now >= intent_expires_at clears the stale declaration and fails with DualControlExpired, code 191); the frozen {amount, mint, payout_to} then runs the exact Escrow::release settlement engine with the authority pinned to the initializer (via_dual_control = true — the AV-123 release_via_intent precedent); a failed settlement leaves the intent live (retryable), a successful one clears it; returns (taker_payout, fee) like release; emits the DualControlConfirmed indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape; actor == the checker); AV-595: when an AV-113 price gate is configured the handler routes through Escrow::confirm_release_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the price gate runs first, before the dual-control configuration, checker-identity and freshness checks (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even for an unconfigured escrow, a wrong checker, or an expired declaration), so the sole payout leg of a dual-control escrow cannot settle around the market condition; a gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the market condition holds; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (DualControlConfirmed unchanged); AV-598: when an AV-128 TWAP gate is configured the handler routes through Escrow::confirm_release_twap_gated instead — routing priority TWAP > price > plain, so when both gates are configured the TWAP route takes precedence and the AV-113 price gate is not separately evaluated on the confirm path (no dual-gate combination on this leg) — the gate oracle account travels as remaining_accounts[0] feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover the full window), the evaluation slot is the clock sysvar slot (never an instruction param, so the checker cannot pick a friendlier window), and the TWAP gate runs first, before the dual-control configuration, checker-identity and freshness checks (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even for an unconfigured escrow, a wrong checker, or an expired declaration), so a single-point spike cannot unlock the sole payout leg of a dual-control escrow around the window average; a gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the window average holds; with no TWAP gate the AV-595 price routing applies); AV-606: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the dual-control configuration, checker-identity and freshness checks — the handler evaluates is_slot_unlock_eligible at the clock sysvar slot (never an instruction param, so the checker cannot fast-forward the lock) and a still-locked vault fails with TimelockNotReached (code 118) even for an unconfigured escrow, a wrong checker, or an expired declaration, mirroring Escrow::confirm_release_slot_gated; a slot-gate failure settles nothing and the declaration stays live (not consumed, unlike the DualControlExpired clearing), so the checker retries the same declaration once the unlock slot (fund_slot + slot_timelock_slots) arrives; the slot check composes with either market gate (slot first, then TWAP > price > plain), and with no slot lock configured the wiring is byte-identical; no new instruction or event kind (the DualControlConfirmed event is unchanged)",
         },
         InstructionSpec {
             // AV-130: abort the live maker-checker declaration. IDL:
@@ -53107,7 +53332,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_many",
-            input_mapping: "authority <- accounts.initializer (signer); legs <- params (ReleaseLeg -> (amount, payout_to) per vault, in vault order); mint <- param (Pubkey -> [u8; 32] conversion); now <- clock sysvar (NOT an instruction param — see module docs); accounts.remaining_accounts are the N vaults in leg order (all mut — N is caller-chosen, so the vaults ride remaining accounts, not the static account struct); two-phase atomicity — phase 1 dry-runs every leg's full `release` guard chain on a shadow copy (the first failing leg returns its error with all vaults untouched), phase 2 executes on the real vaults with a defensive whole-batch snapshot (a phase-2 failure restores every vault before the error propagates; unreachable in the pure model); any leg failing aborts the whole instruction (no partial release — on-chain the failed instruction rolls every vault write back); returns the per-leg (taker_payout, fee) detail in leg order; emits one `Released` indexer event per leg (from == Funded, to == Funded/Released; amounts follow the Released shape: payout = the leg's gross amount, fee = the leg's protocol fee); AV-596: when any leg has an AV-113 price gate configured the handler routes through Escrow::release_many_price_gated instead — the gate oracle account travels as the trailing remaining account remaining_accounts[legs.len()] after the N vaults (remaining_accounts.len() == legs.len() + 1) feeding the one quote via read_oracle_quote, a missing gate oracle (len == legs.len() with a gated leg in the batch) or short gate oracle data fails closed with PriceGateNotSatisfied (code 175), and phase 1 judges the single quote leg by leg against each leg's own gate before that leg's shadow release (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even when the authority is a stranger to that leg; ungated legs are a no-op), so a price-gated vault cannot settle around the market condition by riding along in a fleet batch; any leg's gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once the market condition holds; the LegsCountMismatch shape check still runs first; all-ungated batches take the plain path with the account wiring byte-identical to before (len == legs.len(), a trailing extra account is LegsCountMismatch); no new instruction and no new event kind (one Released per leg unchanged); AV-599: when any leg has an AV-128 TWAP gate configured the handler routes through Escrow::release_many_twap_gated instead — routing priority TWAP > price > plain (mirroring AV-597/598), the gate oracle account travels as the trailing remaining account remaining_accounts[legs.len()] after the N vaults (remaining_accounts.len() == legs.len() + 1) feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover a leg's full window), the evaluation slot is the clock sysvar slot (never an instruction param, so the initializer cannot pick a friendlier window), and phase 1 judges the one history leg by leg against each leg's own TWAP gate before that leg's shadow release (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even when the authority is a stranger to that leg; ungated legs are a no-op), so a single-point spike cannot unlock a TWAP-gated vault riding along in a fleet batch; each leg's AV-113 price gate is also enforced after its TWAP gate (the release_twap_gated dual-gate semantics), so a price-only leg in a TWAP-routed batch cannot settle around its single-point condition either; any leg's gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once the window average holds; with no TWAP gate on any leg the AV-596 price routing applies)",
+            input_mapping: "authority <- accounts.initializer (signer); legs <- params (ReleaseLeg -> (amount, payout_to) per vault, in vault order); mint <- param (Pubkey -> [u8; 32] conversion); now <- clock sysvar (NOT an instruction param — see module docs); accounts.remaining_accounts are the N vaults in leg order (all mut — N is caller-chosen, so the vaults ride remaining accounts, not the static account struct); two-phase atomicity — phase 1 dry-runs every leg's full `release` guard chain on a shadow copy (the first failing leg returns its error with all vaults untouched), phase 2 executes on the real vaults with a defensive whole-batch snapshot (a phase-2 failure restores every vault before the error propagates; unreachable in the pure model); any leg failing aborts the whole instruction (no partial release — on-chain the failed instruction rolls every vault write back); returns the per-leg (taker_payout, fee) detail in leg order; emits one `Released` indexer event per leg (from == Funded, to == Funded/Released; amounts follow the Released shape: payout = the leg's gross amount, fee = the leg's protocol fee); AV-596: when any leg has an AV-113 price gate configured the handler routes through Escrow::release_many_price_gated instead — the gate oracle account travels as the trailing remaining account remaining_accounts[legs.len()] after the N vaults (remaining_accounts.len() == legs.len() + 1) feeding the one quote via read_oracle_quote, a missing gate oracle (len == legs.len() with a gated leg in the batch) or short gate oracle data fails closed with PriceGateNotSatisfied (code 175), and phase 1 judges the single quote leg by leg against each leg's own gate before that leg's shadow release (an unsatisfied, stale, or dark gate answers PriceGateNotSatisfied even when the authority is a stranger to that leg; ungated legs are a no-op), so a price-gated vault cannot settle around the market condition by riding along in a fleet batch; any leg's gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once the market condition holds; the LegsCountMismatch shape check still runs first; all-ungated batches take the plain path with the account wiring byte-identical to before (len == legs.len(), a trailing extra account is LegsCountMismatch); no new instruction and no new event kind (one Released per leg unchanged); AV-599: when any leg has an AV-128 TWAP gate configured the handler routes through Escrow::release_many_twap_gated instead — routing priority TWAP > price > plain (mirroring AV-597/598), the gate oracle account travels as the trailing remaining account remaining_accounts[legs.len()] after the N vaults (remaining_accounts.len() == legs.len() + 1) feeding quote + history via read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle fails closed with TwapGateNotSatisfied (code 186), as does history that does not cover a leg's full window), the evaluation slot is the clock sysvar slot (never an instruction param, so the initializer cannot pick a friendlier window), and phase 1 judges the one history leg by leg against each leg's own TWAP gate before that leg's shadow release (an unsatisfied, stale, dark, or thin-history gate answers TwapGateNotSatisfied even when the authority is a stranger to that leg; ungated legs are a no-op), so a single-point spike cannot unlock a TWAP-gated vault riding along in a fleet batch; each leg's AV-113 price gate is also enforced after its TWAP gate (the release_twap_gated dual-gate semantics), so a price-only leg in a TWAP-routed batch cannot settle around its single-point condition either; any leg's gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once the window average holds; with no TWAP gate on any leg the AV-596 price routing applies); AV-606: every leg's AV-116 slot timelock is checked first, before the TWAP/price routing and before any leg's shadow release — the handler evaluates is_slot_unlock_eligible per leg at the clock sysvar slot (never an instruction param, so the initializer cannot fast-forward a leg's lock; each leg is judged against its own fund_slot + slot_timelock_slots, ungated legs are a no-op) and any still-locked leg fails the whole batch with TimelockNotReached (code 118) even when an earlier leg would fail its own release guards, mirroring Escrow::release_many_slot_gated; a slot-gate failure rejects the whole batch with every vault untouched and emits nothing, so the same batch retries once every leg's unlock slot arrives; the slot check composes with either market gate (slot first, then TWAP > price > plain) and the LegsCountMismatch shape check still runs first; with no leg slot-locked the wiring is byte-identical; no new instruction or event kind (one Released per leg, unchanged)",
         },
         InstructionSpec {
             // AV-163: the program-level emergency circuit breaker —
@@ -150510,6 +150735,209 @@ mod release_many_tests {
             );
         }
     }
+    // ----- AV-606: fleet batch through the AV-116 slot timelock -----
+    // Fixture: funded escrows with a slot lock funded at a chosen
+    // slot, so each leg's unlock slot is fund_slot + lock.
+    fn slot_locked_escrow(taker: [u8; 32], amount: u64, fund_slot: u64, lock: u64) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, taker, amount, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(lock)
+            .unwrap();
+        e.fund_with_slot(ALICE, T0, fund_slot).unwrap();
+        e
+    }
+
+    #[test]
+    fn release_many_slot_gate_one_leg_locked_rejects_whole_batch() {
+        // Leg 1 is slot-locked (funded at 100_000, unlock at
+        // 101_000); legs 0 and 2 are unlocked. One slot before
+        // the unlock the whole batch is refused and every leg —
+        // including the unlocked ones — stays bit-identical.
+        let mut escrows = vec![
+            funded_escrow(BOB, 1_000_000),
+            slot_locked_escrow(CAROL, 600_000, 100_000, 1_000),
+            funded_escrow(BOB, 300_000),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL), leg(300_000, BOB)];
+        let early = StaticSlotClock::new(100_999);
+        assert_eq!(
+            Escrow::release_many_slot_gated(&mut escrows, ALICE, T0 + 10, &legs, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_eq!(escrows, before);
+        for e in &escrows {
+            assert_eq!(e.released_amount(), 0);
+            assert_eq!(e.state(), EscrowState::Funded);
+        }
+        // The same batch retries at the unlock slot and settles
+        // exactly like the plain batch.
+        let at = StaticSlotClock::new(101_000);
+        let detail =
+            Escrow::release_many_slot_gated(&mut escrows, ALICE, T0 + 20, &legs, None, &at)
+                .unwrap();
+        assert_eq!(detail, vec![(400_000, 0), (600_000, 0), (300_000, 0)]);
+        assert_eq!(escrows[0].state(), EscrowState::Funded);
+        assert_eq!(escrows[1].state(), EscrowState::Released);
+        assert_eq!(escrows[2].state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn release_many_slot_gate_each_leg_judged_on_its_own_fund_slot() {
+        // Two locked legs funded at different slots: leg 0
+        // unlocks at 100_500, leg 1 at 100_900. At leg 0's
+        // unlock slot the batch still refuses on leg 1 — there
+        // is no fleet-wide unlock.
+        let mut escrows = vec![
+            slot_locked_escrow(BOB, 1_000_000, 100_000, 500),
+            slot_locked_escrow(CAROL, 600_000, 100_400, 500),
+        ];
+        let before = escrows.clone();
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        let halfway = StaticSlotClock::new(100_500);
+        assert_eq!(
+            Escrow::release_many_slot_gated(&mut escrows, ALICE, T0 + 10, &legs, None, &halfway),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(escrows, before);
+        // Once the later leg unlocks, the batch settles.
+        let at = StaticSlotClock::new(100_900);
+        let detail =
+            Escrow::release_many_slot_gated(&mut escrows, ALICE, T0 + 20, &legs, None, &at)
+                .unwrap();
+        assert_eq!(detail, vec![(400_000, 0), (600_000, 0)]);
+    }
+
+    #[test]
+    fn release_many_slot_gate_ordering_vs_shape_and_authority() {
+        let mut escrows = vec![
+            funded_escrow(BOB, 1_000_000),
+            slot_locked_escrow(CAROL, 600_000, 100_000, 1_000),
+        ];
+        let before = escrows.clone();
+        let early = StaticSlotClock::new(100_999);
+        let at = StaticSlotClock::new(101_000);
+        // The shape check still runs first: a leg-count mismatch
+        // answers LegsCountMismatch even with a locked leg in
+        // the batch.
+        let short = vec![leg(400_000, BOB)];
+        assert_eq!(
+            Escrow::release_many_slot_gated(&mut escrows, ALICE, T0 + 10, &short, None, &early),
+            Err(EscrowError::LegsCountMismatch)
+        );
+        // Every leg's slot gate runs before any shadow release:
+        // a stranger authority on a still-locked batch answers
+        // TimelockNotReached, not Unauthorized.
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        assert_eq!(
+            Escrow::release_many_slot_gated(&mut escrows, CAROL, T0 + 10, &legs, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(escrows, before);
+        // Sanity: at the unlock slot the stranger surfaces with
+        // its own code — ordering, not masking.
+        assert_eq!(
+            Escrow::release_many_slot_gated(&mut escrows, CAROL, T0 + 10, &legs, None, &at),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(escrows, before);
+    }
+
+    #[test]
+    fn release_many_slot_gate_unconfigured_degenerates_and_empty_is_vacuous() {
+        // No leg slot-locked: the gated entry point is exactly
+        // release_many — even a slot-0 clock cannot block it.
+        let mut escrows = vec![funded_escrow(BOB, 1_000_000), funded_escrow(CAROL, 300_000)];
+        let legs = vec![leg(400_000, BOB), leg(300_000, CAROL)];
+        let zero = StaticSlotClock::new(0);
+        let detail =
+            Escrow::release_many_slot_gated(&mut escrows, ALICE, T0 + 10, &legs, None, &zero)
+                .unwrap();
+        assert_eq!(detail, vec![(400_000, 0), (300_000, 0)]);
+        // An empty batch is a vacuous no-op at any slot.
+        let mut none: Vec<Escrow> = Vec::new();
+        assert_eq!(
+            Escrow::release_many_slot_gated(&mut none, ALICE, T0 + 10, &[], None, &zero),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn release_many_slot_gate_indexed_mirror_emits_released_per_leg() {
+        let mut escrows = vec![
+            IndexedEscrow::wrap([0x01; 32], funded_escrow(BOB, 1_000_000)),
+            IndexedEscrow::wrap(
+                [0x02; 32],
+                slot_locked_escrow(CAROL, 600_000, 100_000, 1_000),
+            ),
+        ];
+        let legs = vec![leg(400_000, BOB), leg(600_000, CAROL)];
+        // Gate failure emits nothing on any leg.
+        let early = StaticSlotClock::new(100_999);
+        assert_eq!(
+            IndexedEscrow::release_many_slot_gated(
+                &mut escrows,
+                ALICE,
+                &legs,
+                None,
+                T0 + 10,
+                &early
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        for w in &escrows {
+            assert!(w.events().is_empty(), "gate failure emits nothing");
+            assert_eq!(w.inner().released_amount(), 0);
+        }
+        // Success emits one Released per leg, the same kind as
+        // the plain batch — no new event kind.
+        let at = StaticSlotClock::new(101_000);
+        let detail =
+            IndexedEscrow::release_many_slot_gated(&mut escrows, ALICE, &legs, None, T0 + 20, &at)
+                .unwrap();
+        assert_eq!(detail, vec![(400_000, 0), (600_000, 0)]);
+        for (i, w) in escrows.iter().enumerate() {
+            assert_eq!(w.events().len(), 1);
+            let ev = &w.events()[0];
+            assert_eq!(ev.kind, EscrowEventKind::Released);
+            assert_eq!(ev.amounts.payout, legs[i].amount);
+            assert_eq!(ev.amounts.fee, 0);
+        }
+        assert_eq!(escrows[0].events()[0].to, EscrowState::Funded);
+        assert_eq!(escrows[1].events()[0].to, EscrowState::Released);
+    }
+
+    #[test]
+    fn release_many_slot_gate_handler_specs_pinned() {
+        // AV-606: no new instruction — the existing release_many
+        // handler checks every leg's AV-116 slot timelock first,
+        // before the TWAP/price routing, at the clock sysvar
+        // slot; the unlocked wiring is byte-identical. (The
+        // Anchor handler itself needs a live Context, so the
+        // wiring contract is pinned here in the instruction
+        // spec, the AV-596 handler-test precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_many")
+            .expect("INSTRUCTIONS carries release_many");
+        assert_eq!(spec.method, "Escrow::release_many");
+        for phrase in [
+            "AV-606",
+            "release_many_slot_gated",
+            "TimelockNotReached",
+            "clock sysvar slot",
+            "slot timelock is checked first",
+            "LegsCountMismatch",
+            "byte-identical",
+            "Released",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
+    }
 }
 
 // ---------- AV-11: partial release with cumulative cap ----------
@@ -172314,6 +172742,197 @@ mod release_via_intent_tests {
         }
     }
 
+    // AV-606: gasless intent release through the AV-116 slot
+    // timelock. Fixture: the AV-123 funded escrow (1_000_000
+    // lockup) plus a 1_000-slot lock funded at SLOT0 (unlock at
+    // SLOT0 + 1_000) and 250 bps protocol fee, so a 400_000
+    // intent prices fee 10_000 / payout 390_000 exactly.
+    const SLOT_LOCK: u64 = 1_000;
+
+    fn slot_locked_funded() -> (Escrow, SigningKey) {
+        let key = initializer_key();
+        let mut e = Escrow::initialize(key.public_key(), BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(SLOT_LOCK)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund_with_slot(key.public_key(), T0, SLOT0).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, key)
+    }
+
+    #[test]
+    fn intent_slot_gate_locked_refuses_and_retries() {
+        let (mut e, key) = slot_locked_funded();
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // One slot before the unlock slot: the pre-signed intent
+        // cannot pay out around the slot lock.
+        let early = StaticSlotClock::new(SLOT0 + SLOT_LOCK - 1);
+        assert_eq!(
+            e.release_via_intent_slot_gated(&i, &sig, T0 + 10, SLOT0 + SLOT_LOCK - 1, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_eq!(e.last_intent_nonce(), 0, "gate failure consumes no nonce");
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same signed intent retries at the unlock slot.
+        let at = StaticSlotClock::new(SLOT0 + SLOT_LOCK);
+        let (payout, fee) = e
+            .release_via_intent_slot_gated(&i, &sig, T0 + 20, SLOT0 + SLOT_LOCK, None, &at)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_slot_gate_runs_before_signature_nonce_and_expiry() {
+        let (mut e, key) = slot_locked_funded();
+        let early = StaticSlotClock::new(SLOT0 + SLOT_LOCK - 1);
+        let at = StaticSlotClock::new(SLOT0 + SLOT_LOCK);
+        // Forged signature while still locked: the gate answers
+        // first, not InvalidReleaseIntent.
+        let i1 = intent(1, 400_000);
+        let mut bad = sign_release_intent(&key, &i1);
+        bad[0] ^= 0xFF;
+        assert_eq!(
+            e.release_via_intent_slot_gated(&i1, &bad, T0 + 10, SLOT0, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        // Consume nonce 1 at the unlock slot, then replay it
+        // while locked: the gate answers first, not
+        // IntentNonceReused.
+        let sig1 = sign_release_intent(&key, &i1);
+        e.release_via_intent_slot_gated(&i1, &sig1, T0 + 10, SLOT0 + SLOT_LOCK, None, &at)
+            .unwrap();
+        assert_eq!(
+            e.release_via_intent_slot_gated(&i1, &sig1, T0 + 10, SLOT0, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        // Expired intent while locked: the gate answers first,
+        // not IntentExpired.
+        let expired = ReleaseIntent::new(ESCROW_ID, 100_000, BOB, 2, SLOT0);
+        let sig2 = sign_release_intent(&key, &expired);
+        assert_eq!(
+            e.release_via_intent_slot_gated(&expired, &sig2, T0 + 10, SLOT0, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        // Sanity: at the unlock slot the same three faults
+        // surface with their own codes — the gate-first order
+        // above is ordering, not masking.
+        assert_eq!(
+            e.release_via_intent_slot_gated(
+                &intent(3, 100_000),
+                &bad,
+                T0 + 10,
+                SLOT0 + SLOT_LOCK,
+                None,
+                &at
+            ),
+            Err(EscrowError::InvalidReleaseIntent)
+        );
+        assert_eq!(
+            e.release_via_intent_slot_gated(&i1, &sig1, T0 + 10, SLOT0 + SLOT_LOCK, None, &at),
+            Err(EscrowError::IntentNonceReused)
+        );
+        assert_eq!(
+            e.release_via_intent_slot_gated(&expired, &sig2, T0 + 10, SLOT0 + SLOT_LOCK, None, &at),
+            Err(EscrowError::IntentExpired)
+        );
+        assert_eq!(e.last_intent_nonce(), 1);
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn intent_slot_gate_unconfigured_degenerates_to_plain() {
+        // No slot lock configured: the gated entry point is
+        // exactly release_via_intent (the predicate no-op) —
+        // even a slot-0 clock cannot block an unlocked escrow.
+        let (mut e, key) = funded();
+        assert_eq!(e.slot_timelock_slots(), 0);
+        let i = intent(1, 400_000);
+        let zero = StaticSlotClock::new(0);
+        let (payout, fee) = e
+            .release_via_intent_slot_gated(
+                &i,
+                &sign_release_intent(&key, &i),
+                T0 + 10,
+                SLOT0,
+                None,
+                &zero,
+            )
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_slot_gate_indexed_mirror_emits_release_via_intent() {
+        let (e, key) = slot_locked_funded();
+        let mut ix = IndexedEscrow::wrap(ESCROW_ID, e);
+        let i = intent(1, 400_000);
+        let sig = sign_release_intent(&key, &i);
+        // Gate failure emits nothing and consumes no nonce.
+        let early = StaticSlotClock::new(SLOT0 + SLOT_LOCK - 1);
+        assert_eq!(
+            ix.release_via_intent_slot_gated(&i, &sig, T0 + 10, SLOT0, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert_eq!(ix.inner().last_intent_nonce(), 0);
+        // Success emits ReleaseViaIntent, the same kind as the
+        // plain intent release — no new event kind.
+        let at = StaticSlotClock::new(SLOT0 + SLOT_LOCK);
+        let (payout, fee) = ix
+            .release_via_intent_slot_gated(&i, &sig, T0 + 10, SLOT0 + SLOT_LOCK, None, &at)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::ReleaseViaIntent);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 10_000);
+        assert_eq!(ix.inner().last_intent_nonce(), 1);
+    }
+
+    #[test]
+    fn intent_slot_gate_handler_specs_pinned() {
+        // AV-606: no new instruction — the existing
+        // release_via_intent handler checks the AV-116 slot
+        // timelock first, before the TWAP/price routing, at the
+        // clock sysvar slot; the unlocked wiring is
+        // byte-identical. (The Anchor handler itself needs a
+        // live Context, so the wiring contract is pinned here in
+        // the instruction spec, the AV-594 handler-test
+        // precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_via_intent")
+            .expect("INSTRUCTIONS carries release_via_intent");
+        assert_eq!(spec.method, "Escrow::release_via_intent");
+        for phrase in [
+            "AV-606",
+            "release_via_intent_slot_gated",
+            "TimelockNotReached",
+            "clock sysvar slot",
+            "slot timelock is checked first",
+            "not consumed",
+            "byte-identical",
+            "ReleaseViaIntent",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
+    }
+
     // AV-597: gasless intent release through the AV-128 TWAP
     // gate. Fixture: the AV-123 funded escrow (1_000_000 lockup)
     // plus the AV-128 floor TWAP gate (100-slot window, target
@@ -180632,6 +181251,169 @@ mod dual_control_tests {
             "read_oracle_quote",
             "fails closed",
             "price gate runs first",
+            "stays live",
+            "byte-identical",
+            "DualControlConfirmed",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping must mention {phrase}"
+            );
+        }
+    }
+
+    // ----- AV-606: confirm through the AV-116 slot timelock -----
+    // Fixture: the AV-130 funded dual-control escrow (1_000_000
+    // lockup) plus a 1_000-slot lock funded at FUND_SLOT (unlock
+    // at FUND_SLOT + 1_000) and 250 bps protocol fee, so a
+    // declared 400_000 prices fee 10_000 / payout 390_000
+    // exactly.
+    const SLOT_LOCK: u64 = 1_000;
+    const FUND_SLOT: u64 = 100_000;
+
+    fn slot_locked_declared() -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_dual_control(CHECKER)
+            .unwrap()
+            .with_slot_timelock(SLOT_LOCK)
+            .unwrap()
+            .with_protocol_fee(250)
+            .unwrap();
+        e.fund_with_slot(ALICE, EXPIRES_AT - 3_600, FUND_SLOT)
+            .unwrap();
+        e.initiate_release(ALICE, NOW, 400_000, None, BOB, TTL)
+            .unwrap();
+        e
+    }
+
+    #[test]
+    fn confirm_slot_gate_locked_refuses_and_retries() {
+        let mut e = slot_locked_declared();
+        // One slot before the unlock slot: the checker leg
+        // cannot settle around the slot lock.
+        let early = StaticSlotClock::new(FUND_SLOT + SLOT_LOCK - 1);
+        assert_eq!(
+            e.confirm_release_slot_gated(CHECKER, NOW + 100, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        // The declaration stays live and nothing moved.
+        assert!(e.dual_control_intent().is_some());
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // The same declaration retries at the unlock slot.
+        let at = StaticSlotClock::new(FUND_SLOT + SLOT_LOCK);
+        let (payout, fee) = e
+            .confirm_release_slot_gated(CHECKER, NOW + 200, &at)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_slot_gate_runs_before_checker_and_freshness() {
+        let mut e = slot_locked_declared();
+        let early = StaticSlotClock::new(FUND_SLOT + SLOT_LOCK - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + SLOT_LOCK);
+        // Wrong checker while still locked: the gate answers
+        // first, not Unauthorized.
+        assert_eq!(
+            e.confirm_release_slot_gated(MALLORY, NOW + 100, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        // Expired declaration while locked: the gate answers
+        // first, not DualControlExpired — and, unlike the
+        // freshness failure, the declaration is NOT cleared.
+        assert_eq!(
+            e.confirm_release_slot_gated(CHECKER, NOW + TTL, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(e.dual_control_intent().is_some());
+        assert_eq!(e.released_amount(), 0);
+        // Sanity: at the unlock slot the same two faults surface
+        // with their own codes — the gate-first order above is
+        // ordering, not masking.
+        assert_eq!(
+            e.confirm_release_slot_gated(MALLORY, NOW + 100, &at),
+            Err(EscrowError::Unauthorized)
+        );
+        assert!(e.dual_control_intent().is_some());
+        assert_eq!(
+            e.confirm_release_slot_gated(CHECKER, NOW + TTL, &at),
+            Err(EscrowError::DualControlExpired)
+        );
+        assert_eq!(e.dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_slot_gate_unconfigured_degenerates_to_plain() {
+        // No slot lock configured: the gated entry point is
+        // exactly confirm_release (the predicate no-op) — even
+        // a slot-0 clock cannot block an unlocked escrow.
+        let mut e = declared(400_000, NOW);
+        assert_eq!(e.slot_timelock_slots(), 0);
+        let zero = StaticSlotClock::new(0);
+        let (payout, fee) = e
+            .confirm_release_slot_gated(CHECKER, NOW + 100, &zero)
+            .unwrap();
+        assert_eq!((payout, fee), (400_000, 0));
+        assert_eq!(e.released_amount(), 400_000);
+        assert_eq!(e.dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_slot_gate_indexed_mirror_emits_dual_control_confirmed() {
+        use crate::events::IndexedEscrow;
+        let mut ix = IndexedEscrow::wrap([0xE0; 32], slot_locked_declared());
+        // Gate failure emits nothing and leaves the declaration
+        // live.
+        let early = StaticSlotClock::new(FUND_SLOT + SLOT_LOCK - 1);
+        assert_eq!(
+            ix.confirm_release_slot_gated(CHECKER, NOW + 100, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        assert!(ix.inner().dual_control_intent().is_some());
+        // Success emits DualControlConfirmed, the same kind as
+        // the plain confirm — no new event kind.
+        let at = StaticSlotClock::new(FUND_SLOT + SLOT_LOCK);
+        let (payout, fee) = ix
+            .confirm_release_slot_gated(CHECKER, NOW + 100, &at)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::DualControlConfirmed);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 400_000);
+        assert_eq!(ev.amounts.fee, 10_000);
+        assert_eq!(ix.inner().dual_control_intent(), None);
+    }
+
+    #[test]
+    fn confirm_slot_gate_handler_specs_pinned() {
+        // AV-606: no new instruction — the existing
+        // confirm_release handler checks the AV-116 slot
+        // timelock first, before the TWAP/price routing, at the
+        // clock sysvar slot; the unlocked wiring is
+        // byte-identical. (The Anchor handler itself needs a
+        // live Context, so the wiring contract is pinned here in
+        // the instruction spec, the AV-595 handler-test
+        // precedent.)
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "confirm_release")
+            .expect("INSTRUCTIONS carries confirm_release");
+        assert_eq!(spec.method, "Escrow::confirm_release");
+        for phrase in [
+            "AV-606",
+            "confirm_release_slot_gated",
+            "TimelockNotReached",
+            "clock sysvar slot",
+            "slot timelock is checked first",
             "stays live",
             "byte-identical",
             "DualControlConfirmed",

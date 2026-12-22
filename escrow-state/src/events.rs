@@ -1271,7 +1271,10 @@
 //! `with_appeal_bond` builder, and `expire_appeal`; every earlier
 //! field offset stays stable. The crate stays dependency-free.
 
-use crate::{Escrow, EscrowError, EscrowState, MilestonePlan, PriceFeed, QuorumPolicy, ReleaseLeg, SplitConfig, Tier, VestingCurve, VestingSchedule};
+use crate::{
+    Escrow, EscrowError, EscrowState, MilestonePlan, PriceFeed, QuorumPolicy, ReleaseLeg,
+    SlotClock, SplitConfig, Tier, VestingCurve, VestingSchedule,
+};
 use crate::{AppealOutcome, BasketSettlement, OverrideValue, TemplatePreset};
 use crate::cpi::CpiError;
 use crate::cpi_call::{CpiInvocation, CpiReceipt};
@@ -6314,6 +6317,69 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release through a signed Ed25519 intent through the
+    /// AV-116 slot-based relative timelock (mirrors
+    /// [`Escrow::release_via_intent_slot_gated`], AV-606). Emits
+    /// [`EscrowEventKind::ReleaseViaIntent`] exactly like
+    /// [`IndexedEscrow::release_via_intent`] — the gate is a
+    /// check, not a lifecycle move, so no new event kind. A
+    /// gate failure (still locked) emits nothing, moves
+    /// nothing, and does not advance `last_intent_nonce`, so
+    /// the same signed intent retries once the unlock slot
+    /// arrives. `at` doubles as the state machine's `now` and
+    /// the event timestamp; `slot` is the current Solana slot
+    /// for the intent expiry gate (the clock sysvar on-chain,
+    /// never an instruction param) and `clock` is the slot
+    /// source the timelock is judged against.
+    ///
+    /// [`Escrow::release_via_intent_slot_gated`]: crate::Escrow::release_via_intent_slot_gated
+    pub fn release_via_intent_slot_gated(
+        &mut self,
+        intent: &ReleaseIntent,
+        signature: &[u8; 64],
+        at: u64,
+        slot: u64,
+        mint: Option<[u8; 32]>,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The slot gate itself runs before the
+        // signature / nonce / expiry checks and the reentrancy
+        // guard (see `Escrow::release_via_intent_slot_gated`); a
+        // gate failure is not a reentrant entry and emits nothing.
+        // AV-133: scheduled auto-recovery before the transition
+        // (the inner method repeats the check idempotently; a
+        // gate failure restores it, so nothing is written).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_via_intent_slot_gated(intent, signature, at, slot, mint, clock);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        let initializer = self.inner.initializer();
+        self.push_event(
+            EscrowEventKind::ReleaseViaIntent,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(intent.amount, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(initializer),
+        );
+        Ok((payout, fee))
+    }
+
     /// Revoke outstanding gasless-release intents (mirrors
     /// [`Escrow::revoke_release_intents`]). Emits
     /// `ReleaseIntentsRevoked` only when the watermark actually
@@ -6621,6 +6687,68 @@ impl IndexedEscrow {
         let pause_state = self.inner.state();
         let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
         let result = self.inner.confirm_release_twap_gated(checker, at, now_slot, feed);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::DualControlConfirmed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(intent_amount.unwrap_or(0), fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(checker),
+        );
+        Ok((payout, fee))
+    }
+
+    /// Approve the live dual-control declaration through the
+    /// AV-116 slot-based relative timelock (mirrors
+    /// [`Escrow::confirm_release_slot_gated`], AV-606). Emits
+    /// [`EscrowEventKind::DualControlConfirmed`] exactly like
+    /// [`IndexedEscrow::confirm_release`] — the gate is a
+    /// check, not a lifecycle move, so no new event kind. A
+    /// gate failure (still locked) emits nothing, moves
+    /// nothing, and leaves the declaration live, so the checker
+    /// retries the same declaration once the unlock slot
+    /// arrives (unlike an expired declaration, which the plain
+    /// confirm clears). `at` doubles as the state machine's
+    /// `now` and the event timestamp; `clock` is the slot
+    /// source the timelock is judged against (the clock sysvar
+    /// on-chain, never an instruction param).
+    ///
+    /// [`Escrow::confirm_release_slot_gated`]: crate::Escrow::confirm_release_slot_gated
+    pub fn confirm_release_slot_gated(
+        &mut self,
+        checker: [u8; 32],
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The slot gate itself runs before the
+        // dual-control / checker / freshness checks and the
+        // reentrancy guard (see
+        // `Escrow::confirm_release_slot_gated`); a gate failure
+        // is not a reentrant entry and emits nothing. AV-133:
+        // scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently; a gate
+        // failure restores it, so nothing is written).
+        let intent_amount = self
+            .inner
+            .dual_control_intent()
+            .map(|intent| intent.amount);
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.confirm_release_slot_gated(checker, at, clock);
         let (payout, fee) = match result {
             Ok(v) => v,
             Err(e) => {
@@ -9452,6 +9580,80 @@ impl IndexedEscrow {
         for (w, leg) in escrows.iter().zip(legs.iter()) {
             w.inner.require_twap_gate(feed, at, now_slot)?;
             w.inner.require_price_gate(feed, at)?;
+            let mut shadow = w.inner;
+            shadow.release(authority, at, leg.amount, mint, leg.payout_to)?;
+        }
+        // Phase 2: real execution through the per-leg `release`
+        // wrapper, with the defensive whole-batch snapshot — a
+        // phase-2 failure restores every wrapper bit-identically
+        // and emits nothing.
+        let snapshot: Vec<IndexedEscrow> = escrows.to_vec();
+        let mut out = Vec::with_capacity(legs.len());
+        for i in 0..escrows.len() {
+            match escrows[i].release(authority, legs[i].amount, mint, legs[i].payout_to, at) {
+                Ok(detail) => out.push(detail),
+                Err(e) => {
+                    escrows.clone_from_slice(&snapshot);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically release N escrows through the AV-116
+    /// slot-based relative timelock (mirrors
+    /// [`Escrow::release_many_slot_gated`], AV-606). Emits
+    /// exactly one [`EscrowEventKind::Released`] per successful
+    /// leg, in leg order, exactly like
+    /// [`IndexedEscrow::release_many`] — the gate is a check,
+    /// not a lifecycle move, so no new event kind. One `clock`
+    /// serves the whole batch, judged leg by leg against each
+    /// leg's own unlock slot (an ungated leg is a no-op); `at`
+    /// doubles as the state machine's `now` and the event
+    /// timestamp.
+    ///
+    /// Two-phase like the inner call: every leg's slot gate is
+    /// evaluated first, in leg order, before any leg's shadow
+    /// `release` on the inner state machine — so any leg's
+    /// gate failure (still locked) rejects the whole batch
+    /// before any wrapper is touched: nothing settles, nothing
+    /// is emitted, every escrow stays bit-identical, and the
+    /// same batch retries once every leg's unlock slot
+    /// arrives. Phase 2 settles the real wrappers leg by leg
+    /// through the per-leg `release` wrapper, with the pre-call
+    /// snapshot restoring inner state, event streams, and seq
+    /// counters on the pure-model-unreachable failure path.
+    /// `legs.len() != escrows.len()` is
+    /// [`EscrowError::LegsCountMismatch`] (code 208), checked
+    /// before any leg — or any gate — is touched.
+    ///
+    /// [`Escrow::release_many_slot_gated`]: crate::Escrow::release_many_slot_gated
+    pub fn release_many_slot_gated(
+        escrows: &mut [IndexedEscrow],
+        authority: [u8; 32],
+        legs: &[ReleaseLeg],
+        mint: Option<[u8; 32]>,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<Vec<(u64, u64)>, EscrowError> {
+        // Caller-shape bug — fail closed before any leg is touched.
+        if legs.len() != escrows.len() {
+            return Err(EscrowError::LegsCountMismatch);
+        }
+        // AV-606: every leg's slot gate first, in leg order,
+        // before any shadow release — a leg with no slot lock
+        // configured is a no-op. No wrapper (and no event
+        // stream) is touched until every gate passes.
+        let slot = clock.slot();
+        for w in escrows.iter() {
+            if !w.inner.is_slot_unlock_eligible(slot) {
+                return Err(EscrowError::TimelockNotReached);
+            }
+        }
+        // Phase 1: dry-run shadow validation on the inner state
+        // machines, unchanged from `release_many`.
+        for (w, leg) in escrows.iter().zip(legs.iter()) {
             let mut shadow = w.inner;
             shadow.release(authority, at, leg.amount, mint, leg.payout_to)?;
         }
