@@ -5209,9 +5209,34 @@ pub mod escrow_vault {
     /// gate is a check inside this handler, not a lifecycle
     /// move, so the IDL instruction count and the event kinds
     /// are unchanged.
+    /// AV-609: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and before the
+    /// taker/yield gates — `is_slot_unlock_eligible` at the
+    /// clock sysvar slot (never an instruction param, so the
+    /// taker cannot fast-forward the lock), mirroring
+    /// `Escrow::claim_interest_slot_gated`. A still-locked
+    /// vault fails with `TimelockNotReached` (code 118), the
+    /// accrued interest is neither settled nor taken, and the
+    /// same harvest retries once the unlock slot
+    /// (`fund_slot + slot_timelock_slots`) arrives, so the
+    /// taker can no longer harvest the yield before the unlock
+    /// slot while the plain `claim` routing is slot-blocked.
+    /// The slot check composes with either market gate (slot
+    /// first, then twap > price > plain), and with no slot
+    /// lock configured the wiring is byte-identical. No new
+    /// instruction or event kind.
     pub fn claim_interest(ctx: Context<ClaimInterest>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-609: the AV-116 slot timelock gates the harvest on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing, so the gates compose and the
+        // taker cannot harvest the yield before the unlock
+        // slot; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-592: route through the TWAP gate when one is
         // configured — the gate oracle account is the first
         // remaining account, read with the same
@@ -5327,6 +5352,24 @@ pub mod escrow_vault {
     /// oracle account expected or read. No new instruction:
     /// the IDL instruction count and the `Claimed` event kind
     /// are unchanged.
+    /// AV-609: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing, before the AV-525 rate
+    /// gate (so the attestation is not consumed), and before
+    /// the taker/yield gates — `is_slot_unlock_eligible` at
+    /// the clock sysvar slot (never an instruction param, so
+    /// the taker cannot fast-forward the lock), mirroring
+    /// `Escrow::claim_interest_with_settlement_rate_slot_gated`.
+    /// A still-locked vault fails with `TimelockNotReached`
+    /// (code 118), the accrued interest is neither settled nor
+    /// taken, and the same harvest retries under the same
+    /// quote once the unlock slot (`fund_slot +
+    /// slot_timelock_slots`) arrives, so the taker can no
+    /// longer harvest the yield before the unlock slot by
+    /// switching denomination to this settlement leg. The slot
+    /// check composes with either market gate (slot first,
+    /// then twap > price > plain), and with no slot lock
+    /// configured the wiring is byte-identical. No new
+    /// instruction or event kind.
     pub fn claim_interest_with_settlement_rate(
         ctx: Context<ClaimInterestWithSettlementRate>,
         settle_mint: Pubkey,
@@ -5339,6 +5382,18 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-609: the AV-116 slot timelock gates the harvest on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing and before the attestation is even
+        // assembled (let alone verified), so the gates compose,
+        // the taker cannot harvest the yield before the unlock
+        // slot by switching denomination to this settlement
+        // leg, and a gate failure does not consume the
+        // attestation; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-531: the attestation's six fields ride as discrete
         // instruction params (the release_with_credential precedent:
         // SettlementRateAttestation carries no AnchorSerialize
