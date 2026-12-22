@@ -15655,6 +15655,84 @@ impl IndexedEscrow {
     }
 
     /// Pull one claimant's share of the locked funds in the
+    /// settlement mint at a dual-signed rate, through the AV-116
+    /// slot-based relative timelock (mirrors
+    /// [`Escrow::claim_share_with_settlement_rate_slot_gated`], AV-608). Emits `ShareClaimed`
+    /// with the settle-unit leg gross exactly like
+    /// [`IndexedEscrow::claim_share_with_settlement_rate`]; the last unclaimed leg
+    /// takes the whole remainder, so the final pull moves the
+    /// escrow `Funded` -> `Released`. A gate failure (still
+    /// locked) emits nothing, consumes nothing (the claimed
+    /// bitmask does not flip) and does not
+    /// consume the attestation. `at` is both the
+    /// event timestamp and the state machine's `now`;
+    /// `clock` is the slot source the timelock is judged
+    /// against (the clock sysvar on-chain, never an
+    /// instruction param).
+    ///
+    /// [`Escrow::claim_share_with_settlement_rate_slot_gated`]: super::Escrow::claim_share_with_settlement_rate_slot_gated
+    pub fn claim_share_with_settlement_rate_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        claimant: [u8; 32],
+        now: u64,
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The slot gate itself runs before
+        // the rate gate and the roster settlement (see
+        // `Escrow::claim_share_with_settlement_rate_slot_gated`); a gate failure is not a
+        // reentrant entry and emits nothing.
+        // AV-133: scheduled auto-recovery before the transition
+        // (the inner method repeats the check idempotently; a
+        // gate failure restores it, so nothing is written).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.claim_share_with_settlement_rate_slot_gated(
+            authority,
+            claimant,
+            at,
+            attestation,
+            clock,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit leg gross rides the `ShareClaimed`
+        // event exactly like the plain settled roster pull's.
+        // It saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a
+        // pathological rate (see `SettlementRate::convert`), so
+        // the event gross saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::ShareClaimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross pulled amount — in
+        // settle units here, like the event above (the
+        // funded-unit gross is recorded in `released`).
+        self.stamp_memo(MemoTransition::Claim, gross);
+        Ok(settled)
+    }
+
+    /// Pull one claimant's share of the locked funds in the
     /// settlement mint at a live on-chain oracle rate (mirrors
     /// [`Escrow::claim_share_with_settlement_rate_oracle`], AV-535
     /// — the program side of the oracle-rated settled roster
@@ -15852,6 +15930,81 @@ impl IndexedEscrow {
             .inner
             .claim_share_with_settlement_rate_oracle_twap_gated(
                 authority, claimant, at, now_slot, rate, feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit leg gross rides the `ShareClaimed`
+        // event exactly like the plain settled roster pull's.
+        // It saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a
+        // pathological rate (see `SettlementRate::convert`), so
+        // the event gross saturates with it.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::ShareClaimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross pulled amount — in
+        // settle units here, like the event above (the
+        // funded-unit gross is recorded in `released`).
+        self.stamp_memo(MemoTransition::Claim, gross);
+        Ok(settled)
+    }
+
+    /// Pull one claimant's share of the locked funds in the
+    /// settlement mint at a live on-chain oracle rate, through the AV-116
+    /// slot-based relative timelock (mirrors
+    /// [`Escrow::claim_share_with_settlement_rate_oracle_slot_gated`], AV-608). Emits `ShareClaimed`
+    /// with the settle-unit leg gross exactly like
+    /// [`IndexedEscrow::claim_share_with_settlement_rate_oracle`]; the last unclaimed leg
+    /// takes the whole remainder, so the final pull moves the
+    /// escrow `Funded` -> `Released`. A gate failure (still
+    /// locked) emits nothing, consumes nothing (the claimed
+    /// bitmask does not flip). `at` is both the
+    /// event timestamp and the state machine's `now`;
+    /// `clock` is the slot source the timelock is judged
+    /// against (the clock sysvar on-chain, never an
+    /// instruction param).
+    ///
+    /// [`Escrow::claim_share_with_settlement_rate_oracle_slot_gated`]: super::Escrow::claim_share_with_settlement_rate_oracle_slot_gated
+    pub fn claim_share_with_settlement_rate_oracle_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        claimant: [u8; 32],
+        now: u64,
+        rate: crate::SettlementRate,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`. The slot gate itself runs before
+        // the rate gate and the roster settlement (see
+        // `Escrow::claim_share_with_settlement_rate_oracle_slot_gated`); a gate failure is not a
+        // reentrant entry and emits nothing.
+        // AV-133: scheduled auto-recovery before the transition
+        // (the inner method repeats the check idempotently; a
+        // gate failure restores it, so nothing is written).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .claim_share_with_settlement_rate_oracle_slot_gated(
+                authority, claimant, at, rate, clock,
             );
         let settled = match result {
             Ok(v) => v,

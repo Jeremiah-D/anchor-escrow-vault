@@ -4389,10 +4389,34 @@ pub mod escrow_vault {
     /// inside this handler, not a lifecycle move, so the IDL
     /// instruction count and the `ShareClaimed` event kind are
     /// unchanged.
+    /// AV-608: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and before the
+    /// roster/bitmask settlement — `is_slot_unlock_eligible` at the clock sysvar slot
+    /// (never an instruction param, so the claimant cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::claim_share_slot_gated`. A still-locked
+    /// vault fails with `TimelockNotReached` (code 118), no
+    /// claimed bit flips, and the same pull retries once the
+    /// unlock slot (`fund_slot + slot_timelock_slots`)
+    /// arrives, so a roster member can no longer pull their
+    /// share before the unlock slot while the plain `claim`
+    /// routing is slot-blocked. The slot check composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain), and with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn claim_share(ctx: Context<ClaimShare>, claimant: [u8; 32]) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-608: the AV-116 slot timelock gates the pull on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing, so the gates compose and a
+        // roster member cannot pull a share before the unlock
+        // slot; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-591: route through the TWAP gate when one is
         // configured — the gate oracle account is the first
         // remaining account, read with the same
@@ -4538,6 +4562,22 @@ pub mod escrow_vault {
     /// no oracle account expected or read. No new instruction:
     /// the IDL instruction count and the `ShareClaimed` event
     /// kind are unchanged.
+    /// AV-608: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing, before the AV-525 rate
+    /// gate (so the attestation is not consumed), and before
+    /// the roster/bitmask settlement — `is_slot_unlock_eligible` at the clock sysvar slot
+    /// (never an instruction param, so the claimant cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::claim_share_with_settlement_rate_slot_gated`. A still-locked
+    /// vault fails with `TimelockNotReached` (code 118), no
+    /// claimed bit flips, and the same pull retries once the
+    /// unlock slot (`fund_slot + slot_timelock_slots`)
+    /// arrives, so a roster member can no longer pull their
+    /// share before the unlock slot while the plain `claim`
+    /// routing is slot-blocked. The slot check composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain), and with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn claim_share_with_settlement_rate(
         ctx: Context<ClaimShareWithSettlementRate>,
         claimant: [u8; 32],
@@ -4551,6 +4591,18 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-608: the AV-116 slot timelock gates the pull on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing and before the attestation is even
+        // assembled (let alone verified), so the gates compose,
+        // a roster member cannot pull a share before the unlock
+        // slot by switching denomination to this settlement
+        // leg, and a gate failure does not consume the
+        // attestation; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-532: the attestation's six fields ride as discrete
         // instruction params (the release_with_credential precedent:
         // SettlementRateAttestation carries no AnchorSerialize
@@ -4737,6 +4789,25 @@ pub mod escrow_vault {
     /// `remaining_accounts[0]`. No new instruction: the IDL
     /// instruction count and the `ShareClaimed` event kind are
     /// unchanged.
+    /// AV-608: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing, before the gate-oracle
+    /// reads and the rate decode (the rate oracle stays at
+    /// `remaining_accounts[0]` and the gate oracle at
+    /// `remaining_accounts[1]`, so the account positions
+    /// never shift), and before the roster/bitmask
+    /// settlement — `is_slot_unlock_eligible` at the clock sysvar slot
+    /// (never an instruction param, so the claimant cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::claim_share_with_settlement_rate_oracle_slot_gated`. A still-locked
+    /// vault fails with `TimelockNotReached` (code 118), no
+    /// claimed bit flips, and the same pull retries once the
+    /// unlock slot (`fund_slot + slot_timelock_slots`)
+    /// arrives, so a roster member can no longer pull their
+    /// share before the unlock slot while the plain `claim`
+    /// routing is slot-blocked. The slot check composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain), and with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn claim_share_with_settlement_rate_oracle(
         ctx: Context<ClaimShareWithSettlementRateOracle>,
         claimant: [u8; 32],
@@ -4744,6 +4815,21 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-608: the AV-116 slot timelock gates the pull on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing, the gate-oracle reads, and the
+        // rate decode — the rate oracle stays at
+        // `remaining_accounts[0]` and the gate oracle at
+        // `remaining_accounts[1]`, so the account positions
+        // never shift — so the gates compose and a roster
+        // member cannot pull a share before the unlock slot by
+        // switching denomination to this oracle-rated
+        // settlement leg, which needs no attestation at all; a
+        // no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-591: when a TWAP gate is configured, read the gate
         // history + quote first — the gate oracle account is the
         // SECOND remaining account, fed as the
