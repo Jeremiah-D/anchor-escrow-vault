@@ -6491,10 +6491,38 @@ pub mod escrow_vault {
     /// read. No new instruction: the gate is a check inside this
     /// handler, not a lifecycle move, so the IDL instruction
     /// count and the `DeadmanClaimed` event kind are unchanged.
+    /// AV-610: the AV-116 slot timelock is checked first, before
+    /// the TWAP/price routing and before the dead-man's gates —
+    /// `is_slot_unlock_eligible` at the clock sysvar slot (never
+    /// an instruction param, so the heir cannot fast-forward the
+    /// lock), mirroring `Escrow::claim_deadman_slot_gated`. A
+    /// still-locked vault fails with `TimelockNotReached` (code
+    /// 118), spending neither the eligibility nor the unsettled
+    /// interest claim, and the same reclaim retries once the
+    /// unlock slot (`fund_slot + slot_timelock_slots`) arrives,
+    /// so the heir can no longer pull the entire remainder
+    /// before the unlock slot once the inactivity window lapses
+    /// while the plain `claim` routing is slot-blocked. The slot
+    /// check composes with either market gate (slot first, then
+    /// twap > price > plain), and with no slot lock configured
+    /// the wiring is byte-identical. No new instruction or event
+    /// kind.
     pub fn claim_deadman(ctx: Context<ClaimDeadman>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-610: the AV-116 slot timelock gates the reclaim on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing, so the gates compose and the heir
+        // cannot pull the entire remainder before the unlock
+        // slot once the inactivity window lapses; a gate failure
+        // spends neither the eligibility nor the unsettled
+        // interest claim; a no-op when no slot lock is
+        // configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-593: route through the TWAP gate when one is
         // configured — the gate oracle account is the first
         // remaining account, read with the same
@@ -6628,6 +6656,25 @@ pub mod escrow_vault {
     /// wiring byte-identical to before — no oracle account
     /// expected or read. No new instruction: the IDL instruction
     /// count and the `DeadmanClaimed` event kind are unchanged.
+    /// AV-610: the AV-116 slot timelock is checked first, before
+    /// the TWAP/price routing, before the attestation is
+    /// assembled or verified, and before the dead-man's gates
+    /// and the rate gate — `is_slot_unlock_eligible` at the
+    /// clock sysvar slot (never an instruction param, so the
+    /// heir cannot fast-forward the lock), mirroring
+    /// `Escrow::claim_deadman_with_settlement_rate_slot_gated`. A
+    /// still-locked vault fails with `TimelockNotReached` (code
+    /// 118), the attestation is not consumed and neither the
+    /// eligibility nor the unsettled interest claim is spent,
+    /// and the same reclaim retries under the same quote once
+    /// the unlock slot (`fund_slot + slot_timelock_slots`)
+    /// arrives, so the heir can no longer pull the entire
+    /// remainder before the unlock slot by switching
+    /// denomination to this settlement leg. The slot check
+    /// composes with either market gate (slot first, then twap >
+    /// price > plain), and with no slot lock configured the
+    /// wiring is byte-identical. No new instruction or event
+    /// kind.
     pub fn claim_deadman_with_settlement_rate(
         ctx: Context<ClaimDeadmanWithSettlementRate>,
         settle_mint: Pubkey,
@@ -6640,6 +6687,19 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-610: the AV-116 slot timelock gates the reclaim on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing and before the attestation is even
+        // assembled (let alone verified), so the gates compose,
+        // the heir cannot pull the entire remainder before the
+        // unlock slot by switching denomination to this
+        // settlement leg, and a gate failure does not consume the
+        // attestation or spend the eligibility; a no-op when no
+        // slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-530: the attestation's six fields ride as discrete
         // instruction params (the release_with_credential precedent:
         // SettlementRateAttestation carries no AnchorSerialize
@@ -6817,12 +6877,48 @@ pub mod escrow_vault {
     /// only the rate oracle at `remaining_accounts[0]`. No new
     /// instruction: the IDL instruction count and the
     /// `DeadmanClaimed` event kind are unchanged.
+    /// AV-610: the AV-116 slot timelock is checked first, before
+    /// the TWAP/price routing, before the gate-oracle reads and
+    /// the rate decode (the rate oracle stays at
+    /// `remaining_accounts[0]`, the gate oracle at
+    /// `remaining_accounts[1]`, so the account positions never
+    /// shift), and before the dead-man's gates and the rate gate
+    /// — `is_slot_unlock_eligible` at the clock sysvar slot
+    /// (never an instruction param, so the heir cannot
+    /// fast-forward the lock), mirroring
+    /// `Escrow::claim_deadman_with_settlement_rate_oracle_slot_gated`.
+    /// A still-locked vault fails with `TimelockNotReached`
+    /// (code 118), spending neither the eligibility nor the
+    /// unsettled interest claim, and the same reclaim retries
+    /// once the unlock slot (`fund_slot + slot_timelock_slots`)
+    /// arrives, so the heir can no longer pull the entire
+    /// remainder before the unlock slot by switching
+    /// denomination to this oracle-rated settlement leg, which
+    /// needs no attestation at all. The slot check composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain), and with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn claim_deadman_with_settlement_rate_oracle(
         ctx: Context<ClaimDeadmanWithSettlementRateOracle>,
     ) -> Result<(u64, u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-610: the AV-116 slot timelock gates the reclaim on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `claim`. Evaluated first, before the
+        // TWAP/price routing, the gate-oracle reads, and the rate
+        // decode, so the gates compose, the heir cannot pull the
+        // entire remainder before the unlock slot by switching
+        // denomination to this oracle-rated settlement leg, and a
+        // gate failure spends neither the eligibility nor the
+        // unsettled interest claim; the rate oracle stays at
+        // `remaining_accounts[0]` and the gate oracle at
+        // `remaining_accounts[1]`, so the account positions never
+        // shift; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-593: when a TWAP gate is configured, read the gate
         // history + quote first — the gate oracle account is the
         // SECOND remaining account, fed as the
