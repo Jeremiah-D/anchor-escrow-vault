@@ -19900,6 +19900,17 @@ pub mod escrow_vault {
     /// are checks inside this handler, not lifecycle moves, so
     /// the IDL instruction count and the `BasketReleased`
     /// event kind are unchanged.
+    /// AV-614: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and the basket-member
+    /// validation (slot first, then twap > price > plain),
+    /// mirroring `Escrow::release_basket_slot_gated` — a
+    /// still-locked escrow is `TimelockNotReached` even when
+    /// the escrow is paused, the caller is unauthorized, or
+    /// the mint is outside the leg table, and settles no
+    /// leg, so the same leg retries at the unlock slot. The
+    /// gate oracle stays at `remaining_accounts[0]` on the
+    /// gated wiring; with no slot lock configured the wiring
+    /// is byte-identical. No new instruction or event kind.
     pub fn release_basket(ctx: Context<ReleaseBasket>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -19907,6 +19918,18 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-614: the AV-116 slot timelock gates the per-leg
+        // basket payout on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`.
+        // Evaluated first, before the TWAP/price routing and
+        // the basket-member validation, so the gates compose
+        // and the authority cannot pay out multi-mint assets
+        // leg by leg before the unlock slot by taking basket
+        // shape; account positions never shift; a no-op when
+        // no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-585: route through the TWAP gate when one is
         // configured — the gate oracle account is the first
         // remaining account, read with the same
@@ -20146,6 +20169,17 @@ pub mod escrow_vault {
     /// instruction: the gates are checks inside this handler,
     /// not lifecycle moves, so the IDL instruction count and
     /// the `BasketReleased` event kind are unchanged.
+    /// AV-614: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and the basket-member
+    /// validation (slot first, then twap > price > plain),
+    /// mirroring `Escrow::release_basket_all_slot_gated` — a
+    /// still-locked escrow is `TimelockNotReached` even when
+    /// the escrow is paused, the caller is unauthorized, or
+    /// `payout_to` is not allowlisted, and settles no leg,
+    /// so the whole table retries at the unlock slot. The
+    /// gate oracle stays at `remaining_accounts[0]` on the
+    /// gated wiring; with no slot lock configured the wiring
+    /// is byte-identical. No new instruction or event kind.
     pub fn release_basket_all(
         ctx: Context<ReleaseBasketAll>,
         payout_to: Pubkey,
@@ -20156,6 +20190,18 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-614: the AV-116 slot timelock gates the atomic
+        // all-legs basket payout on the clock sysvar's slot —
+        // never an instruction param, same rule as `release`.
+        // Evaluated first, before the TWAP/price routing and
+        // the basket-member validation, so the gates compose
+        // and the authority cannot settle its whole multi-mint
+        // table in one transition before the unlock slot by
+        // taking basket shape; account positions never shift;
+        // a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-585: route through the TWAP gate when one is
         // configured — the gate oracle account is the first
         // remaining account, read with the same

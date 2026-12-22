@@ -51868,7 +51868,7 @@ pub(crate) mod anchor_idl_tests {
             name: "release_basket",
             params: &[],
             method: "Escrow::release_basket",
-            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); mint <- the leg's SPL token account mint (accounts.vault_token_account — the real build reads the token account's mint; a mint outside the leg table is InvalidBasket, code 152 — there is no single bound mint on a basket escrow, and None never matches a leg); the check order mirrors `release`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> leg lookup -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on the leg's gross remainder (u128 math, no overflow) after every gate passes; the leg's `released` counter accumulates the gross and the escrow-level `released` accumulates the Σ (a re-settled leg is AmountMismatch — single-leg no-over-release); the last settled leg moves Funded -> Released; the payout goes to the taker (always AV-49-allowed); returns (payout, fee) — the leg's net taker payout and fee — so the real build can size the token transfer; emits the BasketReleased indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the leg's gross remainder, fee = the protocol fee); AV-584: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_basket_price_gated (price > plain routing priority) — the price gate runs first, before the basket presence, leg lookup, quorum and timelock chain (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the same leg once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot pay out multi-mint assets leg by leg around the market condition by taking basket shape; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_basket path; AV-585: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_basket_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point gate when also configured (both configured conditions must hold, so a single-point spike cannot unlock a leg), before the basket presence, leg lookup, quorum and timelock chain (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the same leg once the manipulation-resistant average holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated escrow cannot pay out multi-mint assets leg by leg around the window average by taking basket shape; with no TWAP gate the AV-584 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the BasketReleased event is unchanged)",
+            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); mint <- the leg's SPL token account mint (accounts.vault_token_account — the real build reads the token account's mint; a mint outside the leg table is InvalidBasket, code 152 — there is no single bound mint on a basket escrow, and None never matches a leg); the check order mirrors `release`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> leg lookup -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on the leg's gross remainder (u128 math, no overflow) after every gate passes; the leg's `released` counter accumulates the gross and the escrow-level `released` accumulates the Σ (a re-settled leg is AmountMismatch — single-leg no-over-release); the last settled leg moves Funded -> Released; the payout goes to the taker (always AV-49-allowed); returns (payout, fee) — the leg's net taker payout and fee — so the real build can size the token transfer; emits the BasketReleased indexer event (from == Funded, to == Funded/Released; amounts follow the Released shape — payout = the leg's gross remainder, fee = the protocol fee); AV-584: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_basket_price_gated (price > plain routing priority) — the price gate runs first, before the basket presence, leg lookup, quorum and timelock chain (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the same leg once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot pay out multi-mint assets leg by leg around the market condition by taking basket shape; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_basket path; AV-585: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_basket_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point gate when also configured (both configured conditions must hold, so a single-point spike cannot unlock a leg), before the basket presence, leg lookup, quorum and timelock chain (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the same leg once the manipulation-resistant average holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated escrow cannot pay out multi-mint assets leg by leg around the window average by taking basket shape; with no TWAP gate the AV-584 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before; AV-614: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the basket presence, leg lookup, quorum and timelock chain (slot first, then twap > price > plain) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param), mirroring Escrow::release_basket_slot_gated; a still-locked escrow is TimelockNotReached (code 118) even when the escrow is paused, the caller is unauthorized, or the mint is outside the leg table, and a gate failure settles no leg: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the same leg once the unlock slot (fund_slot + slot_timelock_slots) arrives — the authority cannot pay out multi-mint assets leg by leg before the unlock slot by taking basket shape while the plain release routing is slot-blocked; the gate oracle stays at remaining_accounts[0] on the gated wiring, so account positions never shift; with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the BasketReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-95b: refund one basket leg to the escrow's refund
@@ -51898,7 +51898,7 @@ pub(crate) mod anchor_idl_tests {
             name: "release_basket_all",
             params: &[("payout_to", "Pubkey", "instruction param")],
             method: "Escrow::release_basket_all",
-            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); payout_to <- param (Pubkey; the single destination every leg pays — checked against the AV-49 payout policy, PayoutNotAllowlisted, code 127, on a denied destination; one destination means one check *is* the per-leg application); the check order mirrors `release_basket`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> payout pin -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on each leg's remainder independently (floored per leg — no dust carried across legs); atomic — every gate and every leg's fee math runs before any mutation, so any leg failure rolls the whole settlement back; legs with a zero remainder are skipped (AmountMismatch when none); each settled leg's `released` accumulates its gross remainder and the escrow-level `released` accumulates the Σ; Funded -> Released; returns the BasketSettlement (per-leg (mint, payout_to, net) in leg-table order + Σ fee) so the real build can size the per-mint transfers; emits one BasketReleased indexer event with Σ amounts (from == Funded, to == Released; payout = Σ leg gross, fee = Σ protocol fee — the event-sourced fold books it bit-identically to the per-leg event sequence); AV-584: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_basket_all_price_gated (price > plain routing priority) — the price gate runs first, before the basket presence, payout pin, quorum and timelock chain (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the whole table once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot settle its whole multi-mint table in one transition around the market condition by taking basket shape; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_basket_all path; AV-585: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_basket_all_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point gate when also configured (both configured conditions must hold, so a single-point spike cannot unlock the table), before the basket presence, payout pin, quorum and timelock chain (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the whole table once the manipulation-resistant average holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated escrow cannot settle its whole multi-mint table in one transition around the window average by taking basket shape; with no TWAP gate the AV-584 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the BasketReleased event is unchanged)",
+            input_mapping: "authority <- accounts.initializer (signer); now <- clock sysvar (NOT an instruction param — see module docs); payout_to <- param (Pubkey; the single destination every leg pays — checked against the AV-49 payout policy, PayoutNotAllowlisted, code 127, on a denied destination; one destination means one check *is* the per-leg application); the check order mirrors `release_basket`: authority -> basket presence (a plain escrow has no legs to settle — InvalidBasket, code 152) -> Funded -> payout pin -> quorum (QuorumNotReached) -> timelock (TimelockNotReached); the AV-17 protocol fee is charged on each leg's remainder independently (floored per leg — no dust carried across legs); atomic — every gate and every leg's fee math runs before any mutation, so any leg failure rolls the whole settlement back; legs with a zero remainder are skipped (AmountMismatch when none); each settled leg's `released` accumulates its gross remainder and the escrow-level `released` accumulates the Σ; Funded -> Released; returns the BasketSettlement (per-leg (mint, payout_to, net) in leg-table order + Σ fee) so the real build can size the per-mint transfers; emits one BasketReleased indexer event with Σ amounts (from == Funded, to == Released; payout = Σ leg gross, fee = Σ protocol fee — the event-sourced fold books it bit-identically to the per-leg event sequence); AV-584: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_basket_all_price_gated (price > plain routing priority) — the price gate runs first, before the basket presence, payout pin, quorum and timelock chain (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the whole table once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot settle its whole multi-mint table in one transition around the market condition by taking basket shape; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_basket_all path; AV-585: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_basket_all_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point gate when also configured (both configured conditions must hold, so a single-point spike cannot unlock the table), before the basket presence, payout pin, quorum and timelock chain (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the whole table once the manipulation-resistant average holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated escrow cannot settle its whole multi-mint table in one transition around the window average by taking basket shape; with no TWAP gate the AV-584 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before; AV-614: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the basket presence, payout pin, quorum and timelock chain (slot first, then twap > price > plain) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param), mirroring Escrow::release_basket_all_slot_gated; a still-locked escrow is TimelockNotReached (code 118) even when the escrow is paused, the caller is unauthorized, or payout_to is not allowlisted, and a gate failure settles no leg: every leg's released counter, the escrow-level released and fees_paid stay untouched and the state does not move, so the initializer retries the whole table once the unlock slot (fund_slot + slot_timelock_slots) arrives — the authority cannot settle its whole multi-mint table in one transition before the unlock slot by taking basket shape while the plain release routing is slot-blocked; the gate oracle stays at remaining_accounts[0] on the gated wiring, so account positions never shift; with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the BasketReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-95c: refund every unsettled basket leg atomically to
@@ -137446,6 +137446,59 @@ let fee = self.charge_protocol_fee(gross)?;
         self.release_basket(authority, now, mint)
     }
 
+    /// Settle one basket leg to the taker through the AV-116
+    /// slot-based relative timelock (AV-614; mirrors
+    /// [`Escrow::release_basket`], AV-95b, behind the slot
+    /// gate). The slot check runs first, before the pause
+    /// guard, the authority, the basket presence, the leg
+    /// lookup, and every other gate in the wrapped call: a
+    /// still-locked escrow is
+    /// [`EscrowError::TimelockNotReached`] (code 118) even
+    /// when the escrow is paused, the caller is unauthorized,
+    /// or the mint is outside the leg table, and the failure
+    /// mutates nothing — every leg's `released` counter, the
+    /// escrow-level `released` and `fees_paid` stay untouched
+    /// and the state does not move, so the initializer can
+    /// retry the same leg once the unlock slot
+    /// (`fund_slot + slot_timelock_slots`) arrives. Without
+    /// this entry point the authority on a slot-locked escrow
+    /// could pay out multi-mint assets leg by leg (through
+    /// the final leg, moving `Funded -> Released`) before
+    /// the unlock slot simply by taking basket shape, while
+    /// the plain `release` routing is slot-blocked. The gate
+    /// is an escrow-level condition, not per-leg pricing, so
+    /// it composes with the basket unchanged: once the gate
+    /// passes, the full AV-95b check order applies (pause,
+    /// reentrancy, authority, basket presence, `Funded`, leg
+    /// lookup, quorum, timelock) and the per-leg fee math is
+    /// exactly the plain leg's. With no slot lock configured
+    /// this is exactly `release_basket` (the predicate
+    /// no-ops) — the Anchor `release_basket` handler
+    /// evaluates the slot check (clock sysvar slot, never an
+    /// instruction param) before the TWAP/price routing,
+    /// keeping the gate oracle at `remaining_accounts[0]` on
+    /// the gated wiring, so account positions never shift
+    /// and the slot lock composes with either market gate
+    /// (slot first, then twap > price > plain).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
+    /// emits [`EscrowEventKind::BasketReleased`](crate::EscrowEventKind::BasketReleased)
+    /// per settled leg exactly like a plain basket release —
+    /// the gate is a check, not a lifecycle move, and a gate
+    /// failure emits nothing.
+    pub fn release_basket_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        mint: Option<[u8; 32]>,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
+        self.release_basket(authority, now, mint)
+    }
+
     /// Refund one basket leg to the escrow's refund recipient (AV-95b):
     /// `Funded -> Funded`, or `Funded -> Cancelled` when the leg
     /// settled here is the last unsettled one. The basket twin of
@@ -137870,6 +137923,61 @@ let fee = self.charge_protocol_fee(gross)?;
         // Both gates configured -> both must pass (the
         // single-point gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
+        self.release_basket_all(authority, now, payout_to)
+    }
+
+    /// Release every unsettled basket leg atomically to
+    /// `payout_to` through the AV-116 slot-based relative
+    /// timelock (AV-614; mirrors
+    /// [`Escrow::release_basket_all`], AV-95c, behind the
+    /// slot gate). The slot check runs first, before the
+    /// pause guard, the authority, the basket presence, the
+    /// AV-49 payout pin, and every other gate in the wrapped
+    /// call: a still-locked escrow is
+    /// [`EscrowError::TimelockNotReached`] (code 118) even
+    /// when the escrow is paused, the caller is unauthorized,
+    /// or `payout_to` is not allowlisted, and the failure
+    /// mutates nothing — every leg's `released` counter, the
+    /// escrow-level `released` and `fees_paid` stay untouched
+    /// and the state does not move, so the initializer can
+    /// retry the whole table once the unlock slot
+    /// (`fund_slot + slot_timelock_slots`) arrives. Without
+    /// this entry point the authority on a slot-locked escrow
+    /// could settle its whole multi-mint table in one
+    /// transition (`Funded -> Released`) before the unlock
+    /// slot simply by taking basket shape, while the plain
+    /// `release` routing is slot-blocked. The gate is an
+    /// escrow-level condition, not per-leg pricing, so it
+    /// composes with the basket unchanged: once the gate
+    /// passes, the full AV-95c check order applies (pause,
+    /// reentrancy, authority, basket presence, `Funded`, the
+    /// AV-49 payout pin, quorum, timelock) and the per-leg
+    /// fee math — floored per leg, Σ exact — is exactly the
+    /// plain all-legs release's. With no slot lock configured
+    /// this is exactly `release_basket_all` (the predicate
+    /// no-ops) — the Anchor `release_basket_all` handler
+    /// evaluates the slot check (clock sysvar slot, never an
+    /// instruction param) before the TWAP/price routing,
+    /// keeping the gate oracle at `remaining_accounts[0]` on
+    /// the gated wiring, so account positions never shift
+    /// and the slot lock composes with either market gate
+    /// (slot first, then twap > price > plain).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
+    /// emits one [`EscrowEventKind::BasketReleased`](crate::EscrowEventKind::BasketReleased)
+    /// with Σ amounts exactly like a plain all-legs basket
+    /// release — the gate is a check, not a lifecycle move,
+    /// and a gate failure emits nothing.
+    pub fn release_basket_all_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        payout_to: [u8; 32],
+        clock: &dyn SlotClock,
+    ) -> Result<BasketSettlement, EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
         self.release_basket_all(authority, now, payout_to)
     }
 
@@ -139865,6 +139973,400 @@ mod basket_twap_gate_tests {
             "fails closed",
             "byte-identical",
             "BasketReleased",
+        ] {
+            assert!(
+                all.input_mapping.contains(phrase),
+                "release_basket_all input_mapping must mention {phrase}"
+            );
+        }
+    }
+}
+
+// ---------- AV-614: basket slot timelock gate tests ----------
+#[cfg(test)]
+mod basket_slot_gate_tests {
+    use super::*;
+    use crate::{EscrowEventKind, IndexedEscrow};
+
+    const ALICE: [u8; 32] = [0xAA; 32]; // initializer
+    const BOB: [u8; 32] = [0xBB; 32]; // taker
+    const MALLORY: [u8; 32] = [0xCC; 32]; // stranger
+    const MINT_A: [u8; 32] = [0xA1; 32];
+    const MINT_B: [u8; 32] = [0xB2; 32];
+    const MINT_C: [u8; 32] = [0xC3; 32]; // outside the leg table
+    const EXPIRES_AT: u64 = 1_800_000_000;
+    const NOW: u64 = 1_700_000_000;
+    const FUND_SLOT: u64 = 5_000;
+    const LOCK_SLOTS: u64 = 1_000;
+
+    fn basket_escrow(locked: bool) -> Escrow {
+        let mut e = Escrow::initialize(ALICE, BOB, 999, EXPIRES_AT)
+            .unwrap()
+            .with_basket(&[(MINT_A, 105), (MINT_B, 105)])
+            .unwrap()
+            .with_protocol_fee(1_000)
+            .unwrap()
+            .with_pause_authority(ALICE)
+            .unwrap();
+        if locked {
+            e = e.with_slot_timelock(LOCK_SLOTS).unwrap();
+        }
+        e.fund_with_slot(ALICE, NOW, FUND_SLOT).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        if locked {
+            assert_eq!(e.slot_unlock_slot(), FUND_SLOT + LOCK_SLOTS);
+        }
+        e
+    }
+
+    fn assert_untouched(e: &Escrow) {
+        let basket = e.basket().expect("basket present");
+        assert!(basket.as_slice().iter().all(|l| l.released == 0));
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn basket_slot_gate_single_passes_at_unlock_and_final_leg_releases() {
+        let mut e = basket_escrow(true);
+        // Exactly at the unlock slot counts as eligible.
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        // 10% floored on the 105 leg: fee 10, payout 95.
+        let (payout, fee) = e
+            .release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &at)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.basket().unwrap().as_slice()[0].released, 105);
+        assert_eq!(e.basket().unwrap().as_slice()[1].released, 0);
+        assert_eq!(e.released_amount(), 105);
+        assert_eq!(e.fees_paid(), 10);
+        // The final leg through the gate moves Funded -> Released.
+        let (payout, fee) = e
+            .release_basket_slot_gated(ALICE, NOW, Some(MINT_B), &at)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 210);
+        assert_eq!(e.fees_paid(), 20);
+    }
+
+    #[test]
+    fn basket_slot_gate_all_passes_at_unlock_and_settles_exactly() {
+        let mut e = basket_escrow(true);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let s = e
+            .release_basket_all_slot_gated(ALICE, NOW, BOB, &at)
+            .unwrap();
+        assert_eq!(s.len, 2);
+        // Fee floored per leg: Σ 20, not floor(210 * 10%) = 21.
+        assert_eq!(s.fee, 20);
+        assert_eq!(s.as_slice()[0].mint, MINT_A);
+        assert_eq!(s.as_slice()[0].net_amount, 95);
+        assert_eq!(s.as_slice()[1].mint, MINT_B);
+        assert_eq!(s.as_slice()[1].net_amount, 95);
+        assert_eq!(s.total_net(), 190);
+        assert_eq!(s.total_gross(), 210);
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 210);
+        assert_eq!(e.fees_paid(), 20);
+    }
+
+    #[test]
+    fn basket_slot_gate_single_locked_consumes_nothing_and_retries() {
+        let mut e = basket_escrow(true);
+        // One slot before the unlock: no leg can pay out early.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_untouched(&e);
+        // Retryable once the unlock slot arrives.
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let (payout, fee) = e
+            .release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &at)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(e.released_amount(), 105);
+        assert_eq!(e.fees_paid(), 10);
+    }
+
+    #[test]
+    fn basket_slot_gate_all_locked_consumes_nothing_and_retries() {
+        let mut e = basket_escrow(true);
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, BOB, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_untouched(&e);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let s = e
+            .release_basket_all_slot_gated(ALICE, NOW, BOB, &at)
+            .unwrap();
+        assert_eq!(s.fee, 20);
+        assert_eq!(s.total_gross(), 210);
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 210);
+        assert_eq!(e.fees_paid(), 20);
+    }
+
+    #[test]
+    fn basket_slot_gate_runs_before_pause_authority_and_member_gates() {
+        // Gate-first ordering: a still-locked escrow answers
+        // TimelockNotReached even when the caller is
+        // unauthorized, the mint is outside the leg table (or
+        // absent), the payout destination fails the payout
+        // policy, or the escrow is paused; at the unlock slot
+        // all refusals still apply unchanged and no leg
+        // settles.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let mut e = basket_escrow(true);
+        // Unauthorized caller, on both legs.
+        assert_eq!(
+            e.release_basket_slot_gated(MALLORY, NOW, Some(MINT_A), &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_slot_gated(MALLORY, NOW, Some(MINT_A), &at),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            e.release_basket_all_slot_gated(MALLORY, NOW, BOB, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_all_slot_gated(MALLORY, NOW, BOB, &at),
+            Err(EscrowError::Unauthorized)
+        );
+        // Basket-member validation: a mint outside the leg
+        // table, and the native-SOL `None` that never matches
+        // a leg.
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, Some(MINT_C), &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, Some(MINT_C), &at),
+            Err(EscrowError::InvalidBasket)
+        );
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, None, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, None, &at),
+            Err(EscrowError::InvalidBasket)
+        );
+        // Payout pin: a stranger destination fails the payout
+        // policy on the all-legs path.
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, MALLORY, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, MALLORY, &at),
+            Err(EscrowError::PayoutNotAllowlisted)
+        );
+        // Pause guard, on both legs.
+        e.pause(ALICE, None).unwrap();
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &at),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, BOB, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, BOB, &at),
+            Err(EscrowError::Paused)
+        );
+        assert_untouched(&e);
+    }
+
+    #[test]
+    fn basket_slot_gate_runs_before_basket_presence() {
+        // A slot-locked plain escrow (no basket at all) still
+        // answers TimelockNotReached first; the basket
+        // presence refusal applies only once the gate passes.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let mut e = Escrow::initialize(ALICE, BOB, 210, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(LOCK_SLOTS)
+            .unwrap();
+        e.fund_with_slot(ALICE, NOW, FUND_SLOT).unwrap();
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &at),
+            Err(EscrowError::InvalidBasket)
+        );
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, BOB, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, BOB, &at),
+            Err(EscrowError::InvalidBasket)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn basket_slot_gate_ungated_degrades_to_plain() {
+        // No slot lock configured: the predicate no-ops even
+        // at slot zero, on both legs.
+        let zero = StaticSlotClock::new(0);
+        let mut e = basket_escrow(false);
+        let (payout, fee) = e
+            .release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &zero)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(e.state(), EscrowState::Funded);
+        let mut e = basket_escrow(false);
+        let s = e
+            .release_basket_all_slot_gated(ALICE, NOW, BOB, &zero)
+            .unwrap();
+        assert_eq!(s.fee, 20);
+        assert_eq!(s.total_gross(), 210);
+        assert_eq!(e.state(), EscrowState::Released);
+    }
+
+    #[test]
+    fn basket_slot_gate_all_after_partial_leg_settles_only_remainder() {
+        // A leg settled per-leg at the unlock slot is skipped
+        // by the all-legs path (the plain all-legs semantics
+        // unchanged), and a locked all-legs attempt in between
+        // moves nothing.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let mut e = basket_escrow(true);
+        let (payout, fee) = e
+            .release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &at)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(
+            e.release_basket_all_slot_gated(ALICE, NOW, BOB, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(e.basket().unwrap().as_slice()[0].released, 105);
+        assert_eq!(e.basket().unwrap().as_slice()[1].released, 0);
+        assert_eq!(e.released_amount(), 105);
+        assert_eq!(e.fees_paid(), 10);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let s = e
+            .release_basket_all_slot_gated(ALICE, NOW, BOB, &at)
+            .unwrap();
+        assert_eq!(s.len, 1);
+        assert_eq!(s.as_slice()[0].mint, MINT_B);
+        assert_eq!(s.as_slice()[0].net_amount, 95);
+        assert_eq!(s.fee, 10);
+        assert_eq!(s.total_gross(), 105);
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.released_amount(), 210);
+        assert_eq!(e.fees_paid(), 20);
+    }
+
+    #[test]
+    fn basket_slot_gate_indexed_mirrors_emit_same_kind() {
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        // Single-leg mirror: per-leg BasketReleased, as plain.
+        let mut ix = IndexedEscrow::wrap([0xEE; 32], basket_escrow(true));
+        assert_eq!(
+            ix.release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let (payout, fee) = ix
+            .release_basket_slot_gated(ALICE, NOW, Some(MINT_A), &at)
+            .unwrap();
+        assert_eq!((payout, fee), (95, 10));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::BasketReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 105, "leg gross");
+        assert_eq!(ev.amounts.fee, 10);
+        // All-legs mirror: one Σ BasketReleased, as plain.
+        let mut ix = IndexedEscrow::wrap([0xEE; 32], basket_escrow(true));
+        assert_eq!(
+            ix.release_basket_all_slot_gated(ALICE, NOW, BOB, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let s = ix
+            .release_basket_all_slot_gated(ALICE, NOW, BOB, &at)
+            .unwrap();
+        assert_eq!(s.fee, 20);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::BasketReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Released));
+        assert_eq!(ev.amounts.payout, 210, "Σ leg gross");
+        assert_eq!(ev.amounts.fee, 20);
+    }
+
+    #[test]
+    fn basket_slot_gate_handler_specs_pinned() {
+        // AV-614: no new instruction — the existing basket
+        // handlers check the AV-116 slot timelock first,
+        // before the TWAP/price routing and the basket-member
+        // validation (slot first, then twap > price > plain),
+        // at the clock sysvar slot, keeping the gate oracle at
+        // remaining_accounts[0] so the account positions never
+        // shift. The ungated wiring is unchanged.
+        let single = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_basket")
+            .expect("INSTRUCTIONS carries release_basket");
+        assert_eq!(single.method, "Escrow::release_basket");
+        assert_eq!(single.params.len(), 0);
+        for phrase in [
+            "AV-614",
+            "release_basket_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "clock sysvar",
+            "byte-identical",
+            "BasketReleased",
+            "remaining_accounts[0]",
+        ] {
+            assert!(
+                single.input_mapping.contains(phrase),
+                "release_basket input_mapping must mention {phrase}"
+            );
+        }
+        let all = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_basket_all")
+            .expect("INSTRUCTIONS carries release_basket_all");
+        assert_eq!(all.method, "Escrow::release_basket_all");
+        assert_eq!(all.params.len(), 1);
+        for phrase in [
+            "AV-614",
+            "release_basket_all_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "clock sysvar",
+            "byte-identical",
+            "BasketReleased",
+            "remaining_accounts[0]",
         ] {
             assert!(
                 all.input_mapping.contains(phrase),

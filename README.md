@@ -5944,6 +5944,36 @@ oracle leg), and with no slot lock configured the wiring is
 byte-identical. No new instruction or event kind — the
 `Released` then `VaultClosed` pair is unchanged.
 
+**Slot timelock (AV-614).** The AV-116 slot timelock is
+checked first on both multi-mint basket payout legs —
+per-leg `release_basket` and atomic `release_basket_all`
+— before the TWAP/price routing, before the basket-member
+validation, and before the pause guard, the authority, the
+leg lookup, and the payout pin, mirroring
+`release_basket_slot_gated(authority, now, mint, clock)`
+and `release_basket_all_slot_gated(authority, now,
+payout_to, clock)`, with `is_slot_unlock_eligible` at the
+clock sysvar slot (never an instruction param). A
+still-locked escrow is `TimelockNotReached` (code 118)
+even when the escrow is paused, the caller is
+unauthorized, the mint is outside the leg table, or
+`payout_to` is not allowlisted; every leg's `released`
+counter, the escrow-level `released`, and `fees_paid`
+stay untouched and the state does not move — the same leg
+(or the whole table) retries once the unlock slot
+(`fund_slot + slot_timelock_slots`) arrives, so the
+authority can no longer pay out multi-mint assets leg by
+leg, or settle the whole table in one transition, before
+the unlock slot by taking basket shape while the plain
+`release` routing is slot-blocked. Once the gate passes,
+the per-leg and atomic basket semantics apply exactly as
+above. The slot check composes with either market gate
+(slot first, then twap > price > plain); the gate oracle
+keeps its position at `remaining_accounts[0]`, and with
+no slot lock configured the wiring is byte-identical. No
+new instruction or event kind — the `BasketReleased`
+event is unchanged.
+
 ## IDL pipeline (AV-29)
 
 `programs/escrow-vault/idl/escrow_vault.json` is a checked-in Anchor IDL
