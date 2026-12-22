@@ -19179,6 +19179,17 @@ pub mod escrow_vault {
     /// inside this handler, not a lifecycle move, so the IDL
     /// instruction count and the `Released` then `VaultClosed`
     /// event pair are unchanged.
+    /// AV-613: the AV-116 slot timelock is checked first, before
+    /// the TWAP/price routing and the atomic close (slot first,
+    /// then twap > price > plain), mirroring
+    /// `Escrow::release_and_close_slot_gated` — a still-locked
+    /// vault is `TimelockNotReached` even when the escrow is
+    /// paused or the caller is unauthorized, and settles nothing
+    /// and closes nothing, so the same terminal step retries at
+    /// the unlock slot. The gate oracle stays at
+    /// `remaining_accounts[0]` on the gated wiring; with no slot
+    /// lock configured the wiring is byte-identical. No new
+    /// instruction or event kind.
     pub fn release_and_close(ctx: Context<ReleaseAndClose>) -> Result<(u64, u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
@@ -19186,6 +19197,17 @@ pub mod escrow_vault {
         // an instruction param, so the initializer cannot fast-forward
         // the lock they configured.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-613: the AV-116 slot timelock gates the atomic
+        // close on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`. Evaluated
+        // first, before the TWAP/price routing and the close
+        // settlement, so the gates compose and the authority
+        // cannot pay out the full remainder and reclaim the
+        // rent before the unlock slot; account positions never
+        // shift; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-565: route through the TWAP gate when one is
         // configured — the oracle account is the first remaining
         // account, read with the same `read_oracle_quote` /
@@ -19372,6 +19394,19 @@ pub mod escrow_vault {
     /// handler, not a lifecycle move, so the IDL instruction
     /// count and the `Released` then `VaultClosed` event pair
     /// are unchanged.
+    /// AV-613: the AV-116 slot timelock is checked first, before
+    /// the TWAP/price routing and the attestation assembly
+    /// (slot first, then twap > price > plain), mirroring
+    /// `Escrow::release_and_close_with_settlement_rate_slot_gated`
+    /// — a still-locked vault is `TimelockNotReached` even when
+    /// the escrow is paused, the caller is unauthorized, the
+    /// settlement mint is unbound, or the attestation would fail
+    /// verification; the attestation is not consumed and nothing
+    /// settles or closes, so the same terminal step retries
+    /// under the same quote at the unlock slot. The gate oracle
+    /// stays at `remaining_accounts[0]` on the gated wiring;
+    /// with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn release_and_close_with_settlement_rate(
         ctx: Context<ReleaseAndCloseWithSettlementRate>,
         settle_mint: Pubkey,
@@ -19388,6 +19423,20 @@ pub mod escrow_vault {
         // so the initializer cannot fast-forward the quote's
         // expiry.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-613: the AV-116 slot timelock gates the settled
+        // atomic close on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`. Evaluated
+        // first, before the TWAP/price routing and the
+        // attestation assembly, so the gates compose, a gate
+        // failure does not consume the attestation, and the
+        // authority cannot pay out the full remainder and
+        // reclaim the rent before the unlock slot by switching
+        // denomination to this settled close leg; account
+        // positions never shift; a no-op when no slot lock is
+        // configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-546: the attestation's six fields ride as discrete
         // instruction params (the release_with_credential
         // precedent: SettlementRateAttestation carries no
@@ -19622,6 +19671,20 @@ pub mod escrow_vault {
     /// a check inside this handler, not a lifecycle move, so
     /// the IDL instruction count and the `Released` then
     /// `VaultClosed` event pair are unchanged.
+    /// AV-613: the AV-116 slot timelock is checked first, before
+    /// the TWAP/price routing, the gate-oracle reads, and the
+    /// rate decode (slot first, then twap > price > plain),
+    /// mirroring
+    /// `Escrow::release_and_close_with_settlement_rate_oracle_slot_gated`
+    /// — a still-locked vault is `TimelockNotReached` even when
+    /// the escrow is paused, the caller is unauthorized, the
+    /// settlement mint is unbound, or the rate is zero, and
+    /// settles nothing and closes nothing, so the same terminal
+    /// step retries at the unlock slot. The rate oracle stays
+    /// at `remaining_accounts[0]` and the gate oracle at
+    /// `remaining_accounts[1]`; with no slot lock configured
+    /// the wiring is byte-identical. No new instruction or
+    /// event kind.
     pub fn release_and_close_with_settlement_rate_oracle(
         ctx: Context<ReleaseAndCloseWithSettlementRateOracle>,
     ) -> Result<(u64, u64, u64, u64)> {
@@ -19632,6 +19695,20 @@ pub mod escrow_vault {
         // so the initializer cannot fast-forward the quote's
         // freshness.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-613: the AV-116 slot timelock gates the
+        // oracle-rated settled atomic close on the clock
+        // sysvar's slot — never an instruction param, same rule
+        // as `release`. Evaluated first, before the TWAP/price
+        // routing, the gate-oracle reads, and the rate decode,
+        // so the gates compose and the authority cannot pay out
+        // the full remainder and reclaim the rent before the
+        // unlock slot by switching denomination to this
+        // oracle-rated settled close leg, which needs no
+        // attestation at all; account positions never shift; a
+        // no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-547: the oracle rate is decoded from the first
         // remaining account — a Pyth price account validated by
         // the AV-193 adapter, or the keeper 16-byte quote layout

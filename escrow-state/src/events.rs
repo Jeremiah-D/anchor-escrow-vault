@@ -23968,6 +23968,78 @@ impl IndexedEscrow {
         Ok((payout, fee, rent))
     }
 
+    /// Release the full remaining lockup to the taker and close
+    /// the vault account through the AV-116 slot-based relative
+    /// timelock (mirrors [`Escrow::release_and_close_slot_gated`],
+    /// AV-613). Emits `Released` (`from == Funded`, `to ==
+    /// Released`, gross payout + fee) and then `VaultClosed`
+    /// (`from == Released`, `to == Closed`, `rent_reclaimed`)
+    /// in the same fixed order as
+    /// [`IndexedEscrow::release_and_close`] -- payout first,
+    /// close second. A gate failure (still locked) emits
+    /// nothing, settles nothing and closes nothing -- the
+    /// vault stays `Funded`, no rent is reclaimed, and the
+    /// same terminal step retries at the unlock slot. `at` is
+    /// both the event timestamp and the state machine's `now`;
+    /// `clock` is the slot source (the clock sysvar on-chain,
+    /// never an instruction param).
+    ///
+    /// [`Escrow::release_and_close_slot_gated`]: super::Escrow::release_and_close_slot_gated
+    pub fn release_and_close_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` -- a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_and_close_slot_gated(authority, at, mint, payout_to, clock);
+        let (payout, fee, rent) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the gross payout by construction (== the
+        // released remainder); it cannot overflow u64 addition.
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            EscrowState::Released,
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.push_event(
+            EscrowEventKind::VaultClosed,
+            EscrowState::Released,
+            EscrowState::Closed,
+            EventAmounts::close(rent),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee, rent))
+    }
+
     /// Release the full remaining lockup to the taker in the
     /// settlement mint at a dual-signed rate and close the vault
     /// account in one atomic instruction (mirrors
@@ -24498,6 +24570,179 @@ impl IndexedEscrow {
         );
         Ok((settled, rent))
     }
+    /// Release the full remaining lockup to the taker in the
+    /// settlement mint at a dual-signed rate and close the vault
+    /// account through the AV-116 slot-based relative timelock
+    /// (mirrors
+    /// [`Escrow::release_and_close_with_settlement_rate_slot_gated`], AV-613). Emits `Released`
+    /// (`from == Funded`, `to == Released`, settle-unit gross
+    /// payout + fee) and then `VaultClosed` (`from ==
+    /// Released`, `to == Closed`, `rent_reclaimed` in native
+    /// lamports, never converted at the rate) exactly like
+    /// [`IndexedEscrow::release_and_close_with_settlement_rate`]
+    /// -- the existing AV-50 event pair in the same fixed
+    /// order (no new event kind). A gate failure (still
+    /// locked) emits nothing, settles nothing and closes
+    /// nothing -- the vault stays `Funded`, no rent is
+    /// reclaimed, and the attestation is not consumed (the AV-36
+    /// `ReentryRejected` exception aside -- see
+    /// `map_reentrant`). `at` is both the event timestamp and
+    /// the state machine's `now`; `clock` is the slot source
+    /// (the clock sysvar on-chain, never an instruction
+    /// param).
+    ///
+    /// [`Escrow::release_and_close_with_settlement_rate_slot_gated`]: super::Escrow::release_and_close_with_settlement_rate_slot_gated
+    /// [`SettledRelease`]: crate::SettledRelease
+    pub fn release_and_close_with_settlement_rate_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<(crate::SettledRelease, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` -- a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_and_close_with_settlement_rate_slot_gated(
+                authority,
+                at,
+                mint,
+                payout_to,
+                attestation,
+                clock,
+            );
+        let (settled, rent) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event
+        // exactly like the plain settled close's, saturating
+        // rather than wrapping; the `VaultClosed` leg carries
+        // the rent in native lamports, unconverted.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            EscrowState::Released,
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.push_event(
+            EscrowEventKind::VaultClosed,
+            EscrowState::Released,
+            EscrowState::Closed,
+            EventAmounts::close(rent),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((settled, rent))
+    }
+
+    /// Release the full remaining lockup to the taker in the
+    /// settlement mint at a live on-chain oracle rate and close the vault
+    /// account through the AV-116 slot-based relative timelock
+    /// (mirrors
+    /// [`Escrow::release_and_close_with_settlement_rate_oracle_slot_gated`], AV-613). Emits `Released`
+    /// (`from == Funded`, `to == Released`, settle-unit gross
+    /// payout + fee) and then `VaultClosed` (`from ==
+    /// Released`, `to == Closed`, `rent_reclaimed` in native
+    /// lamports, never converted at the rate) exactly like
+    /// [`IndexedEscrow::release_and_close_with_settlement_rate_oracle`]
+    /// -- the existing AV-50 event pair in the same fixed
+    /// order (no new event kind). A gate failure (still
+    /// locked) emits nothing, settles nothing and closes
+    /// nothing -- the vault stays `Funded`, no rent is
+    /// reclaimed (the AV-36
+    /// `ReentryRejected` exception aside -- see
+    /// `map_reentrant`). `at` is both the event timestamp and
+    /// the state machine's `now`; `clock` is the slot source
+    /// (the clock sysvar on-chain, never an instruction
+    /// param).
+    ///
+    /// [`Escrow::release_and_close_with_settlement_rate_oracle_slot_gated`]: super::Escrow::release_and_close_with_settlement_rate_oracle_slot_gated
+    /// [`SettledRelease`]: crate::SettledRelease
+    pub fn release_and_close_with_settlement_rate_oracle_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: crate::SettlementRate,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<(crate::SettledRelease, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` -- a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_and_close_with_settlement_rate_oracle_slot_gated(
+                authority, at, mint, payout_to, rate, clock,
+            );
+        let (settled, rent) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event
+        // exactly like the plain settled close's, saturating
+        // rather than wrapping; the `VaultClosed` leg carries
+        // the rent in native lamports, unconverted.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            EscrowState::Released,
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.push_event(
+            EscrowEventKind::VaultClosed,
+            EscrowState::Released,
+            EscrowState::Closed,
+            EventAmounts::close(rent),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((settled, rent))
+    }
+
 }
 
 #[cfg(test)]

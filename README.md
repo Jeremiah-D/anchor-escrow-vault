@@ -5907,6 +5907,43 @@ returned by the account close. The indexer sees the same fixed
 `Released` → `VaultClosed` event pair, with the settle-unit
 gross on `Released`.
 
+**Slot timelock (AV-613).** The AV-116 slot timelock is
+checked first on all three atomic-close legs — plain
+`release_and_close`, the attested
+`release_and_close_with_settlement_rate`, and the
+oracle-rated `release_and_close_with_settlement_rate_oracle`
+— before the TWAP/price routing, before the attestation is
+assembled or verified, before the gate-oracle reads and the
+rate decode, and before the pause guard, the authority, the
+close-leg prechecks, and the settlement-mint binding,
+mirroring
+`release_and_close_slot_gated(authority, now, mint, payout_to, clock)`,
+`release_and_close_with_settlement_rate_slot_gated(authority,
+now, mint, payout_to, attestation, clock)`, and
+`release_and_close_with_settlement_rate_oracle_slot_gated(authority,
+now, mint, payout_to, rate, clock)`, with
+`is_slot_unlock_eligible` at the clock sysvar slot (never an
+instruction param). A still-locked vault is
+`TimelockNotReached` (code 118) even when the escrow is
+paused, the caller is unauthorized, the settlement mint is
+unbound, or the attestation would fail verification;
+`released` and `fees_paid` stay untouched, the vault stays
+`Funded`, no rent is reclaimed, and the attestation is not
+consumed — the same terminal step retries once the unlock
+slot (`fund_slot + slot_timelock_slots`) arrives, so the
+authority can no longer pay out the full remainder and
+reclaim the rent in one signature before the unlock slot (in
+any denomination), closing the vault while the plain
+`release` routing is slot-blocked. Once the gate passes, the
+release, rate, and close semantics apply exactly as above.
+The slot check composes with either market gate (slot first,
+then twap > price > plain); the gate oracle keeps its
+position (the rate oracle stays at `remaining_accounts[0]`
+and the gate oracle at `remaining_accounts[1]` on the
+oracle leg), and with no slot lock configured the wiring is
+byte-identical. No new instruction or event kind — the
+`Released` then `VaultClosed` pair is unchanged.
+
 ## IDL pipeline (AV-29)
 
 `programs/escrow-vault/idl/escrow_vault.json` is a checked-in Anchor IDL
