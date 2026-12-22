@@ -11422,6 +11422,88 @@ impl IndexedEscrow {
     }
 
     /// Release the full lockup across the initializer-declared
+    /// payout-split table through the AV-116 slot-based relative
+    /// timelock (mirrors [`Escrow::release_payout_split_slot_gated`],
+    /// AV-612). Emits `ReleasedSplit` exactly like
+    /// [`IndexedEscrow::release_payout_split`] — amounts follow
+    /// the `Released` shape (`payout` = the gross amount, `fee`
+    /// = the AV-17 protocol fee) and the per-recipient legs are
+    /// stamped on the event's `release_split` field in table
+    /// order. The gate is a check, not a lifecycle move, so no
+    /// new event kind is added; a gate failure (still locked)
+    /// emits nothing and settles nothing, and the whole table
+    /// retries at the unlock slot. `at` is both the event
+    /// timestamp and the state machine's `now`; `clock` is the
+    /// slot source (the clock sysvar on-chain, never an
+    /// instruction param).
+    ///
+    /// [`Escrow::release_payout_split_slot_gated`]: super::Escrow::release_payout_split_slot_gated
+    pub fn release_payout_split_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<Vec<([u8; 32], u64)>, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // (The inner result is bound first so its `&mut` borrow ends
+        // before `map_reentrant` reborrows `self`.)
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_payout_split_slot_gated(authority, at, mint, clock);
+        let legs = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The gross amount is the escrow's locked amount by
+        // construction (the split table's Σ == amount); the fee is
+        // re-derived from the same `charge_protocol_fee` point the
+        // inner call used, so the event's amounts match the transition
+        // exactly.
+        let amount = self.inner.amount();
+        let fee = self.inner.protocol_fee_for(amount);
+        self.push_event(
+            EscrowEventKind::ReleasedSplit,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(amount, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // Stamp the legs after the push (the AV-81 `split_children`
+        // precedent): the roster cannot overflow — the inner call
+        // validated `split_count <= MAX_RELEASE_SPLIT_RECIPIENTS`
+        // before any leg existed, and the legs are in table order.
+        let mut roster = [ReleaseShare {
+            recipient: [0u8; 32],
+            net_share: 0,
+        }; crate::MAX_RELEASE_SPLIT_RECIPIENTS];
+        for (i, (recipient, net_share)) in legs.iter().enumerate() {
+            roster[i] = ReleaseShare {
+                recipient: *recipient,
+                net_share: *net_share,
+            };
+        }
+        self.events
+            .last_mut()
+            .expect("ReleasedSplit event just pushed")
+            .release_split = Some((roster, legs.len() as u8));
+        Ok(legs)
+    }
+
+    /// Release the full lockup across the initializer-declared
     /// payout-split table, in the settlement mint at a dual-signed
     /// rate (mirrors
     /// [`Escrow::release_payout_split_with_settlement_rate`],
@@ -11981,6 +12063,188 @@ impl IndexedEscrow {
             .release_payout_split_with_settlement_rate_oracle_twap_gated(
                 authority, at, now_slot, mint, rate, feed,
             );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `ReleasedSplit` event
+        // exactly like the funded-unit gross rides
+        // `release_payout_split`'s: Σ settle legs + settle fee. It
+        // saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological
+        // rate (see `SettlementRate::convert`), so the event gross
+        // saturates with it.
+        let gross = settled
+            .legs
+            .iter()
+            .fold(0u64, |acc, (_, leg)| acc.saturating_add(*leg))
+            .saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::ReleasedSplit,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // Stamp the settle-unit legs after the push (the AV-81
+        // `split_children` precedent): the roster cannot overflow
+        // — the inner call validated the declared table's
+        // `split_count <= MAX_RELEASE_SPLIT_RECIPIENTS` before any
+        // leg existed, and the legs are in table order.
+        let mut roster = [ReleaseShare {
+            recipient: [0u8; 32],
+            net_share: 0,
+        }; crate::MAX_RELEASE_SPLIT_RECIPIENTS];
+        for (i, (recipient, net_share)) in settled.legs.iter().enumerate() {
+            roster[i] = ReleaseShare {
+                recipient: *recipient,
+                net_share: *net_share,
+            };
+        }
+        self.events
+            .last_mut()
+            .expect("ReleasedSplit event just pushed")
+            .release_split = Some((roster, settled.legs.len() as u8));
+        Ok(settled)
+    }
+
+    /// Release the full lockup across the initializer-declared
+    /// payout-split table, in the settlement mint at a dual-signed rate,
+    /// through the AV-116 slot-based relative timelock (mirrors
+    /// [`Escrow::release_payout_split_with_settlement_rate_slot_gated`], AV-612). Emits `ReleasedSplit`
+    /// exactly like the ungated settled table release — the
+    /// settle-unit gross (Σ settle legs + settle fee) in
+    /// `amounts.payout`, the settle-unit legs stamped on the
+    /// event's `release_split` field in table order. The gate
+    /// is a check, not a lifecycle move, so no new event kind
+    /// is added; a gate failure (still locked) emits nothing,
+    /// settles nothing, and does not consume the attestation,
+    /// so the whole table retries at the unlock slot. `at` is
+    /// both the event timestamp and the state machine's `now`;
+    /// `clock` is the slot source (the clock sysvar on-chain,
+    /// never an instruction param).
+    ///
+    /// [`Escrow::release_payout_split_with_settlement_rate_slot_gated`]: super::Escrow::release_payout_split_with_settlement_rate_slot_gated
+    pub fn release_payout_split_with_settlement_rate_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledSplitRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // (The inner result is bound first so its `&mut` borrow ends
+        // before `map_reentrant` reborrows `self`.)
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result =
+            self.inner
+                .release_payout_split_with_settlement_rate_slot_gated(authority, at, mint, attestation, clock);
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `ReleasedSplit` event
+        // exactly like the funded-unit gross rides
+        // `release_payout_split`'s: Σ settle legs + settle fee. It
+        // saturates rather than wraps: each leg is a floored
+        // conversion that saturates at u64::MAX on a pathological
+        // rate (see `SettlementRate::convert`), so the event gross
+        // saturates with it.
+        let gross = settled
+            .legs
+            .iter()
+            .fold(0u64, |acc, (_, leg)| acc.saturating_add(*leg))
+            .saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::ReleasedSplit,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // Stamp the settle-unit legs after the push (the AV-81
+        // `split_children` precedent): the roster cannot overflow
+        // — the inner call validated the declared table's
+        // `split_count <= MAX_RELEASE_SPLIT_RECIPIENTS` before any
+        // leg existed, and the legs are in table order.
+        let mut roster = [ReleaseShare {
+            recipient: [0u8; 32],
+            net_share: 0,
+        }; crate::MAX_RELEASE_SPLIT_RECIPIENTS];
+        for (i, (recipient, net_share)) in settled.legs.iter().enumerate() {
+            roster[i] = ReleaseShare {
+                recipient: *recipient,
+                net_share: *net_share,
+            };
+        }
+        self.events
+            .last_mut()
+            .expect("ReleasedSplit event just pushed")
+            .release_split = Some((roster, settled.legs.len() as u8));
+        Ok(settled)
+    }
+
+    /// Release the full lockup across the initializer-declared
+    /// payout-split table, in the settlement mint at a live on-chain oracle rate,
+    /// through the AV-116 slot-based relative timelock (mirrors
+    /// [`Escrow::release_payout_split_with_settlement_rate_oracle_slot_gated`], AV-612). Emits `ReleasedSplit`
+    /// exactly like the ungated settled table release — the
+    /// settle-unit gross (Σ settle legs + settle fee) in
+    /// `amounts.payout`, the settle-unit legs stamped on the
+    /// event's `release_split` field in table order. The gate
+    /// is a check, not a lifecycle move, so no new event kind
+    /// is added; a gate failure (still locked) emits nothing,
+    /// settles nothing, and does not consume the attestation,
+    /// so the whole table retries at the unlock slot. `at` is
+    /// both the event timestamp and the state machine's `now`;
+    /// `clock` is the slot source (the clock sysvar on-chain,
+    /// never an instruction param).
+    ///
+    /// [`Escrow::release_payout_split_with_settlement_rate_oracle_slot_gated`]: super::Escrow::release_payout_split_with_settlement_rate_oracle_slot_gated
+    pub fn release_payout_split_with_settlement_rate_oracle_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        mint: Option<[u8; 32]>,
+        rate: crate::SettlementRate,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledSplitRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // (The inner result is bound first so its `&mut` borrow ends
+        // before `map_reentrant` reborrows `self`.)
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_payout_split_with_settlement_rate_oracle_slot_gated(
+            authority, at, mint, rate, clock
+        );
         let settled = match result {
             Ok(v) => v,
             Err(e) => {

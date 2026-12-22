@@ -5947,9 +5947,32 @@ pub mod escrow_vault {
     /// `release`), and the evaluation slot reads the clock
     /// sysvar — so a TWAP-gated escrow cannot be paid out around
     /// the window condition by taking the fixed-table leg.
+    /// AV-612: the AV-116 slot timelock is checked first, before
+    /// the TWAP/price routing and the table settlement (slot
+    /// first, then twap > price > plain), mirroring
+    /// `Escrow::release_payout_split_slot_gated` — a still-locked
+    /// vault is `TimelockNotReached` even when no table is
+    /// configured, the escrow is paused, or the caller is
+    /// unauthorized, and settles nothing, so the whole table
+    /// retries at the unlock slot. The gate oracle stays at
+    /// `remaining_accounts[0]` with the legs behind it on the
+    /// gated wiring; with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn release_payout_split(ctx: Context<ReleasePayoutSplit>) -> Result<Vec<([u8; 32], u64)>> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-612: the AV-116 slot timelock gates the fixed-table
+        // release on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`. Evaluated
+        // first, before the TWAP/price routing and the table
+        // settlement, so the gates compose and the authority
+        // cannot fan the whole lockup out across the
+        // pre-declared table before the unlock slot; account
+        // positions never shift; a no-op when no slot lock is
+        // configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         let from = escrow.state() as u8;
         // AV-561: route through the TWAP gate when one is
         // configured (TWAP > price > plain) — the oracle account
@@ -6109,6 +6132,21 @@ pub mod escrow_vault {
     /// a check inside this handler, not a lifecycle move, so the
     /// IDL instruction count and the `ReleasedSplit` event kind
     /// are unchanged.
+    /// AV-612: the AV-116 slot timelock is checked first, before
+    /// the table wiring checks, the TWAP/price routing, and the
+    /// attestation assembly (slot first, then twap > price >
+    /// plain), mirroring
+    /// `Escrow::release_payout_split_with_settlement_rate_slot_gated`
+    /// — a still-locked vault is `TimelockNotReached` even when
+    /// no table is configured, the escrow is paused, the caller
+    /// is unauthorized, the settlement mint is unbound, or the
+    /// attestation would fail verification; the attestation is
+    /// not consumed and nothing settles, so the same table
+    /// retries under the same quote at the unlock slot. The legs
+    /// stay at `remaining_accounts[0..table.len()]` and the gate
+    /// oracle trails them; with no slot lock configured the
+    /// wiring is byte-identical. No new instruction or event
+    /// kind.
     pub fn release_payout_split_with_settlement_rate(
         ctx: Context<ReleasePayoutSplitWithSettlementRate>,
         settle_mint: Pubkey,
@@ -6123,6 +6161,20 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar —
         // never an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-612: the AV-116 slot timelock gates the settled
+        // fixed-table release on the clock sysvar's slot — never
+        // an instruction param, same rule as `release`. Evaluated
+        // first, before the table wiring checks, the TWAP/price
+        // routing, and the attestation assembly, so the gates
+        // compose, a gate failure does not consume the
+        // attestation, and the authority cannot fan the whole
+        // lockup out across the pre-declared table before the
+        // unlock slot by switching denomination to this settled
+        // table leg; account positions never shift; a no-op when
+        // no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The legs travel as remaining_accounts in table order —
         // the real build's transfer sizing; pin the wiring against
         // the declared table (a swapped recipient account fails
@@ -6377,6 +6429,21 @@ pub mod escrow_vault {
     /// instruction: the gate is a check inside this handler, not
     /// a lifecycle move, so the IDL instruction count and the
     /// `ReleasedSplit` event kind are unchanged.
+    /// AV-612: the AV-116 slot timelock is checked first, before
+    /// the table wiring checks, the TWAP/price routing, the
+    /// gate-oracle reads, and the rate decode (slot first, then
+    /// twap > price > plain), mirroring
+    /// `Escrow::release_payout_split_with_settlement_rate_oracle_slot_gated`
+    /// — a still-locked vault is `TimelockNotReached` even when
+    /// no table is configured, the escrow is paused, the caller
+    /// is unauthorized, the settlement mint is unbound, or the
+    /// rate is zero, and settles nothing, so the whole table
+    /// retries at the unlock slot. The rate oracle stays at
+    /// `remaining_accounts[0]`, the legs at
+    /// `remaining_accounts[1..1 + table.len()]`, and the gate
+    /// oracle trails them; with no slot lock configured the
+    /// wiring is byte-identical. No new instruction or event
+    /// kind.
     pub fn release_payout_split_with_settlement_rate_oracle(
         ctx: Context<ReleasePayoutSplitWithSettlementRateOracle>,
     ) -> Result<(Vec<([u8; 32], u64)>, u64, u64)> {
@@ -6385,6 +6452,20 @@ pub mod escrow_vault {
         // AV-27: the timelock gate reads the Solana clock sysvar —
         // never an instruction param.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-612: the AV-116 slot timelock gates the
+        // oracle-rated settled fixed-table release on the clock
+        // sysvar's slot — never an instruction param, same rule
+        // as `release`. Evaluated first, before the table wiring
+        // checks, the TWAP/price routing, the gate-oracle reads,
+        // and the rate decode, so the gates compose and the
+        // authority cannot fan the whole lockup out across the
+        // pre-declared table before the unlock slot by switching
+        // denomination to this oracle-rated settled table leg,
+        // which needs no attestation at all; account positions
+        // never shift; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The oracle account occupies remaining_accounts[0] and
         // the legs travel as remaining_accounts[1..] in table
         // order — the real build's transfer sizing; pin the

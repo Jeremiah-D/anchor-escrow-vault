@@ -4191,6 +4191,42 @@ account wiring byte-identical to before. No new instruction and
 no new event kind: both legs still emit `ReleasedSplit` with
 the settle-unit legs stamped on the event.
 
+**Slot timelock (AV-612).** The AV-116 slot timelock is
+checked first on all three fixed-table payout legs — plain
+`release_payout_split`, the attested
+`release_payout_split_with_settlement_rate`, and the
+oracle-rated `release_payout_split_with_settlement_rate_oracle`
+— before the table wiring checks, before the TWAP/price
+routing, before the attestation is assembled or verified,
+before the gate-oracle reads and the rate decode, and before
+the pause guard, the authority, and the settlement-mint
+binding, mirroring
+`release_payout_split_slot_gated(authority, now, mint, clock)`,
+`release_payout_split_with_settlement_rate_slot_gated(authority,
+now, mint, attestation, clock)`, and
+`release_payout_split_with_settlement_rate_oracle_slot_gated(authority,
+now, mint, rate, clock)`, with `is_slot_unlock_eligible` at the
+clock sysvar slot (never an instruction param). A still-locked
+vault is `TimelockNotReached` (code 118) even when no table is
+configured, the escrow is paused, the caller is unauthorized,
+the settlement mint is unbound, or the attestation would fail
+verification; `released` and `fees_paid` stay untouched, no leg
+is sized, and the attestation is not consumed — the whole table
+retries once the unlock slot (`fund_slot + slot_timelock_slots`)
+arrives, so the authority can no longer fan the whole lockup
+out across the pre-declared table before the unlock slot (in
+any denomination) while the single-recipient `release` routing
+and the AV-611 call-time split are slot-blocked. Once the gate
+passes, the table, rate, and settlement semantics apply exactly
+as above, with the flooring dust still landing on the first
+recipient. The slot check composes with either market gate
+(slot first, then twap > price > plain); the leg accounts and
+the gate oracle keep their positions (the rate oracle stays at
+`remaining_accounts[0]` on the oracle leg), and with no slot
+lock configured the wiring is byte-identical. No new
+instruction or event kind — the `ReleasedSplit` event is
+unchanged.
+
 AV-529 adds the program-level
 `claim_with_settlement_rate(settle_mint, numerator,
 denominator, expires_at, initializer_signature, taker_signature)`
