@@ -494,6 +494,15 @@
       ]
     },
     {
+      "name": "release_milestone_partial",
+      "discriminator": [74, 123, 220, 233, 241, 130, 172, 104],
+      "accounts": [],
+      "args": [
+        {"name": "index", "type": "u8"},
+        {"name": "amount", "type": "u64"}
+      ]
+    },
+    {
       "name": "skip_milestone",
       "discriminator": [167, 162, 64, 21, 105, 209, 152, 216],
       "accounts": [],

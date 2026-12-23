@@ -50416,6 +50416,102 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "index + the attestation's five fields <- params (vault, milestone_index, tranche_hash, expires_at, signature — the attestation travels as discrete instruction params, never as one struct: MilestoneAttestation carries no AnchorSerialize derive, the release_with_credential precedent); authority <- accounts.initializer (signer) — the initializer only, along the release_milestone initializer-as-authority shape (NOT dual-signed: the verified path inherits release_milestone's single-authority gate — the backlog's 'dual-signature' sketch was wrong against the AV-210 pure logic, which calls require_initializer once inside release_milestone_inner); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the attestation's expiry); the slot timelock reads the clock sysvar's slot exactly like release_milestone (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the handler asserts the vault param equals accounts.vault's key (MilestoneAttestationInvalid, code 326, otherwise — the pure logic recomputes the tranche hash from the vault, so an attestation minted for another vault can never settle this vault's milestone: the cross-vault replay binding); the verifier itself does not sign (the attestation signature is its authorization); the pure-logic check order runs — unbound verifier is MilestoneVerifierNotBound (code 325) FIRST, before pause/authority/state (the backlog's 'pause -> dual-sig -> Funded -> unbound' sketch was wrong: release_milestone_verified checks the gate before delegating to release_milestone_inner, so a paused unbound escrow reports MilestoneVerifierNotBound, not Paused) -> already-released tranche is MilestoneAttestationReplay (code 328) -> plan missing or index out of range is InvalidMilestones -> attestation verify: expiry first (MilestoneAttestationExpired, code 327; exactly at expires_at is still valid, the AV-206 deadline convention) -> vault/index/tranche-hash bindings and signature (MilestoneAttestationInvalid, code 326 — all binding failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, initializer authority, Funded-only — Disputed is InvalidStateTransition, resolve first — funding-complete, mint, payout-allowlist, quorum, timelock, in-order, dual-confirmation, claim deadline, all still run inside release_milestone_inner with the verifier gate open); returns (taker_payout, fee) like release_milestone — the AV-17 protocol fee slices the payout and accumulates in fees_paid, the gross tranche accumulates in released and the final tranche moves the escrow to Released; emits the MilestoneReleased indexer event (the AV-18/AV-31 settlement shape, from == Funded, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-435 precedent); no layout / rent change (the attestation fields are transient params, the verifier key is already stored); AV-552: when a price gate is configured (price_gate is Some) the handler routes through release_milestone_verified_price_gated and the oracle account travels as the FIRST remaining account (the read_oracle_quote convention, exactly like release_milestone) — the price gate runs before the attestation checks, a missing or short oracle account fails closed before any settlement, and an unsatisfied/stale/dark quote is PriceGateNotSatisfied with the tranche and the attestation unconsumed; ungated escrows take the plain verified path byte-identically and need no remaining account; AV-553: when a TWAP gate is configured (twap_gate is Some) the handler routes through release_milestone_verified_twap_gated instead (TWAP > price > plain priority, exactly like release_milestone) and the oracle account travels as the FIRST remaining account feeding quote + history (the read_oracle_quote / read_oracle_history convention) — the TWAP gate runs first, then the AV-113 single-point gate when also configured, both before the attestation checks, a missing or short oracle account fails closed before any settlement, and an unsatisfied/thin-history/dark feed is TwapGateNotSatisfied (or PriceGateNotSatisfied for the single-point leg) with the tranche and the attestation unconsumed",
         },
         InstructionSpec {
+            // AV-618: the funded-mint milestone slice release — the
+            // program-level entry point for the AV-229 pure-logic
+            // `release_milestone_partial` (until now only the
+            // AV-538/AV-539 settlement-mint legs had handlers). IDL:
+            // discriminator =
+            // sha256("global:release_milestone_partial")[..8] = [74,
+            // 123, 220, 233, 241, 130, 172, 104] — the Anchor
+            // instruction discriminator for the
+            // release_milestone_partial handler (pinned by the
+            // discriminator test below).
+            name: "release_milestone_partial",
+            params: &[
+                ("index", "u8", "instruction param; milestone index"),
+                (
+                    "amount",
+                    "u64",
+                    "instruction param; the slice's funded-unit gross — > 0 and <= the tranche's unclaimed remainder (ReleaseExceedsLocked otherwise)",
+                ),
+            ],
+            method: "Escrow::release_milestone_partial",
+            input_mapping: "authority <- accounts.initializer (signer) — \
+                            the initializer only, along the \
+                            release_milestone initializer-as-authority \
+                            shape; index + amount <- params (amount is \
+                            the slice's funded-unit gross, the AV-229 \
+                            rule: > 0 and <= the tranche's unclaimed \
+                            remainder, ReleaseExceedsLocked otherwise, \
+                            fail-closed — a refused slice settles \
+                            nothing and charges no fee); now <- clock \
+                            sysvar (NOT an instruction param — the \
+                            AV-27 rule, so the initializer cannot \
+                            fast-forward the timelock or the claim \
+                            deadline); the slot timelock reads the \
+                            clock sysvar's slot and is checked first, \
+                            before any gate routing (TimelockNotReached \
+                            while the slot lock is unmet, the AV-116 \
+                            rule, exactly like release_milestone); mint \
+                            <- the vault token account's mint, pinned \
+                            exactly like release_milestone; payout_to \
+                            <- accounts.payout_to; releases the slice \
+                            only after dual confirmation \
+                            (MilestoneNotConfirmed otherwise) and \
+                            in-order, with the quorum and timelock \
+                            gates exactly as for release_milestone; a \
+                            verifier-bound escrow refuses with \
+                            MilestoneVerifierRequired (no verified \
+                            partial path — the AV-538/AV-539 attested \
+                            settled legs are the verifier-bound slice \
+                            routes); a slice past the AV-225 claim \
+                            deadline returns MilestoneClaimExpired and \
+                            writes no state (the settlement legs' \
+                            shape: the error maps straight back, no \
+                            write-on-error); the tranche stays \
+                            unsettled (no released bit) until the \
+                            claimed slices sum to it, and a full \
+                            release_milestone on a partially claimed \
+                            tranche settles exactly the remainder; \
+                            returns (taker_payout, fee) so the program \
+                            can size both transfers (AV-17); emits the \
+                            MilestonePartiallyClaimed indexer event \
+                            (the AV-18/AV-31 settlement shape, from == \
+                            Funded, to == Funded/Released, the \
+                            funded-unit gross payout + fee in \
+                            amounts.payout; no new event kind — a slice \
+                            is not a tranche release, so it never emits \
+                            MilestoneReleased); no GovernanceAction \
+                            variant (no delay routing, the AV-434 \
+                            precedent); no layout / rent change (the \
+                            slice ledger is already stored); AV-555: \
+                            when a TWAP gate is configured (twap_gate \
+                            is Some) the handler routes through \
+                            release_milestone_partial_twap_gated first \
+                            (TWAP > price > plain, the \
+                            release_milestone routing priority) and \
+                            the oracle account travels as the FIRST \
+                            remaining account (remaining_accounts[0]) \
+                            feeding history + quote (history read \
+                            before the quote, the read_oracle_history / \
+                            read_oracle_quote convention) — a missing \
+                            or short oracle account or thin history \
+                            fails closed with TwapGateNotSatisfied \
+                            before any settlement, and a configured \
+                            single-point price gate is enforced next; \
+                            AV-554: when only a price gate is \
+                            configured (price_gate is Some) the handler \
+                            routes through \
+                            release_milestone_partial_price_gated and \
+                            the oracle account travels as the FIRST \
+                            remaining account (remaining_accounts[0], \
+                            the read_oracle_quote convention) — a \
+                            missing or short oracle account fails \
+                            closed with PriceGateNotSatisfied before \
+                            any settlement; ungated escrows take the \
+                            plain path and need no remaining account",
+        },
+        InstructionSpec {
             name: "skip_milestone",
             params: &[("index", "u8", "instruction param; milestone index")],
             method: "Escrow::skip_milestone",
@@ -55483,6 +55579,9 @@ pub(crate) mod anchor_idl_tests {
             // AV-524: the verifier-gated milestone release (AV-210 pure
             // logic, program-wired here).
             "Escrow::release_milestone_verified",
+            // AV-618: the funded-mint milestone slice release (AV-229
+            // pure logic, program-wired here).
+            "Escrow::release_milestone_partial",
             "Escrow::skip_milestone",
             // AV-70: milestone tranche re-split by dual-signed
             // governance (before any settlement).
@@ -56380,6 +56479,11 @@ pub(crate) mod anchor_idl_tests {
                 // now <- clock sysvar, the vault param is asserted
                 // against accounts.vault's key.
                 &"release_milestone_verified",
+                // AV-618: the milestone index plus the slice amount
+                // ride as instruction params; authority <-
+                // accounts.initializer, now <- clock sysvar, mint <-
+                // the vault token account's mint.
+                &"release_milestone_partial",
                 &"skip_milestone",
                 &"adjust_milestone_amounts",
                 // AV-155: the renegotiated tranche amounts ride as the
@@ -64205,6 +64309,78 @@ pub(crate) mod anchor_idl_tests {
             r#"{"name": "rate_expires_at", "type": "u64"}"#,
             r#"{"name": "initializer_signature", "type": {"array": ["u8", 64]}}"#,
             r#"{"name": "taker_signature", "type": {"array": ["u8", 64]}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn release_milestone_partial_instruction_spec_and_idl_pinned() {
+        // AV-618: the INSTRUCTIONS table carries the program-level
+        // entry point for the funded-mint milestone slice release —
+        // the milestone index plus the slice amount as discrete
+        // params, the initializer-as-authority mapping, the clock
+        // sysvar, the slot check first, the TWAP > price > plain
+        // routing with the oracle at remaining_accounts[0], the
+        // verifier-bound refusal, and the
+        // MilestonePartiallyClaimed event — and the checked-in IDL
+        // JSON carries the instruction with the pinned discriminator
+        // and the two args.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_milestone_partial")
+            .expect("INSTRUCTIONS carries release_milestone_partial");
+        assert_eq!(spec.method, "Escrow::release_milestone_partial");
+        assert_eq!(spec.params.len(), 2);
+        assert_eq!(spec.params[0].0, "index");
+        assert_eq!(spec.params[0].1, "u8");
+        assert_eq!(spec.params[1].0, "amount");
+        assert_eq!(spec.params[1].1, "u64");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "clock sysvar",
+            "TimelockNotReached",
+            "checked first",
+            "TWAP > price > plain",
+            "remaining_accounts[0]",
+            "history read",
+            "MilestoneVerifierRequired",
+            "MilestoneClaimExpired",
+            "ReleaseExceedsLocked",
+            "MilestoneNotConfirmed",
+            "MilestonePartiallyClaimed",
+            "(taker_payout, fee)",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The slice's funded-unit gross accumulates into `released`
+        // (the AV-538/AV-539 `amount` precedent) and the index
+        // selects the tranche whose amount accumulates there.
+        assert!(
+            PARAM_FIELD_MAP.contains(&("release_milestone_partial", "amount", "released")),
+            "PARAM_FIELD_MAP carries the amount mapping"
+        );
+        assert!(
+            PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
+            "PARAM_FIELD_MAP carries the index mapping"
+        );
+        assert_eq!(INSTRUCTIONS.len(), 285, "AV-618 adds one instruction");
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"release_milestone_partial\""),
+            "checked-in IDL carries release_milestone_partial"
+        );
+        assert!(
+            idl.contains("[74, 123, 220, 233, 241, 130, 172, 104]"),
+            "checked-in IDL pins the AV-618 discriminator"
+        );
+        for arg in [
+            r#"{"name": "index", "type": "u8"}"#,
+            r#"{"name": "amount", "type": "u64"}"#,
         ] {
             assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
         }
@@ -100449,8 +100625,9 @@ pub(crate) mod anchor_idl_tests {
         // `crank_release_period_with_settlement_rate_oracle`
         // (283 instructions); AV-617 adds
         // `release_with_credential_with_settlement_rate` (284
-        // instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 284, "no new IDL instruction");
+        // instructions); AV-618 adds `release_milestone_partial`
+        // (285 instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 285, "no new IDL instruction");
     }
 
     #[test]
@@ -109482,6 +109659,14 @@ pub(crate) mod anchor_idl_tests {
         // a new accounting path (the release_with_credential
         // precedent).
         ("release_milestone_verified", "index", "released"),
+        // AV-618: the funded-mint slice accumulates into the same
+        // `released` counter — the partial release is a
+        // release_milestone sliced by the AV-229 rule, not a new
+        // accounting path (the AV-538/AV-539 precedents); the
+        // per-tranche ledger records the funded slice. The `index`
+        // selects the tranche and the `amount` is the slice gross.
+        ("release_milestone_partial", "index", "released"),
+        ("release_milestone_partial", "amount", "released"),
         // AV-527: the settled milestone release's tranche
         // accumulates into the same `released` counter — the
         // settled milestone release is a release_milestone with

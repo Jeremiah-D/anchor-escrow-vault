@@ -11618,6 +11618,149 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Release a slice of a milestone's tranche to the taker in the
+    /// funded mint (AV-618 — the program side of the AV-229
+    /// `Escrow::release_milestone_partial` pure logic: until now
+    /// only the settlement-mint legs
+    /// (`release_milestone_partial_with_settlement_rate_oracle`,
+    /// AV-538, and `release_milestone_partial_with_settlement_rate`,
+    /// AV-539) had handlers, so a funded-mint slice was unreachable
+    /// on chain). Only the initializer signs; the milestone must be
+    /// dual-confirmed (`MilestoneNotConfirmed` otherwise) and every
+    /// earlier milestone settled, exactly like `release_milestone`.
+    /// `amount` is the slice's funded-unit gross — `> 0` and `<=`
+    /// the tranche's unclaimed remainder (`ReleaseExceedsLocked`
+    /// otherwise, fail-closed; a refused slice settles nothing and
+    /// charges no fee). The tranche stays unsettled until the
+    /// claimed slices sum to it, and a full `release_milestone` on
+    /// a partially claimed tranche settles exactly the remainder.
+    /// Returns `(taker_payout, fee)` like `release_milestone`.
+    /// `now` reads the clock sysvar (AV-27); the slot timelock
+    /// reads the clock sysvar's slot and is checked first, before
+    /// any gate routing (`TimelockNotReached` while the slot lock
+    /// is unmet, the AV-116 rule, exactly like
+    /// `release_milestone`). AV-555 routing: on a TWAP-gated escrow
+    /// (`twap_gate` is `Some`) the release routes through
+    /// `Escrow::release_milestone_partial_twap_gated` first
+    /// (TWAP > price > plain) — the oracle account travels as the
+    /// first remaining account feeding history + quote (history
+    /// read before the quote; a missing or short oracle account,
+    /// or history that does not cover the full window, fails
+    /// closed with `TwapGateNotSatisfied`, code 186, before any
+    /// settlement), then the AV-113 single-point price gate when
+    /// also configured. AV-554 routing: on a price-gated escrow
+    /// (`price_gate` is `Some`) the release routes through
+    /// `Escrow::release_milestone_partial_price_gated` — the oracle
+    /// account travels as the first remaining account feeding the
+    /// quote (a missing or short oracle account fails closed with
+    /// `PriceGateNotSatisfied`, code 175, before any settlement).
+    /// Ungated escrows take the plain path and need no remaining
+    /// account. A verifier-bound escrow still refuses with
+    /// `MilestoneVerifierRequired` — there is no verified partial
+    /// path; the attested settled legs are the verifier-bound
+    /// slice routes. A slice past the AV-225 claim deadline
+    /// returns `MilestoneClaimExpired` and writes no state (the
+    /// settlement legs' shape: the error maps straight back, no
+    /// write-on-error). Emits `MilestonePartiallyClaimed` (no new
+    /// event kind — the partial family keeps its partial event,
+    /// the AV-229 precedent; a slice is not a tranche release, so
+    /// it never emits `MilestoneReleased`) with the funded-unit
+    /// gross in `payout + fee`.
+    pub fn release_milestone_partial(
+        ctx: Context<ReleaseMilestonePartial>,
+        index: u8,
+        amount: u64,
+    ) -> Result<(u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar (see
+        // `release_milestone`).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param, same
+        // rule as `release_milestone`; checked first, before any gate
+        // routing, and a no-op when no slot lock is configured.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-618: TWAP > price > plain routing, exactly like
+        // `release_milestone` (AV-551/AV-550) — the oracle account
+        // is the first remaining account on either gated leg. The
+        // history is read before the quote (the AV-583/AV-539
+        // partial-leg convention), so a missing or short oracle
+        // account or thin history fails closed with
+        // `TwapGateNotSatisfied`, code 186, not the price gate's
+        // error, before any settlement; the twap-gated entry point
+        // also enforces the AV-113 single-point gate when both are
+        // configured, so the TWAP gate takes precedence in routing.
+        // Ungated escrows take the plain path and need no remaining
+        // account.
+        let (payout, fee) = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            escrow
+                .release_milestone_partial_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_milestone_partial_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_milestone_partial(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    index,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                )
+                .map_err(|e| escrow_error(e))?
+        };
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout`
+        // (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
+        // AV-18: `payout + fee` is the funded-unit gross slice; the
+        // tranche stays unsettled until the slices sum to it.
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::MilestonePartiallyClaimed,
+            from,
+            escrow.state() as u8,
+            payout + fee,
+            fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((payout, fee))
+    }
+
     /// Skip a milestone by mutual agreement (AV-15; mirrors
     /// `Escrow::skip_milestone`). Either the initializer or the taker
     /// signs; the skip executes (tranche refunded to the initializer)
@@ -26436,6 +26579,42 @@ pub struct ReleaseMilestoneVerified<'info> {
     /// build reads its `mint` for the state machine's `MintMismatch`
     /// check; unused on the native-SOL path.
     pub vault_token_account: AccountInfo<'info>,
+}
+
+/// AV-618: accounts for `release_milestone_partial` — the
+/// funded-mint milestone slice release. Mirrors `ReleaseMilestone`
+/// exactly (vault / initializer / taker / payout_to / clock /
+/// vault_token_account): a slice settles through the same account
+/// surface as the whole tranche, only the `amount` param differs.
+#[derive(Accounts)]
+pub struct ReleaseMilestonePartial<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer drives tranche slice releases; the state
+    /// machine enforces the dual-confirmation gate.
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the tranche; receives the funds.
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49; see `Release`). The
+    /// state machine enforces the payout policy on it.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — see `Release`).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
+    // AV-618: when an AV-128 TWAP gate is configured, one further
+    // account travels as `remaining_accounts[0]` — the oracle
+    // account feeding `read_oracle_history` + `read_oracle_quote`
+    // (history read before the quote; missing/short oracle data or
+    // thin history fails closed with `TwapGateNotSatisfied`); the
+    // evaluation slot is read from the Clock sysvar. When only an
+    // AV-113 price gate is configured, the same remaining account
+    // feeds `read_oracle_quote` (missing/short oracle data fails
+    // closed with `PriceGateNotSatisfied`); ungated escrows carry
+    // no remaining accounts.
 }
 
 /// AV-56: declare the periodic subscription release schedule
