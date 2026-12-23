@@ -9377,6 +9377,84 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt in to partial funding (AV-619; mirrors
+    /// `Escrow::with_partial_funding`, AV-220). `Uninitialized`
+    /// only, like the other `initialize_*` opt-ins: the deposit
+    /// path is fixed before any funds move. Attaching the opt-in
+    /// moves the deposit path from `fund` to `fund_partial` —
+    /// installments accumulate while the state stays
+    /// `Uninitialized` (or `Activated` for dual-sig) until they
+    /// sum to the declared amount. Mutually exclusive with the
+    /// AV-111 funding plan in either order
+    /// (`InvalidPartialFunding`, code 351).
+    pub fn initialize_partial_funding(ctx: Context<InitializePartialFunding>) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow.with_partial_funding().map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // No indexer event: pre-fund configuration, like the other
+        // `initialize_*` opt-ins.
+        Ok(())
+    }
+
+    /// Deposit one funding installment (AV-619; mirrors
+    /// `Escrow::fund_partial_with_slot`, AV-220). The initializer
+    /// or their FUND-scoped operator (AV-104 delegation) calls
+    /// this until the installments sum to the declared amount;
+    /// each call accumulates `deposit` into `funded_total`. Full
+    /// check sequence — pause → reentrancy → FUND-scoped authority
+    /// → opt-in presence (`InvalidPartialFunding`, code 351, when
+    /// the escrow never opted in — use `fund`) → state
+    /// (`Uninitialized` non-dual-sig / `Activated`;
+    /// `InvalidStateTransition` otherwise, so a deposit after
+    /// completion is a double fund) → positive amount and
+    /// overfund cap (`AmountMismatch`). While short of the total
+    /// the state stays put; the completing installment flips to
+    /// `Funded` and anchors `fund_at`, the interest clock, the
+    /// deadman clock, and `fund_slot` exactly like `fund` — the
+    /// slot comes from the clock sysvar, never an instruction
+    /// param, so a slot-timelocked escrow measures its lock from
+    /// full funding. The AV-134 funding amount bounds do not gate
+    /// installments (the remaining-amount cap is the installment
+    /// guard, the AV-220 convention).
+    pub fn fund_partial(ctx: Context<FundPartial>, deposit: u64) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-619: `fund_slot` anchors the slot-based relative
+        // timelock at the completing installment's slot — the clock
+        // sysvar's `slot`, never an instruction param (a
+        // caller-supplied slot would let the initializer
+        // fast-forward the lock they configured).
+        let slot = Clock::get()?.slot;
+        let from = escrow.state() as u8;
+        escrow
+            .fund_partial_with_slot(ctx.accounts.authority.key().to_bytes(), deposit, now, slot)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-18: `now` doubles as the event's `at`; the on-chain
+        // event is the `Funded` kind with no amount leg, mirroring
+        // `IndexedEscrow::fund_partial` — an installment short of
+        // the total carries `from == to` (the pre-funding state),
+        // and the completing installment carries the `fund` shape
+        // (`to == Funded`), so the fold seeds the lockup with the
+        // deal size at `Funded`, exactly like `Funded` itself.
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Funded,
+            from,
+            escrow.state() as u8,
+            0,
+            0,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(ctx.accounts.authority.key()),
+        );
+        Ok(())
+    }
+
     /// The taker's bilateral counter-fund (AV-148; mirrors
     /// `Escrow::fund_taker`). `Funded` (or `Activated` on a dual-sig
     /// escrow) only: the taker posts `amount` lamports of collateral
@@ -25881,6 +25959,35 @@ pub struct FundTranche<'info> {
     /// key's wallet / token account into the vault.
     pub authority: Signer<'info>,
     /// CHECK: Solana clock sysvar, read for `now`/`at` (never
+    /// instruction params).
+    pub clock: AccountInfo<'info>,
+}
+
+/// AV-619: accounts for `initialize_partial_funding` — the
+/// initializer opts the escrow into installment funding before
+/// any funds move.
+#[derive(Accounts)]
+pub struct InitializePartialFunding<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer may fix the deposit path; the state
+    /// machine runs the `Uninitialized`-only builder check.
+    pub initializer: Signer<'info>,
+}
+
+/// AV-619: accounts for `fund_partial` — the initializer (or
+/// their FUND-scoped operator) deposits one funding installment.
+#[derive(Accounts)]
+pub struct FundPartial<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// The funding authority — the initializer or their FUND-scoped
+    /// operator (AV-104 delegation); the state machine checks the
+    /// scope. The real build transfers `deposit` from this key's
+    /// wallet / token account into the vault.
+    pub authority: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for `now`/`at` and the
+    /// completing installment's `fund_slot` anchor (never
     /// instruction params).
     pub clock: AccountInfo<'info>,
 }

@@ -15963,12 +15963,49 @@ let fee = self.charge_protocol_fee(net_amount)?;
     /// When the installment completes the total, the escrow flips
     /// to `Funded` and anchors the clocks exactly like
     /// [`Escrow::fund`] (AV-64 funding timestamp, AV-107 interest
-    /// base, AV-116 slot anchor stays `0`, the `fund` default).
+    /// base).
+    ///
+    /// AV-619: the slot-unaware entry point — delegates to
+    /// [`Escrow::fund_partial_with_slot`] with slot `0`, exactly
+    /// like `fund` delegates to `fund_with_slot`. A slot-timelocked
+    /// escrow completed here anchors `fund_slot` at `0` (unlock at
+    /// slot `slot_timelock_slots`); slot-locked escrows should be
+    /// completed via `fund_partial_with_slot` (on-chain: the
+    /// `fund_partial` instruction reads `Clock::slot` and routes
+    /// there).
     pub fn fund_partial(
         &mut self,
         authority: [u8; 32],
         deposit: u64,
         now: u64,
+    ) -> Result<(), EscrowError> {
+        self.fund_partial_with_slot(authority, deposit, now, 0)
+    }
+
+    /// Post one installment deposit with an explicit funding slot
+    /// (AV-619): the slot-aware installment entry point. Identical
+    /// to [`Escrow::fund_partial`] except the installment that
+    /// completes the total also records `slot` as
+    /// [`Escrow::fund_slot`] — the origin the slot-based relative
+    /// timelock ([`Escrow::with_slot_timelock`]) is measured from,
+    /// exactly like [`Escrow::fund_with_slot`] anchors it for the
+    /// single-shot path. An installment that leaves the escrow
+    /// short of `amount` anchors nothing: the lock measures from
+    /// full funding, never from a partial deposit, so `fund_slot`
+    /// stays `0` until the completing installment writes it exactly
+    /// once (a further deposit is `InvalidStateTransition`, so it
+    /// never moves afterwards).
+    ///
+    /// `slot` is the caller's slot (on-chain: the Solana clock
+    /// sysvar's `slot`, never an instruction param — same rule as
+    /// `fund_with_slot`: a caller-supplied slot would let the
+    /// initializer fast-forward the lock they configured).
+    pub fn fund_partial_with_slot(
+        &mut self,
+        authority: [u8; 32],
+        deposit: u64,
+        now: u64,
+        slot: u64,
     ) -> Result<(), EscrowError> {
         // AV-36: reentrancy guard first (see `require_not_reentrant`).
         // AV-46: pause guard first — a paused escrow fails fast,
@@ -15996,6 +16033,11 @@ let fee = self.charge_protocol_fee(net_amount)?;
             self.state = EscrowState::Funded;
             // Anchor the clocks exactly like `fund` (AV-64/AV-107).
             self.fund_at = now;
+            // AV-619: anchor the slot-based relative timelock at the
+            // completing installment's slot (see
+            // `fund_partial_with_slot`) — a short installment never
+            // reaches this arm, so it anchors nothing.
+            self.fund_slot = slot;
             self.interest_accrual_base = now;
         }
         self.touch_deadman_clock(now);
@@ -36945,8 +36987,10 @@ let fee = self.charge_protocol_fee(claimable)?;
     }
 
     /// The Solana slot at which the escrow was funded, recorded by
-    /// [`Escrow::fund_with_slot`]; `0` when the escrow was never
-    /// funded (or was funded via the slot-unaware [`Escrow::fund`]).
+    /// [`Escrow::fund_with_slot`] (or, on a partial-funding escrow,
+    /// by the completing [`Escrow::fund_partial_with_slot`]
+    /// installment, AV-619); `0` when the escrow was never funded
+    /// (or was funded via a slot-unaware entry point).
     /// The origin the slot-based relative timelock is measured from:
     /// payouts unlock at `fund_slot + slot_timelock_slots`.
     pub fn fund_slot(&self) -> u64 {
@@ -54980,6 +55024,35 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "tranche_amount <- param; authority <- accounts.authority (signer) — the initializer or their FUND-scoped operator (AV-104 delegation; Unauthorized otherwise); full check sequence — pause (Paused) -> reentrancy (ReentrantCall) -> FUND-scoped authority -> plan presence (InvalidFundingPlan, code 173, when no plan is attached — use `fund`) -> state (Uninitialized non-dual-sig / Activated / Funded; InvalidStateTransition otherwise) -> positive amount -> tranche budget (FundingTranchesExhausted, code 172, when tranches_used == max_tranches) -> overfund cap; each call accumulates into `funded_total` and consumes one tranche slot; the first call moves Uninitialized -> Funded (Activated -> Funded for dual-sig) and anchors fund_at / the interest clock / the deadman clock exactly like `fund`; later tranches re-enter Funded and touch the deadman clock; emits the TrancheFunded indexer event (from == to == the state after the call; the event carries no amount — the fold seeds the lockup with the deal size at Funded, exactly like `Funded` itself); `now`/`at` <- clock sysvar on the Anchor layer (never instruction params)",
         },
         InstructionSpec {
+            // AV-619: the partial-funding opt-in (AV-220 pure logic,
+            // program-wired here). IDL: discriminator =
+            // sha256("global:initialize_partial_funding")[..8] =
+            // [140, 61, 245, 76, 71, 246, 73, 215] — the Anchor
+            // instruction discriminator for the
+            // initialize_partial_funding handler (pinned by the
+            // discriminator test below).
+            name: "initialize_partial_funding",
+            params: &[],
+            method: "Escrow::with_partial_funding",
+            input_mapping: "no params; authority <- accounts.initializer (signer) — the initializer owns the deposit path; Uninitialized only (InvalidStateTransition once funded — the deposit path is fixed before any funds move; builder-style like the other initialize_* opt-ins); an escrow already carrying an AV-111 funding plan is InvalidPartialFunding (code 351 — the plan and partial funding are mutually exclusive deposit paths, refused in either order); a paused escrow fails fast (Paused); attaching the opt-in moves the deposit path from `fund` to `fund_partial` — `fund` on a partial-funding escrow is InvalidPartialFunding (code 351); no indexer event (pre-fund configuration, the initialize_funding_plan form); the partial_funding flag is rewritten in place — no layout / rent change",
+        },
+        InstructionSpec {
+            // AV-619: one funding installment (AV-220 pure logic,
+            // program-wired here). IDL: discriminator =
+            // sha256("global:fund_partial")[..8] =
+            // [197, 29, 29, 39, 110, 113, 80, 91] — the Anchor
+            // instruction discriminator for the fund_partial handler
+            // (pinned by the discriminator test below).
+            name: "fund_partial",
+            params: &[(
+                "deposit",
+                "u64",
+                "instruction param; the lamports to deposit this call — must be positive (AmountMismatch on zero) and must not push funded_total past the declared amount (AmountMismatch on overfund)",
+            )],
+            method: "Escrow::fund_partial_with_slot",
+            input_mapping: "deposit <- param; authority <- accounts.authority (signer) — the initializer or their FUND-scoped operator (AV-104 delegation; Unauthorized otherwise); full check sequence — scheduled auto-recovery -> pause (Paused) -> reentrancy (ReentrantCall) -> FUND-scoped authority -> opt-in presence (InvalidPartialFunding, code 351, when the escrow never opted in — use `fund`) -> state (Uninitialized non-dual-sig / Activated; InvalidStateTransition otherwise, so a deposit after completion is a double fund) -> positive amount -> overfund cap (AmountMismatch); each call accumulates into `funded_total` and touches the deadman clock; while short of the total the state stays put (Uninitialized, or Activated for dual-sig) and nothing anchors; the completing installment flips to Funded and anchors fund_at / the interest clock / fund_slot exactly like `fund` — `now` and `slot` <- clock sysvar on the Anchor layer (never instruction params, so the initializer cannot fast-forward the slot lock they configured); the AV-134 funding amount bounds do not gate installments (the remaining-amount cap is the installment guard, the AV-220 convention); emits the Funded indexer event on every successful installment (no new event kind — short of the total from == to == the pre-funding state, completing from the pre-funding state to Funded, the `fund` shape; the event carries no amount — the fold seeds the lockup with the deal size at Funded, exactly like `Funded` itself); no layout / rent change (funded_total and fund_slot are already stored)",
+        },
+        InstructionSpec {
             // AV-112: the release-cooling opt-in. IDL:
             // discriminator = sha256("global:initialize_release_cooling")[..8] =
             // [95, 16, 202, 51, 84, 123, 159, 95] — the Anchor
@@ -56166,6 +56239,11 @@ pub(crate) mod anchor_idl_tests {
             // (Uninitialized only) and the per-tranche deposit.
             "Escrow::with_funding_plan",
             "Escrow::fund_tranche",
+            // AV-619: the partial-funding pair — the opt-in builder
+            // (Uninitialized only) and the per-installment deposit
+            // (AV-220 pure logic, program-wired here).
+            "Escrow::with_partial_funding",
+            "Escrow::fund_partial_with_slot",
             // AV-112: the release-cooling trio — the opt-in builder
             // (Uninitialized only), the intent announcement, and the
             // intent veto.
@@ -57214,6 +57292,10 @@ pub(crate) mod anchor_idl_tests {
                 // carries its deposit amount (u64).
                 &"initialize_funding_plan",
                 &"fund_tranche",
+                // AV-619: each installment carries its deposit
+                // amount (u64); the partial-funding opt-in itself
+                // carries no params, so it is not listed here.
+                &"fund_partial",
                 // AV-112: the release-cooling opt-in carries the
                 // window (u64); announce/veto carry no params (the
                 // intent timestamp comes from the clock sysvar).
@@ -64367,7 +64449,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 285, "AV-618 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 287, "AV-619 adds two instructions");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -100626,8 +100708,10 @@ pub(crate) mod anchor_idl_tests {
         // (283 instructions); AV-617 adds
         // `release_with_credential_with_settlement_rate` (284
         // instructions); AV-618 adds `release_milestone_partial`
-        // (285 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 285, "no new IDL instruction");
+        // (285 instructions); AV-619 adds
+        // `initialize_partial_funding` + `fund_partial` (287
+        // instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 287, "no new IDL instruction");
     }
 
     #[test]
@@ -111189,6 +111273,11 @@ pub(crate) mod anchor_idl_tests {
         ("initialize_funding_plan", "total_amount", "funding_plan"),
         ("initialize_funding_plan", "max_tranches", "funding_plan"),
         ("fund_tranche", "tranche_amount", "funded_total"),
+        // AV-619: each installment accumulates into the
+        // `funded_total` tail counter, like each tranche; the
+        // partial-funding opt-in itself carries no param (the
+        // `partial_funding` flag stays a field source).
+        ("fund_partial", "deposit", "funded_total"),
         // AV-112: the release-cooling opt-in writes the
         // `release_cooling_secs` tail field in place (Uninitialized
         // only); announce/veto write `release_intent_at` from the
@@ -145957,6 +146046,196 @@ mod funding_tranche_tests {
                 .unwrap_err(),
             EscrowError::InvalidStateTransition
         );
+    }
+
+    // ---------- AV-619: slot-anchored installments ----------
+
+    #[test]
+    fn fund_partial_with_slot_anchors_only_on_completion() {
+        let mut e = partial_escrow();
+        // A short installment anchors nothing: state, fund_at, and
+        // fund_slot all stay at their pre-funding values.
+        e.fund_partial_with_slot(ALICE, 400_000, T0, 777).unwrap();
+        assert_eq!(e.state(), EscrowState::Uninitialized);
+        assert_eq!(e.funded_total(), 400_000);
+        assert_eq!(e.fund_at(), 0);
+        assert_eq!(e.fund_slot(), 0);
+        // The completing installment anchors fund_at and fund_slot
+        // at its own clock readings, exactly like `fund_with_slot`.
+        e.fund_partial_with_slot(ALICE, 600_000, T0 + 10, 888)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.fund_at(), T0 + 10);
+        assert_eq!(e.fund_slot(), 888);
+        // Written exactly once: a further deposit is a double fund
+        // and never moves the anchor.
+        assert_eq!(
+            e.fund_partial_with_slot(ALICE, 1, T0 + 20, 999)
+                .unwrap_err(),
+            EscrowError::InvalidStateTransition
+        );
+        assert_eq!(e.fund_slot(), 888);
+    }
+
+    #[test]
+    fn fund_partial_with_slot_single_installment_anchors() {
+        // One installment for the whole amount completes at once
+        // and anchors like a single-shot fund.
+        let mut e = partial_escrow();
+        e.fund_partial_with_slot(ALICE, AMOUNT, T0, 4242).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.fund_at(), T0);
+        assert_eq!(e.fund_slot(), 4242);
+    }
+
+    #[test]
+    fn fund_partial_slot_zero_compat_keeps_legacy_anchor() {
+        // The slot-unaware entry point is the slot-0 wrapper: a
+        // completed escrow anchors fund_slot at 0, byte-identical
+        // to the pre-AV-619 behavior.
+        let mut e = partial_escrow();
+        e.fund_partial(ALICE, 400_000, T0).unwrap();
+        assert_eq!(e.fund_slot(), 0);
+        e.fund_partial(ALICE, 600_000, T0 + 10).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.fund_at(), T0 + 10);
+        assert_eq!(e.fund_slot(), 0);
+    }
+
+    #[test]
+    fn fund_partial_with_slot_rejections_mutate_nothing() {
+        let mut e = partial_escrow();
+        e.fund_partial_with_slot(ALICE, 600_000, T0, 100).unwrap();
+        // Zero, overfund, and stranger deposits all refuse before
+        // any write: funded_total, state, and the anchors are
+        // exactly as the first installment left them.
+        assert_eq!(
+            e.fund_partial_with_slot(ALICE, 0, T0 + 1, 200)
+                .unwrap_err(),
+            EscrowError::AmountMismatch
+        );
+        assert_eq!(
+            e.fund_partial_with_slot(ALICE, 400_001, T0 + 1, 200)
+                .unwrap_err(),
+            EscrowError::AmountMismatch
+        );
+        assert_eq!(
+            e.fund_partial_with_slot(MALLORY, 400_000, T0 + 1, 200)
+                .unwrap_err(),
+            EscrowError::Unauthorized
+        );
+        assert_eq!(e.state(), EscrowState::Uninitialized);
+        assert_eq!(e.funded_total(), 600_000);
+        assert_eq!(e.fund_at(), 0);
+        assert_eq!(e.fund_slot(), 0);
+        // No opt-in: the classic escrow refuses the installment
+        // path with the partial-funding error, untouched.
+        let mut classic = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT).unwrap();
+        assert_eq!(
+            classic
+                .fund_partial_with_slot(ALICE, AMOUNT, T0, 100)
+                .unwrap_err(),
+            EscrowError::InvalidPartialFunding
+        );
+        assert_eq!(classic.state(), EscrowState::Uninitialized);
+        assert_eq!(classic.funded_total(), 0);
+        assert_eq!(classic.fund_slot(), 0);
+    }
+
+    #[test]
+    fn fund_partial_with_slot_slot_lock_measures_from_completion() {
+        // A slot-timelocked partial escrow: the lock opens
+        // `slot_timelock_slots` after the completing installment's
+        // slot — not from slot 0 (the pre-AV-619 void lock) and
+        // not from the first installment.
+        let mut e = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_slot_timelock(100)
+            .unwrap()
+            .with_partial_funding()
+            .unwrap();
+        e.fund_partial_with_slot(ALICE, 400_000, T0, 1_000).unwrap();
+        e.fund_partial_with_slot(ALICE, 600_000, T0 + 10, 5_000)
+            .unwrap();
+        assert_eq!(e.fund_slot(), 5_000);
+        assert_eq!(e.slot_unlock_slot(), 5_100);
+        assert!(!e.is_slot_unlock_eligible(5_099));
+        assert!(e.is_slot_unlock_eligible(5_100));
+    }
+
+    #[test]
+    fn partial_funding_instruction_specs_and_idl_pinned() {
+        // AV-619: the INSTRUCTIONS table carries the partial-funding
+        // pair — the no-param opt-in and the deposit-param
+        // installment, the clock-sysvar now/slot mapping, the
+        // completing-installment fund_slot anchor, and the Funded
+        // event shape — and the checked-in IDL JSON carries both
+        // instructions with the pinned discriminators.
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_partial_funding")
+            .expect("INSTRUCTIONS carries initialize_partial_funding");
+        assert_eq!(spec.method, "Escrow::with_partial_funding");
+        assert_eq!(spec.params.len(), 0);
+        for phrase in [
+            "accounts.initializer (signer)",
+            "InvalidPartialFunding (code 351",
+            "no indexer event",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("initialize_partial_funding"),
+            [140, 61, 245, 76, 71, 246, 73, 215],
+            "sha256(\"global:initialize_partial_funding\")[..8]"
+        );
+        let spec = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "fund_partial")
+            .expect("INSTRUCTIONS carries fund_partial");
+        assert_eq!(spec.method, "Escrow::fund_partial_with_slot");
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].0, "deposit");
+        assert_eq!(spec.params[0].1, "u64");
+        for phrase in [
+            "accounts.authority (signer)",
+            "clock sysvar",
+            "never instruction params",
+            "fund_slot",
+            "InvalidPartialFunding, code 351",
+            "AmountMismatch",
+            "Funded indexer event",
+            "from == to",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("fund_partial"),
+            [197, 29, 29, 39, 110, 113, 80, 91],
+            "sha256(\"global:fund_partial\")[..8]"
+        );
+        assert_eq!(
+            crate::anchor_idl_tests::INSTRUCTIONS.len(),
+            287,
+            "AV-619 adds two instructions"
+        );
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        for needle in [
+            "\"name\": \"initialize_partial_funding\"",
+            "[140, 61, 245, 76, 71, 246, 73, 215]",
+            "\"name\": \"fund_partial\"",
+            "[197, 29, 29, 39, 110, 113, 80, 91]",
+            r#"{"name": "deposit", "type": "u64"}"#,
+        ] {
+            assert!(idl.contains(needle), "checked-in IDL carries {needle}");
+        }
     }
 
     #[test]

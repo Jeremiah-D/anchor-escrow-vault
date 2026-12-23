@@ -22,6 +22,13 @@
 //!   signature (or an idempotent re-affirmation) emits nothing — the
 //!   indexer learns both signatures landed from the one `Activated`
 //!   event.
+//! - `fund_partial` (AV-619) emits [`EscrowEventKind::Funded`] on
+//!   every successful installment — no new event kind: an
+//!   installment short of the total carries `from == to ==` the
+//!   pre-funding state (`Uninitialized`, or `Activated` for
+//!   dual-sig), and the completing installment carries the `fund`
+//!   shape (`to == Funded`), all amounts zero exactly like `Funded`
+//!   itself.
 //! - `attest` emits [`EscrowEventKind::Attested`] when it records a *new*
 //!   attestation (the quorum's approval count grows). Duplicate
 //!   attestations are idempotent in the state machine and emit nothing.
@@ -5872,6 +5879,15 @@ impl IndexedEscrow {
         max_tranches: u8,
     ) -> Result<Self, EscrowError> {
         self.inner.with_funding_plan(total_amount, max_tranches)?;
+        Ok(self)
+    }
+
+    /// Opt in to partial funding (mirrors
+    /// [`Escrow::with_partial_funding`](crate::Escrow::with_partial_funding),
+    /// AV-220; the mirror itself is AV-619). Configuration: emits
+    /// no event.
+    pub fn with_partial_funding(mut self) -> Result<Self, EscrowError> {
+        self.inner = self.inner.with_partial_funding()?;
         Ok(self)
     }
 
@@ -13700,6 +13716,84 @@ impl IndexedEscrow {
             None,
             Some(authority),
         );
+        Ok(())
+    }
+
+    /// Post one installment deposit (mirrors
+    /// [`Escrow::fund_partial`](crate::Escrow::fund_partial),
+    /// AV-220; the mirror itself is AV-619). Emits
+    /// [`EscrowEventKind::Funded`] on every successful installment
+    /// — no new event kind: an installment short of the total
+    /// carries `from == to ==` the pre-funding state
+    /// (`Uninitialized`, or `Activated` for dual-sig — pure deposit
+    /// bookkeeping, not a lifecycle move), and the completing
+    /// installment carries the `fund` shape (`from` the
+    /// pre-funding state, `to == Funded`). The event carries
+    /// [`EventAmounts::none`], exactly like `Funded` itself: the
+    /// fold seeds the lockup with the deal size at `Funded`, so an
+    /// installment carries no amount leg. The AV-182 memo note
+    /// stamps only on the completing installment, like `fund`.
+    /// `at` is both the event timestamp and the state machine's
+    /// `now`. The actor is the funding initializer (or their
+    /// FUND-scoped operator). A rejected installment changes
+    /// nothing, so a failed call emits nothing.
+    pub fn fund_partial(
+        &mut self,
+        authority: [u8; 32],
+        deposit: u64,
+        now: u64,
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        self.fund_partial_with_slot(authority, deposit, now, 0, at)
+    }
+
+    /// Post one installment deposit with an explicit funding slot
+    /// (mirrors
+    /// [`Escrow::fund_partial_with_slot`](crate::Escrow::fund_partial_with_slot),
+    /// AV-619): the slot-aware installment mirror, exactly like
+    /// [`IndexedEscrow::fund_partial`] except the completing
+    /// installment anchors `fund_slot` at `slot` (on-chain: the
+    /// clock sysvar's `slot`, never an instruction param). An
+    /// installment short of the total anchors nothing.
+    pub fn fund_partial_with_slot(
+        &mut self,
+        authority: [u8; 32],
+        deposit: u64,
+        now: u64,
+        slot: u64,
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        let from = self.inner.state();
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(now);
+        if let Err(e) = self
+            .inner
+            .fund_partial_with_slot(authority, deposit, now, slot)
+        {
+            self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+            return Err(e);
+        }
+        self.emit_auto_unpause(pause_state, now, auto_unpaused);
+        let to = self.inner.state();
+        self.push_event(
+            EscrowEventKind::Funded,
+            from,
+            to,
+            EventAmounts::none(),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the funded amount — stamped
+        // only once the installments complete, like `fund`.
+        if to == EscrowState::Funded {
+            self.stamp_memo(MemoTransition::Fund, self.inner.amount());
+        }
         Ok(())
     }
 
@@ -25566,6 +25660,113 @@ mod event_tests {
             "amounts"
         );
         assert_eq!(event.at, at, "at");
+    }
+
+    // ----- AV-619: partial-funding installment mirror -----
+
+    fn partial_indexed() -> IndexedEscrow {
+        indexed(1_000_000).with_partial_funding().unwrap()
+    }
+
+    #[test]
+    fn fund_partial_emits_funded_from_eq_to_until_completion() {
+        let mut e = partial_indexed();
+        // The opt-in is configuration: only Initialized so far.
+        assert_eq!(e.events().len(), 1);
+        // A short installment emits Funded with from == to ==
+        // Uninitialized and no amount leg.
+        e.fund_partial(ALICE, 400_000, T0 + 1, T0 + 1).unwrap();
+        assert_event(
+            &last(&e),
+            EscrowEventKind::Funded,
+            1,
+            EscrowState::Uninitialized,
+            EscrowState::Uninitialized,
+            0,
+            0,
+            0,
+            T0 + 1,
+        );
+        assert_eq!(e.inner().state(), EscrowState::Uninitialized);
+        assert_eq!(e.inner().funded_total(), 400_000);
+        // The completing installment carries the `fund` shape.
+        e.fund_partial(ALICE, 600_000, T0 + 2, T0 + 2).unwrap();
+        assert_event(
+            &last(&e),
+            EscrowEventKind::Funded,
+            2,
+            EscrowState::Uninitialized,
+            EscrowState::Funded,
+            0,
+            0,
+            0,
+            T0 + 2,
+        );
+        assert_eq!(e.inner().state(), EscrowState::Funded);
+        // Slot-unaware mirror: the legacy slot-0 anchor.
+        assert_eq!(e.inner().fund_slot(), 0);
+    }
+
+    #[test]
+    fn fund_partial_with_slot_anchors_slot_on_completion() {
+        let mut e = partial_indexed();
+        e.fund_partial_with_slot(ALICE, 400_000, T0 + 1, 777, T0 + 1)
+            .unwrap();
+        assert_eq!(
+            e.inner().fund_slot(),
+            0,
+            "short installment anchors nothing"
+        );
+        e.fund_partial_with_slot(ALICE, 600_000, T0 + 2, 888, T0 + 2)
+            .unwrap();
+        assert_eq!(e.inner().state(), EscrowState::Funded);
+        assert_eq!(e.inner().fund_slot(), 888);
+        assert_event(
+            &last(&e),
+            EscrowEventKind::Funded,
+            2,
+            EscrowState::Uninitialized,
+            EscrowState::Funded,
+            0,
+            0,
+            0,
+            T0 + 2,
+        );
+    }
+
+    #[test]
+    fn fund_partial_rejections_emit_nothing() {
+        let mut e = partial_indexed();
+        e.fund_partial(ALICE, 600_000, T0 + 1, T0 + 1).unwrap();
+        let before = e.events().len();
+        // Zero, overfund, and stranger installments refuse and
+        // emit nothing; the escrow is exactly as before.
+        assert_eq!(
+            e.fund_partial(ALICE, 0, T0 + 2, T0 + 2).unwrap_err(),
+            EscrowError::AmountMismatch
+        );
+        assert_eq!(
+            e.fund_partial(ALICE, 400_001, T0 + 2, T0 + 2).unwrap_err(),
+            EscrowError::AmountMismatch
+        );
+        assert_eq!(
+            e.fund_partial(MALLORY, 400_000, T0 + 2, T0 + 2)
+                .unwrap_err(),
+            EscrowError::Unauthorized
+        );
+        assert_eq!(e.events().len(), before);
+        assert_eq!(e.inner().funded_total(), 600_000);
+        assert_eq!(e.inner().state(), EscrowState::Uninitialized);
+        // No opt-in: the classic escrow refuses, emitting nothing
+        // past Initialized.
+        let mut classic = indexed(1_000_000);
+        assert_eq!(
+            classic
+                .fund_partial(ALICE, 1_000_000, T0 + 1, T0 + 1)
+                .unwrap_err(),
+            EscrowError::InvalidPartialFunding
+        );
+        assert_eq!(classic.events().len(), 1);
     }
 
     // ----- AV-182: Memo program audit trail -----

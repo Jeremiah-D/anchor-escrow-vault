@@ -2098,6 +2098,20 @@
       ]
     },
     {
+      "name": "initialize_partial_funding",
+      "discriminator": [140, 61, 245, 76, 71, 246, 73, 215],
+      "accounts": [],
+      "args": []
+    },
+    {
+      "name": "fund_partial",
+      "discriminator": [197, 29, 29, 39, 110, 113, 80, 91],
+      "accounts": [],
+      "args": [
+        {"name": "deposit", "type": "u64"}
+      ]
+    },
+    {
       "name": "initialize_release_cooling",
       "discriminator": [95, 16, 202, 51, 84, 123, 159, 95],
       "accounts": [],
