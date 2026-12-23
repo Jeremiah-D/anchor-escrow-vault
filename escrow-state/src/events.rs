@@ -6981,6 +6981,237 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release `amount` through the credential gate in the
+    /// settlement mint at a dual-signed rate (mirrors
+    /// [`Escrow::release_with_credential_with_settlement_rate`],
+    /// AV-617 — the AV-525 rate gate in front of the AV-212
+    /// credential gate). Emits `Released` with the settle-unit
+    /// gross (`payout + fee`) in `amounts.payout` exactly like
+    /// [`IndexedEscrow::release_with_settlement_rate`] — the
+    /// settled credentialed release is a release, not a new
+    /// accounting path: the funded counters (`released`,
+    /// `penalty_paid`) still move in funded units, and the
+    /// penalty leg is observable via the `penalty_paid` counter
+    /// like the plain release path. Returns the
+    /// [`SettledRelease`] — the taker payout, the protocol fee
+    /// leg, and the late-delivery penalty leg, each in
+    /// settlement-mint units. `at` is both the event timestamp
+    /// and the state machine's `now` (AV-27 timelock gate).
+    /// A failed attestation or credential emits nothing and
+    /// moves nothing.
+    pub fn release_with_credential_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &crate::ReleaseCredential,
+        is_revoked: &dyn Fn(&crate::ReleaseCredential) -> bool,
+        rate_attestation: &crate::SettlementRateAttestation,
+        at: u64,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_with_credential_with_settlement_rate(
+            authority,
+            at,
+            amount,
+            mint,
+            payout_to,
+            credential,
+            is_revoked,
+            rate_attestation,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event exactly
+        // like the plain settled release's, saturating rather than
+        // wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount — in
+        // settle units here, like the event above.
+        self.stamp_memo(MemoTransition::Release, gross);
+        Ok(settled)
+    }
+
+    /// Release `amount` through the credential gate in the
+    /// settlement mint at a dual-signed rate, through the AV-113
+    /// oracle price gate (mirrors
+    /// [`Escrow::release_with_credential_with_settlement_rate_price_gated`],
+    /// AV-617). The price gate runs first, before the rate gate
+    /// and the credential verification; a gate failure emits
+    /// nothing, moves nothing, and consumes neither attestation.
+    /// Otherwise amounts follow
+    /// [`IndexedEscrow::release_with_credential_with_settlement_rate`]:
+    /// the settle-unit gross rides `Released`, no new event kind.
+    ///
+    /// [`Escrow::release_with_credential_with_settlement_rate_price_gated`]: crate::Escrow::release_with_credential_with_settlement_rate_price_gated
+    /// [`IndexedEscrow::release_with_credential_with_settlement_rate`]: IndexedEscrow::release_with_credential_with_settlement_rate
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_with_credential_with_settlement_rate_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &crate::ReleaseCredential,
+        is_revoked: &dyn Fn(&crate::ReleaseCredential) -> bool,
+        rate_attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_with_credential_with_settlement_rate_price_gated(
+                authority,
+                at,
+                amount,
+                mint,
+                payout_to,
+                credential,
+                is_revoked,
+                rate_attestation,
+                feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event exactly
+        // like the plain settled release's, saturating rather than
+        // wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount — in
+        // settle units here, like the event above.
+        self.stamp_memo(MemoTransition::Release, gross);
+        Ok(settled)
+    }
+
+    /// Release `amount` through the credential gate in the
+    /// settlement mint at a dual-signed rate, through the AV-128
+    /// TWAP price gate (mirrors
+    /// [`Escrow::release_with_credential_with_settlement_rate_twap_gated`],
+    /// AV-617). The TWAP gate runs first, then the AV-113
+    /// single-point price gate when also configured, both before
+    /// the rate gate and the credential verification; a gate
+    /// failure emits nothing, moves nothing, and consumes neither
+    /// attestation. Otherwise amounts follow
+    /// [`IndexedEscrow::release_with_credential_with_settlement_rate`]:
+    /// the settle-unit gross rides `Released`, no new event kind.
+    ///
+    /// [`Escrow::release_with_credential_with_settlement_rate_twap_gated`]: crate::Escrow::release_with_credential_with_settlement_rate_twap_gated
+    /// [`IndexedEscrow::release_with_credential_with_settlement_rate`]: IndexedEscrow::release_with_credential_with_settlement_rate
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_with_credential_with_settlement_rate_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &crate::ReleaseCredential,
+        is_revoked: &dyn Fn(&crate::ReleaseCredential) -> bool,
+        rate_attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_with_credential_with_settlement_rate_twap_gated(
+                authority,
+                at,
+                now_slot,
+                amount,
+                mint,
+                payout_to,
+                credential,
+                is_revoked,
+                rate_attestation,
+                feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the `Released` event exactly
+        // like the plain settled release's, saturating rather than
+        // wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::Released,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the gross moved amount — in
+        // settle units here, like the event above.
+        self.stamp_memo(MemoTransition::Release, gross);
+        Ok(settled)
+    }
+
     /// Release `amount` in the settlement mint at a dual-signed
     /// rate (mirrors [`Escrow::release_with_settlement_rate`],
     /// AV-525 — the program side of the AV-217 pure-logic gate).

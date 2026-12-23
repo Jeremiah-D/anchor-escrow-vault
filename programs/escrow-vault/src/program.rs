@@ -481,6 +481,232 @@ pub mod escrow_vault {
         Ok((payout, fee))
     }
 
+    /// Release `amount` of the locked funds to the taker through
+    /// the credential gate in the settlement mint at a
+    /// dual-signed rate (AV-617 — the settled credentialed
+    /// variant: the AV-525 rate gate in front of the AV-212
+    /// credential gate, the credential-family counterpart of
+    /// AV-527's settled milestone release). The initializer
+    /// signs (or their RELEASE-scoped operator, AV-104); the
+    /// taker is qualified by one issuer credential (`taker`,
+    /// `credential_expires_at`, `signature` — the credential's
+    /// three fields as discrete instruction params, since
+    /// `ReleaseCredential` carries no AnchorSerialize derive)
+    /// plus the issuer's revocation verdict, read out of
+    /// `accounts.revocation_registry` exactly like
+    /// `release_with_credential`; the rate quote's six fields
+    /// ride as discrete params too (`settle_mint`, `numerator`,
+    /// `denominator`, `rate_expires_at`,
+    /// `initializer_signature`, `taker_signature` — the two
+    /// `expires_at` fields are renamed
+    /// `credential_expires_at` / `rate_expires_at` so each
+    /// deadline rides as its own param, the AV-527 precedent).
+    /// The issuer itself does not sign — the credential
+    /// signature is its authorization — and the taker does not
+    /// sign the transaction: the "dual" signing lives in the
+    /// rate attestation's two Ed25519 signatures. `now` reads
+    /// the clock sysvar (AV-27), so the initializer cannot
+    /// fast-forward either attestation's expiry; the slot
+    /// timelock reads the clock sysvar's slot exactly like
+    /// `release` (AV-116) and is checked first, before the
+    /// TWAP/price routing and either attestation. Partial
+    /// releases accumulate in `vault.released` (funded units)
+    /// and leave the escrow `Funded`; the closing one moves it
+    /// to `Released`. Returns `(taker_payout, fee, penalty)` —
+    /// the three settle-unit legs (the AV-191 referral share
+    /// rides inside the fee leg; the penalty leg is zero when
+    /// no late confirmation was recorded). Emits `Released`
+    /// (no new event kind) with the settle-unit gross.
+    ///
+    /// When an AV-128 TWAP gate is configured, the release
+    /// routes through
+    /// `Escrow::release_with_credential_with_settlement_rate_twap_gated`
+    /// first (TWAP > price > plain, the credential leg's
+    /// routing priority) and the gate oracle account travels
+    /// as the first remaining account —
+    /// `ctx.remaining_accounts[0]`, exactly like the credential
+    /// leg — feeding quote + history via `read_oracle_quote` /
+    /// `read_oracle_history` (history read before the quote; a
+    /// missing or short gate oracle account, or history that
+    /// does not cover the full window, fails closed with
+    /// `TwapGateNotSatisfied`); a configured AV-113
+    /// single-point gate is enforced next, inside the same
+    /// entry point. When only an AV-113 price gate is
+    /// configured, the release routes through
+    /// `Escrow::release_with_credential_with_settlement_rate_price_gated`
+    /// with the same oracle account slot feeding the quote via
+    /// `read_oracle_quote` (missing/short oracle data fails
+    /// closed with `PriceGateNotSatisfied`). The gates run
+    /// before the rate gate and the credential verification,
+    /// and a gate failure consumes neither attestation.
+    /// Ungated escrows take the plain path with no oracle
+    /// account expected or read.
+    pub fn release_with_credential_with_settlement_rate(
+        ctx: Context<ReleaseWithCredentialWithSettlementRate>,
+        amount: u64,
+        taker: Pubkey,
+        credential_expires_at: u64,
+        signature: Vec<u8>,
+        settle_mint: Pubkey,
+        numerator: u64,
+        denominator: u64,
+        rate_expires_at: u64,
+        initializer_signature: [u8; 64],
+        taker_signature: [u8; 64],
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar —
+        // never an instruction param, so the initializer cannot
+        // fast-forward either attestation's expiry (and the slot
+        // lock with it).
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-116: the slot-based relative timelock gates the payout
+        // on the clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Checked first, before the
+        // TWAP/price routing and either attestation.
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // The credential's signature rides as bytes (Vec<u8>, the
+        // release_with_credential shape) and must be exactly 64
+        // bytes — a wrong length is CredentialInvalid, never a
+        // panic.
+        let sig: [u8; 64] = signature
+            .try_into()
+            .map_err(|_| escrow_error(escrow_state::EscrowError::CredentialInvalid))?;
+        let credential = escrow_state::ReleaseCredential {
+            taker: taker.to_bytes(),
+            expires_at: credential_expires_at,
+            signature: sig,
+        };
+        // AV-617: the rate attestation's six fields ride as
+        // discrete instruction params (the release_with_credential
+        // precedent: SettlementRateAttestation carries no
+        // AnchorSerialize derive, so the whole struct is never a
+        // param). The signatures are verified by the state machine
+        // against the escrow's live initializer and taker — a quote
+        // signed by anyone else settles nothing.
+        let rate_attestation = escrow_state::SettlementRateAttestation {
+            settle_mint: settle_mint.to_bytes(),
+            numerator,
+            denominator,
+            expires_at: rate_expires_at,
+            initializer_signature,
+            taker_signature,
+        };
+        // AV-523: the revocation verdict comes from the issuer's
+        // registry account — never a caller-supplied boolean. The
+        // registry lists revoked credential messages; membership is
+        // the verdict. Borrowed once and shared by the callback, so
+        // the verdict the pure logic sees is the verdict this
+        // account states.
+        let registry_data = ctx.accounts.revocation_registry.try_borrow_data()?;
+        // AV-617: route through the TWAP gate when one is
+        // configured — the gate oracle account is the first
+        // remaining account, exactly like the credential leg, read
+        // with the same `read_oracle_quote` / `read_oracle_history`
+        // convention as the gated `release` (missing/short gate
+        // oracle data or thin history fails closed with
+        // `TwapGateNotSatisfied`, code 186, a dark oracle fails
+        // the gate, never passes silently), and the evaluation
+        // slot comes from the Clock sysvar — never an instruction
+        // param, so the initializer cannot pick a friendlier
+        // window. The twap-gated entry point also enforces the
+        // AV-113 single-point gate when both are configured, so
+        // the TWAP gate takes precedence in routing. History is
+        // read before the quote so a missing or short gate oracle
+        // account fails closed as `TwapGateNotSatisfied` (the
+        // `read_oracle_history` mapping), not the price gate's
+        // error. A gate failure consumes neither attestation.
+        // When only a price gate is configured, route through the
+        // price gate first — the gate oracle account is the first
+        // remaining account, read with the same `read_oracle_quote`
+        // convention as the gated credential leg (missing/short
+        // gate oracle data is `PriceGateNotSatisfied`, code 175),
+        // so a price-gated escrow cannot be paid out around the
+        // market condition by switching denomination to this
+        // settled credential leg. A gate failure consumes neither
+        // attestation. Ungated escrows take the plain path.
+        let settled = if escrow.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            escrow
+                .release_with_credential_with_settlement_rate_twap_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    slot,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &credential,
+                    &|c| escrow_state::credential_is_revoked(&registry_data, c),
+                    &rate_attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else if escrow.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow
+                .release_with_credential_with_settlement_rate_price_gated(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &credential,
+                    &|c| escrow_state::credential_is_revoked(&registry_data, c),
+                    &rate_attestation,
+                    &feed,
+                )
+                .map_err(|e| escrow_error(e))?
+        } else {
+            escrow
+                .release_with_credential_with_settlement_rate(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    now,
+                    amount,
+                    vault_token_mint(&ctx.accounts.vault_token_account),
+                    ctx.accounts.payout_to.key().to_bytes(),
+                    &credential,
+                    &|c| escrow_state::credential_is_revoked(&registry_data, c),
+                    &rate_attestation,
+                )
+                .map_err(|e| escrow_error(e))?
+        };
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) — see `release`.
+        // AV-18: `settled.payout + settled.fee` is the settle-unit
+        // gross; partial releases carry from == to == Funded, the
+        // closing one to == Released. The gross saturates rather
+        // than wraps: each leg is a floored conversion that
+        // saturates at u64::MAX on a pathological rate (see
+        // `SettlementRate::convert`), so the event gross saturates
+        // with it. The penalty leg rides the return tuple (and the
+        // funded-unit `penalty_paid` counter) — the `Released`
+        // event carries the gross + fee shape like `release`.
+        let gross = settled.payout.saturating_add(settled.fee);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Released,
+            from,
+            escrow.state() as u8,
+            gross,
+            settled.fee,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((settled.payout, settled.fee, settled.penalty))
+    }
+
     /// Release `amount` of the locked funds to the taker in the
     /// settlement mint at a dual-signed rate (AV-525 — the program
     /// side of the AV-217 pure-logic
@@ -23329,6 +23555,73 @@ pub struct ReleaseWithCredential<'info> {
     // remaining account feeds quote + history via
     // `read_oracle_quote` / `read_oracle_history` (missing/short
     // oracle data fails closed with `TwapGateNotSatisfied`).
+}
+
+/// AV-617: accounts for
+/// `release_with_credential_with_settlement_rate` — the settled
+/// credential-gated release. Mirrors `ReleaseWithCredential`
+/// exactly (vault/initializer/taker/payout_to/clock/
+/// revocation_registry/vault_token_account): the issuer itself
+/// is not an account here — its authorization is the credential
+/// signature, verified by the state machine against the bound
+/// `credential_issuer`, and its revocation verdict is read out
+/// of `revocation_registry` — and the taker itself is
+/// deliberately *not* a signer: the rate attestation's two
+/// Ed25519 signatures (initializer + taker over the canonical
+/// quote message) are its authorization, so a taker that cannot
+/// sign on chain never blocks the release; both attestations'
+/// fields ride as discrete instruction params (see the
+/// handler).
+#[derive(Accounts)]
+pub struct ReleaseWithCredentialWithSettlementRate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    pub initializer: Signer<'info>,
+    /// CHECK: beneficiary of the release; receives the funds. The
+    /// credential's taker must equal the escrow's taker (checked by
+    /// the state machine, `CredentialInvalid` otherwise), and the
+    /// rate attestation's taker signature must verify against the
+    /// escrow's taker (`SettlementRateInvalid` otherwise).
+    pub taker: AccountInfo<'info>,
+    /// CHECK: explicit payout destination (AV-49). The state machine
+    /// requires it to satisfy the escrow's payout policy: the taker,
+    /// or a member of the payout allowlist when one is configured
+    /// (`PayoutNotAllowlisted`, code 127, otherwise). Passed as an
+    /// account (not a param) so the IDL names the destination.
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock gate
+    /// (never an instruction param — a caller-supplied timestamp
+    /// would let the initializer fast-forward the lock and either
+    /// attestation's expiry).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: the issuer's revocation registry — the account whose
+    /// data carries the revocation verdict for the presented
+    /// credential (a sequence of REVOCATION_ENTRY_LEN-byte revoked
+    /// credential messages; empty revokes nothing, malformed reads
+    /// as revoked, fail-closed). The real build pins this account to
+    /// the issuer's registry (e.g. a PDA seeded by the issuer key);
+    /// the skeleton reads the account data as the issuer's verdict,
+    /// the read_oracle_quote precedent for caller-supplied external
+    /// accounts. Never a caller-supplied boolean: the holder must
+    /// never self-assert "not revoked".
+    pub revocation_registry: AccountInfo<'info>,
+    /// CHECK: the vault's SPL token account. The real build reads
+    /// this account's `mint` and the state machine requires it to
+    /// equal the bound `vault.mint` (`MintMismatch` otherwise).
+    /// Unused on the native-SOL path — the state machine then
+    /// requires `None`.
+    pub vault_token_account: AccountInfo<'info>,
+    // AV-617: when an AV-113 price gate is configured, one further
+    // account travels as a remaining account —
+    // `remaining_accounts[0]` is the oracle account feeding
+    // `read_oracle_quote` (missing/short oracle data fails
+    // closed with `PriceGateNotSatisfied`), exactly like the
+    // credential leg; ungated escrows carry no remaining
+    // accounts. When an AV-128 TWAP gate is configured (taking
+    // precedence), the same remaining account feeds quote +
+    // history via `read_oracle_quote` / `read_oracle_history`
+    // (missing/short oracle data fails closed with
+    // `TwapGateNotSatisfied`).
 }
 
 /// AV-525: accounts for `release_with_settlement_rate` — the

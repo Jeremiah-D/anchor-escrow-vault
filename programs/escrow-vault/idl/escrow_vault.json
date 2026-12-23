@@ -97,6 +97,23 @@
       ]
     },
     {
+      "name": "release_with_credential_with_settlement_rate",
+      "discriminator": [7, 4, 17, 45, 251, 206, 82, 113],
+      "accounts": [],
+      "args": [
+        {"name": "amount", "type": "u64"},
+        {"name": "taker", "type": "publicKey"},
+        {"name": "credential_expires_at", "type": "u64"},
+        {"name": "signature", "type": {"vec": "u8"}},
+        {"name": "settle_mint", "type": "publicKey"},
+        {"name": "numerator", "type": "u64"},
+        {"name": "denominator", "type": "u64"},
+        {"name": "rate_expires_at", "type": "u64"},
+        {"name": "initializer_signature", "type": {"array": ["u8", 64]}},
+        {"name": "taker_signature", "type": {"array": ["u8", 64]}}
+      ]
+    },
+    {
       "name": "release_with_settlement_rate",
       "discriminator": [62, 191, 152, 57, 45, 8, 235, 43],
       "accounts": [],

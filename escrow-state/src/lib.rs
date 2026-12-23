@@ -13183,6 +13183,250 @@ impl Escrow {
         )
     }
 
+    /// Release through the credential gate in the settlement
+    /// mint at a dual-signed rate (AV-617): the settled
+    /// credentialed variant — the AV-525
+    /// `release_with_settlement_rate` rate gate in front of the
+    /// AV-212 `release_with_credential` credential gate,
+    /// settling the release the credentialed way and converting
+    /// the legs the AV-525 way. Before this entry point an
+    /// escrow bound to both a credential issuer and a settlement
+    /// mint had no path that paid out in the settlement mint:
+    /// the credential leg settles only in funded units, and the
+    /// settlement leg is refused by the credential routing gate
+    /// inside `release_impl` (`CredentialGateRequired`) — the
+    /// milestone family closed the same gap for its verifier
+    /// gate in AV-527. Check order: the settlement-mint gate
+    /// first (unbound mint is `SettlementMintNotBound`, then the
+    /// live allowlist, then the rate verification — expiry
+    /// first, mint binding and zero denominator, both
+    /// signatures last), then the credential block in the
+    /// AV-212 inner order (gate bound, then credential expiry,
+    /// revocation, taker binding and signature — see
+    /// [`verify_release_credential`]), then the shared
+    /// settlement with the credential gate open. A failed
+    /// attestation or credential settles nothing and charges no
+    /// fee: every check above runs before `release_impl`
+    /// touches any balance, and the credential is not consumed
+    /// by a failure. Returns the [`SettledRelease`] — the taker
+    /// payout, the protocol fee leg, and the late-delivery
+    /// penalty leg, each in settlement-mint units; the funded
+    /// counters (`released`, `penalty_paid`) still move in
+    /// funded units, so funded-unit conservation remains the
+    /// audited identity and the settle-unit legs are transfer
+    /// sizings. Both attestations are reusable within their
+    /// validity windows and re-verified on every call. Note:
+    /// neither market gate is evaluated on this path itself —
+    /// when an AV-128 TWAP gate is configured the handler routes
+    /// through
+    /// [`Escrow::release_with_credential_with_settlement_rate_twap_gated`]
+    /// (TWAP first, then the AV-113 price gate when also
+    /// configured), and when only the price gate is configured
+    /// through
+    /// [`Escrow::release_with_credential_with_settlement_rate_price_gated`],
+    /// both evaluating the gate before this rate gate, so
+    /// switching denomination cannot bypass the market
+    /// condition the plain credentialed routing enforces.
+    pub fn release_with_credential_with_settlement_rate(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &ReleaseCredential,
+        is_revoked: &dyn Fn(&ReleaseCredential) -> bool,
+        rate_attestation: &SettlementRateAttestation,
+    ) -> Result<SettledRelease, EscrowError> {
+        // AV-525 first: the settlement-mint gate runs before the
+        // credential block — an unbound escrow has no
+        // denomination to settle in, so there is nothing to
+        // quote, and a non-allowlisted mint is a policy refusal,
+        // not a quote problem, so it fails before signatures are
+        // checked.
+        let settle_mint = self
+            .settlement_mint()
+            .ok_or(EscrowError::SettlementMintNotBound)?;
+        require_settlement_mint_allowlisted(
+            self.settlement_mint_allowlist.as_ref(),
+            &rate_attestation.settle_mint,
+        )?;
+        let rate = verify_settlement_rate(
+            settle_mint,
+            self.initializer,
+            self.taker,
+            rate_attestation,
+            now,
+        )?;
+        // AV-212 second: the credential block, in the AV-212
+        // inner order — the gate must be bound, then the
+        // credential verify (expiry first, revocation, taker
+        // binding and signature after).
+        let issuer = self.credential_issuer;
+        if issuer == [0u8; 32] {
+            return Err(EscrowError::CredentialGateNotBound);
+        }
+        verify_release_credential(issuer, self.taker, credential, now, is_revoked)?;
+        // The AV-216 penalty leg for this call, priced in funded
+        // units before settlement (the settled path converts it
+        // below; `release_impl` prices it again internally, and
+        // both computations read the same recorded late flag, so
+        // they agree by construction — the AV-525 precedent).
+        let penalty_funded = self.late_delivery_penalty(amount);
+        let (payout_funded, fee_funded) =
+            self.release_impl(authority, now, amount, mint, payout_to, false, true)?;
+        Ok(SettledRelease {
+            payout: rate.convert(payout_funded),
+            fee: rate.convert(fee_funded),
+            penalty: rate.convert(penalty_funded),
+            settle_mint,
+        })
+    }
+
+    /// Release through the credential gate in the settlement
+    /// mint at a dual-signed rate, through the AV-113 oracle
+    /// price gate (AV-617; mirrors
+    /// [`Escrow::release_with_credential_with_settlement_rate`]).
+    /// The price gate is evaluated *first*, before the AV-525
+    /// rate gate and the credential verification — same
+    /// gate-first ordering and rationale as
+    /// [`Escrow::release_with_credential_price_gated`] (AV-558)
+    /// and
+    /// [`Escrow::release_with_settlement_rate_price_gated`]
+    /// (AV-572): the oracle quote is the most failure-prone
+    /// external input, and the gate's existence is already
+    /// public in the vault account bytes, so an unsatisfied
+    /// gate answers [`EscrowError::PriceGateNotSatisfied`]
+    /// even when the settlement mint is unbound, the credential
+    /// is stale, or the caller is not the initializer. A gate
+    /// failure consumes nothing — `released` and `fees_paid`
+    /// stay untouched and neither attestation is consumed nor
+    /// the credential verified, so the initializer can retry
+    /// the same amount under the same quote and credential once
+    /// the market condition holds; without this entry point a
+    /// price-gated credentialed escrow bound to a settlement
+    /// mint could pay out around the market condition by
+    /// switching denomination to the settled credential leg.
+    /// Once the gate passes, the full AV-617 check order
+    /// applies unchanged (settlement-mint binding, allowlist,
+    /// rate verification, credential verification, then the
+    /// exact credentialed settlement), so the three
+    /// settle-unit legs are exactly the plain settled
+    /// credentialed release's. With no gate configured this is
+    /// exactly `release_with_credential_with_settlement_rate`
+    /// (the `require_price_gate` no-op) — the Anchor
+    /// `release_with_credential_with_settlement_rate` handler
+    /// routes here only when `price_gate` is `Some`, feeding
+    /// the gate oracle account's quote through
+    /// `remaining_accounts[0]` exactly like the credential leg.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// exactly like a plain settled credentialed release — the
+    /// gate is a check, not a lifecycle move.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_with_credential_with_settlement_rate_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &ReleaseCredential,
+        is_revoked: &dyn Fn(&ReleaseCredential) -> bool,
+        rate_attestation: &SettlementRateAttestation,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledRelease, EscrowError> {
+        self.require_price_gate(feed, now)?;
+        self.release_with_credential_with_settlement_rate(
+            authority,
+            now,
+            amount,
+            mint,
+            payout_to,
+            credential,
+            is_revoked,
+            rate_attestation,
+        )
+    }
+
+    /// Release through the credential gate in the settlement
+    /// mint at a dual-signed rate, through the AV-128 TWAP
+    /// price gate (AV-617; mirrors
+    /// [`Escrow::release_with_credential_with_settlement_rate`]).
+    /// Same dual-gate ordering as
+    /// [`Escrow::release_with_credential_twap_gated`] (AV-559)
+    /// and
+    /// [`Escrow::release_with_settlement_rate_twap_gated`]
+    /// (AV-574): the TWAP gate first, then the AV-113
+    /// single-point price gate when also configured — both
+    /// configured conditions must hold, so a settled
+    /// credentialed payout cannot settle on a momentarily
+    /// spiked spot price the window average contradicts, nor on
+    /// a satisfied average under a spot price the single-point
+    /// gate refuses. Both gates run before the AV-525 rate
+    /// gate and the credential verification — same gate-first
+    /// ordering and rationale as
+    /// [`Escrow::release_with_credential_with_settlement_rate_price_gated`]:
+    /// an unsatisfied gate answers
+    /// [`EscrowError::TwapGateNotSatisfied`] even when the
+    /// settlement mint is unbound, the credential is stale, or
+    /// the caller is not the initializer. A gate failure
+    /// consumes nothing — `released` and `fees_paid` stay
+    /// untouched and neither attestation is consumed nor the
+    /// credential verified, so the initializer can retry the
+    /// same amount under the same quote and credential once the
+    /// window average holds. Once the gates pass, the full
+    /// AV-617 check order applies unchanged, so the three
+    /// settle-unit legs are exactly the plain settled
+    /// credentialed release's. With no TWAP gate configured
+    /// this degrades to
+    /// [`Escrow::release_with_credential_with_settlement_rate_price_gated`]
+    /// (the `require_twap_gate` no-op), and with neither gate
+    /// to plain `release_with_credential_with_settlement_rate`
+    /// — the Anchor
+    /// `release_with_credential_with_settlement_rate` handler
+    /// routes here only when `twap_gate` is `Some` (TWAP >
+    /// price > plain priority), feeding the oracle account's
+    /// quote and history through `remaining_accounts[0]`
+    /// exactly like the credential leg, with the evaluation
+    /// slot read from the Clock sysvar, never an instruction
+    /// param.
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::Released`](crate::EscrowEventKind::Released)
+    /// exactly like a plain settled credentialed release — the
+    /// gates are checks, not a lifecycle move.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_with_credential_with_settlement_rate_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        credential: &ReleaseCredential,
+        is_revoked: &dyn Fn(&ReleaseCredential) -> bool,
+        rate_attestation: &SettlementRateAttestation,
+        feed: &dyn PriceFeed,
+    ) -> Result<SettledRelease, EscrowError> {
+        self.require_twap_gate(feed, now, now_slot)?;
+        // Both gates configured -> both must pass (the
+        // single-point gate no-ops when unconfigured).
+        self.require_price_gate(feed, now)?;
+        self.release_with_credential_with_settlement_rate(
+            authority,
+            now,
+            amount,
+            mint,
+            payout_to,
+            credential,
+            is_revoked,
+            rate_attestation,
+        )
+    }
+
     /// Preview a release without executing it (AV-159).
     ///
     /// Runs the exact `release` guard chain and settlement math on a
@@ -48831,6 +49075,71 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "amount, taker, expires_at, signature <- params (the credential's three fields travel as discrete instruction params — ReleaseCredential carries no AnchorSerialize derive, so the whole struct is never a param); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the credential's expiry); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule); the revocation verdict <- accounts.revocation_registry (the issuer's registry account — its data is a sequence of REVOCATION_ENTRY_LEN-byte revoked credential messages, read by credential_is_revoked; an empty registry revokes nothing and a malformed one reads as revoked, fail-closed) — the verdict is the issuer's, never a caller-supplied boolean (a holder must never self-assert 'not revoked'); the issuer itself does not sign (the credential signature is its authorization); two signatures authorize the release — the initializer's transaction signature plus the issuer's Ed25519 credential signature; the pure-logic check order runs — unbound gate is CredentialGateNotBound (code 335) -> credential expiry (CredentialExpired, code 337) -> revocation (CredentialRevoked, code 338) -> taker binding and signature (CredentialInvalid, code 336) -> pause (Paused, the AV-46 gate inside release_impl, after the credential checks — a stale credential on a paused escrow reports CredentialExpired, not Paused) -> reentrancy -> authority (Unauthorized unless the initializer or their RELEASE-scoped operator) -> dual-control routing (DualControlRequired on a dual-control escrow) -> state (Funded, or Disputed for the undisputed remainder per AV-131 — the release state gate, not the AV-434 config-change Funded-only rule; terminal states are InvalidStateTransition) -> the shared settlement (fee, cap, timelock, quorum and payout-allowlist gates all still run); AV-558: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_with_credential_price_gated — the price gate runs first, before the credential is verified (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing, and the credential is neither consumed nor verified, so the same credential retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] and feeds read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out around the market condition by taking the credential leg; ungated escrows keep the remaining-accounts wiring byte-identical to before and take the plain release_with_credential path — no new instruction, the IDL instruction count is unchanged; AV-559: when an AV-128 TWAP gate is configured the handler routes through Escrow::release_with_credential_twap_gated instead (TWAP > price > plain priority, exactly like release) — the TWAP gate runs first, then the AV-113 single-point gate when also configured, both before the credential is verified (an unsatisfied, thin-history, stale, or dark feed is TwapGateNotSatisfied, or PriceGateNotSatisfied for the single-point leg, and settles nothing, and the credential is neither consumed nor verified), the oracle account travels as accounts.remaining_accounts[0] feeding quote + history via read_oracle_quote / read_oracle_history (a missing or short oracle account fails closed with TwapGateNotSatisfied), so a TWAP-gated escrow cannot be paid out around the manipulation-resistant condition by taking the credential leg; returns (taker_payout, fee) like release — the AV-17 protocol fee slices the payout and accumulates in fees_paid, partial releases accumulate in released and the closing one moves the escrow to Released; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released; no new event kind); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the credential fields are transient params, the registry is an external account)",
         },
         InstructionSpec {
+            // AV-617: the settled credentialed release — the
+            // program-level entry point for the
+            // `release_with_credential_with_settlement_rate` pure
+            // logic (the AV-525 rate gate in front of the AV-212
+            // credential gate, the credential-family counterpart
+            // of AV-527's settled milestone release). IDL:
+            // discriminator =
+            // sha256("global:release_with_credential_with_settlement_rate")[..8]
+            // = [7, 4, 17, 45, 251, 206, 82, 113] — the Anchor
+            // instruction discriminator for the
+            // release_with_credential_with_settlement_rate handler
+            // (pinned by the discriminator test below).
+            name: "release_with_credential_with_settlement_rate",
+            params: &[
+                ("amount", "u64", "instruction param; the gross release amount in funded units"),
+                (
+                    "taker",
+                    "Pubkey",
+                    "instruction param; the taker this credential qualifies — must equal the escrow's taker (CredentialInvalid, code 336, otherwise, checked by verify_release_credential against the live escrow taker)",
+                ),
+                (
+                    "credential_expires_at",
+                    "u64",
+                    "instruction param; the credential's own deadline — a release at now > credential_expires_at is CredentialExpired (code 337); exactly at credential_expires_at is still valid, the AV-206 deadline convention (renamed from the AV-523 `expires_at`: the rate quote carries its own expiry)",
+                ),
+                (
+                    "signature",
+                    "Vec<u8>",
+                    "instruction param; the issuer's 64-byte Ed25519 signature over the credential's canonical message (credential_message: domain || taker || expires_at); a wrong length is CredentialInvalid (code 336) and a signature that does not verify against the bound credential_issuer is CredentialInvalid (code 336)",
+                ),
+                (
+                    "settle_mint",
+                    "Pubkey",
+                    "instruction param; the settlement mint this quote prices — must equal the escrow's bound settlement mint (SettlementRateInvalid, code 347, otherwise, checked by verify_settlement_rate against the live binding)",
+                ),
+                (
+                    "numerator",
+                    "u64",
+                    "instruction param; the rate numerator (settle units per `denominator` funded units)",
+                ),
+                (
+                    "denominator",
+                    "u64",
+                    "instruction param; the rate denominator — zero is SettlementRateInvalid (code 347), a quote that divides by zero prices nothing",
+                ),
+                (
+                    "rate_expires_at",
+                    "u64",
+                    "instruction param; the quote's own deadline — a release at now > rate_expires_at is SettlementRateExpired (code 348); exactly at rate_expires_at is still valid, the AV-206 deadline convention (renamed from the AV-525 `expires_at`: the credential carries its own expiry)",
+                ),
+                (
+                    "initializer_signature",
+                    "[u8; 64]",
+                    "instruction param; the initializer's 64-byte Ed25519 signature over the quote's canonical message (settlement_rate_message: domain || settle_mint || numerator || denominator || expires_at)",
+                ),
+                (
+                    "taker_signature",
+                    "[u8; 64]",
+                    "instruction param; the taker's 64-byte Ed25519 signature over the same canonical message — either signature failing is SettlementRateInvalid (code 347), so a prober learns nothing about which party's signature failed",
+                ),
+            ],
+            method: "Escrow::release_with_credential_with_settlement_rate",
+            input_mapping: "amount + the credential's three fields (taker, credential_expires_at, signature) + the rate attestation's six fields (settle_mint, numerator, denominator, rate_expires_at, initializer_signature, taker_signature) <- params (the two attestations travel as discrete instruction params, never as structs: neither ReleaseCredential nor SettlementRateAttestation carries an AnchorSerialize derive, the release_with_credential precedent; the two expires_at fields are renamed credential_expires_at / rate_expires_at so each deadline rides as its own param, the AV-527 precedent); authority <- accounts.initializer (signer) — the initializer only, along the release initializer-as-authority shape (an AV-104 RELEASE-scoped operator may call for the initializer instead, all other gates identical; NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote, and the issuer does not sign either, the credential signature is its authorization); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward either attestation's expiry); the slot timelock reads the clock sysvar's slot exactly like release (TimelockNotReached while the slot lock is unmet, the AV-116 rule) and the handler checks it first, before the TWAP/price routing and either attestation; the revocation verdict <- accounts.revocation_registry (the issuer's registry account — its data is a sequence of REVOCATION_ENTRY_LEN-byte revoked credential messages, read by credential_is_revoked; an empty registry revokes nothing and a malformed one reads as revoked, fail-closed) — the verdict is the issuer's, never a caller-supplied boolean (a holder must never self-assert 'not revoked'); mint <- the vault token account's mint, pinned exactly like release; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, the credential block, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at rate_expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the credential block in the AV-212 inner order: unbound gate is CredentialGateNotBound (code 335) -> credential expiry (CredentialExpired, code 337; exactly at credential_expires_at is still valid, the AV-206 deadline convention) -> revocation (CredentialRevoked, code 338) -> taker binding and signature (CredentialInvalid, code 336 — both failures share this error so a prober learns nothing about which binding failed) -> the shared settlement (pause, reentrancy, scoped authority, dual-control routing, Funded state — Disputed releases its undisputed remainder per AV-131 — funding-complete, funded mint, payout-allowlist, quorum, timelock, cooling, amount math, fees and interest all still run inside release_impl with the credential gate open); returns (taker_payout, fee, penalty) — the three settle-unit legs, each converted from its funded-unit value at the verified rate with floor rounding (see SettlementRate::convert; the AV-191 referral share rides inside the fee leg, the penalty leg is zero when no late confirmation was recorded); the funded counters (released, penalty_paid) still move in funded units, so funded-unit conservation remains the audited identity and the settle-unit legs are transfer sizings; both attestations are reusable within their validity windows and re-verified on every call; emits the Released indexer event (the AV-18/AV-31 settlement shape, from == Funded/Disputed, to == Funded/Released, the settle-unit gross in amounts.payout; no new event kind); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint, allowlist and credential issuer are already stored, the registry is an external account); AV-617: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_with_credential_with_settlement_rate_price_gated — the price gate runs first, before the AV-525 rate gate and the credential verification (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: released and fees_paid stay untouched and neither attestation is consumed nor the credential verified, so the initializer retries the same amount under the same quote and credential once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote exactly like the credential leg (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out around the market condition by switching denomination to the settled credential leg the plain credential routing does not cover; ungated escrows keep the remaining-accounts wiring byte-identical to the credential leg (no oracle account expected or read) and take the plain release_with_credential_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released event is unchanged); AV-617: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_with_credential_with_settlement_rate_twap_gated first (TWAP > price > plain, the credential leg's routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-525 rate gate and the credential verification (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and neither attestation is consumed nor the credential verified, so the initializer retries the same amount under the same quote and credential once the window average holds — a single-point spike cannot unlock the release), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history exactly like the credential leg (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out around the manipulation-resistant condition by switching denomination to the settled credential leg; with no TWAP gate the price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to the credential leg (no oracle account expected or read) and take the plain release_with_credential_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the Released event is unchanged)",
+        },
+        InstructionSpec {
             // AV-525: the settlement-mint release — the program-level
             // entry point for the AV-217 pure-logic
             // `release_with_settlement_rate`. IDL: discriminator =
@@ -55086,6 +55395,10 @@ pub(crate) mod anchor_idl_tests {
             // AV-523: the credential-gated release (AV-212 pure logic,
             // program-wired here).
             "Escrow::release_with_credential",
+            // AV-617: the settled credentialed release (AV-525 rate
+            // gate in front of the AV-212 credential gate,
+            // program-wired here).
+            "Escrow::release_with_credential_with_settlement_rate",
             // AV-525: the settlement-mint release (AV-217 pure logic,
             // program-wired here).
             "Escrow::release_with_settlement_rate",
@@ -55936,6 +56249,16 @@ pub(crate) mod anchor_idl_tests {
                 // now <- clock sysvar, the revocation verdict <-
                 // accounts.revocation_registry.
                 &"release_with_credential",
+                // AV-617: amount + the credential's three fields
+                // (taker, credential_expires_at, signature) + the
+                // rate attestation's six fields (settle_mint,
+                // numerator, denominator, rate_expires_at,
+                // initializer_signature, taker_signature) ride as
+                // instruction params; authority <-
+                // accounts.initializer, now <- clock sysvar, the
+                // revocation verdict <-
+                // accounts.revocation_registry.
+                &"release_with_credential_with_settlement_rate",
                 // AV-525: amount + the attestation's six fields ride
                 // as instruction params (settle_mint, numerator,
                 // denominator, expires_at, initializer_signature,
@@ -61624,6 +61947,1000 @@ pub(crate) mod anchor_idl_tests {
         assert_eq!(e.state(), EscrowState::Funded);
         assert_eq!(e.settlement_mint(), Some(SETTLE_MINT));
         (e, init_key, taker_key)
+    }
+
+    // AV-617: the settled credentialed release — the AV-525 rate
+    // gate in front of the AV-212 credential gate. The test
+    // escrow is built from signing keys (the rate attestation's
+    // two signatures must verify against the live parties) with
+    // the credential issuer bound and a 2.5% protocol fee, so the
+    // converted legs are exact: a 400_000 funded-unit release
+    // pays 390_000 + 10_000 fee funded, 585_000 + 15_000 at 3/2.
+    fn credential_settlement_escrow_with(
+        price_gate: Option<PriceGate>,
+        twap_gate: bool,
+        credential_gate: bool,
+        settlement_mint: bool,
+        allowlist: Option<&[[u8; 32]]>,
+    ) -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = settlement_rate_keys();
+        let mut e = Escrow::initialize(
+            init_key.public_key(),
+            taker_key.public_key(),
+            1_000_000,
+            EXPIRES_AT,
+        )
+        .unwrap();
+        if twap_gate {
+            e = e
+                .with_twap_gate_and_staleness(100, 100_000, PriceDirection::AtOrAbove, 300)
+                .unwrap();
+        }
+        if let Some(gate) = price_gate {
+            e = e.with_price_gate(gate).unwrap();
+        }
+        e = e.with_protocol_fee(250).unwrap();
+        if credential_gate {
+            e = e
+                .with_credential_gate(issuer_key().public_key())
+                .unwrap();
+        }
+        if settlement_mint {
+            e = e.with_settlement_mint(SETTLE_MINT).unwrap();
+        }
+        if let Some(mints) = allowlist {
+            e = e.with_settlement_mint_allowlist(mints).unwrap();
+        }
+        e.fund(init_key.public_key(), 1_700_000_000).unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        (e, init_key, taker_key)
+    }
+
+    fn credential_settlement_escrow() -> (Escrow, SigningKey, SigningKey) {
+        credential_settlement_escrow_with(None, false, true, true, None)
+    }
+
+    fn live_credential_for(taker: [u8; 32]) -> ReleaseCredential {
+        sign_release_credential(&issuer_key(), taker, EXPIRES_AT)
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_instruction_spec_pinned() {
+        // AV-617: the INSTRUCTIONS table carries the program-level
+        // entry point for the settled credentialed release — the
+        // gross amount plus the credential's three fields plus
+        // the rate attestation's six fields as discrete params
+        // (neither struct travels as one param, which has no
+        // AnchorSerialize derive; the two expiries are renamed
+        // credential_expires_at / rate_expires_at), the
+        // initializer-as-authority mapping, the clock sysvar, the
+        // revocation-registry account, the measured check order
+        // (unbound mint first, then the allowlist, the rate
+        // verification, then the credential block), the slot
+        // check first in the handler, and the TWAP > price >
+        // plain routing with the gate oracle at
+        // remaining_accounts[0] exactly like the credential leg.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_with_credential_with_settlement_rate")
+            .expect("INSTRUCTIONS carries release_with_credential_with_settlement_rate");
+        assert_eq!(
+            spec.method,
+            "Escrow::release_with_credential_with_settlement_rate"
+        );
+        assert_eq!(spec.params.len(), 10);
+        assert_eq!(spec.params[0].0, "amount");
+        assert_eq!(spec.params[0].1, "u64");
+        assert_eq!(spec.params[1].0, "taker");
+        assert_eq!(spec.params[1].1, "Pubkey");
+        assert_eq!(spec.params[2].0, "credential_expires_at");
+        assert_eq!(spec.params[2].1, "u64");
+        assert_eq!(spec.params[3].0, "signature");
+        assert_eq!(spec.params[3].1, "Vec<u8>");
+        assert_eq!(spec.params[4].0, "settle_mint");
+        assert_eq!(spec.params[4].1, "Pubkey");
+        assert_eq!(spec.params[5].0, "numerator");
+        assert_eq!(spec.params[5].1, "u64");
+        assert_eq!(spec.params[6].0, "denominator");
+        assert_eq!(spec.params[6].1, "u64");
+        assert_eq!(spec.params[7].0, "rate_expires_at");
+        assert_eq!(spec.params[7].1, "u64");
+        assert_eq!(spec.params[8].0, "initializer_signature");
+        assert_eq!(spec.params[8].1, "[u8; 64]");
+        assert_eq!(spec.params[9].0, "taker_signature");
+        assert_eq!(spec.params[9].1, "[u8; 64]");
+        for phrase in [
+            "SettlementMintNotBound",
+            "SettlementMintNotAllowlisted",
+            "SettlementRateExpired",
+            "SettlementRateInvalid",
+            "CredentialGateNotBound",
+            "CredentialExpired",
+            "CredentialRevoked",
+            "CredentialInvalid",
+            "Released",
+            "revocation_registry",
+            "clock sysvar",
+            "initializer",
+            "TWAP > price > plain",
+            "remaining_accounts[0]",
+            "release_with_credential_with_settlement_rate_price_gated",
+            "release_with_credential_with_settlement_rate_twap_gated",
+            "PriceGateNotSatisfied",
+            "TwapGateNotSatisfied",
+            "fails closed",
+            "byte-identical",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The measured pure-logic order is pinned in the mapping:
+        // the unbound-mint refusal runs before the allowlist, the
+        // rate verification and the credential block — and the
+        // authority is the initializer alone (the taker never
+        // signs the transaction; the 'dual' signing is the rate
+        // attestation, and the issuer never signs either).
+        assert!(
+            spec.input_mapping.contains("FIRST, before the allowlist"),
+            "input_mapping pins the unbound-mint-first order"
+        );
+        assert!(
+            spec.input_mapping.contains("NOT dual-signed"),
+            "input_mapping pins the initializer-only authority"
+        );
+        // The transient / persisted param accounting: only the
+        // funded-unit gross persists, into `released`.
+        assert!(PARAM_FIELD_MAP.contains(&(
+            "release_with_credential_with_settlement_rate",
+            "amount",
+            "released",
+        )));
+        for param in [
+            "taker",
+            "credential_expires_at",
+            "signature",
+            "settle_mint",
+            "numerator",
+            "denominator",
+            "rate_expires_at",
+            "initializer_signature",
+            "taker_signature",
+        ] {
+            assert!(
+                TRANSIENT_PARAMS
+                    .contains(&("release_with_credential_with_settlement_rate", param)),
+                "TRANSIENT_PARAMS carries the {param} param"
+            );
+        }
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_checked_in_idl_carries_instruction() {
+        // AV-617: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the ten args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"release_with_credential_with_settlement_rate\""),
+            "checked-in IDL carries release_with_credential_with_settlement_rate"
+        );
+        assert!(
+            idl.contains("[7, 4, 17, 45, 251, 206, 82, 113]"),
+            "checked-in IDL pins the AV-617 discriminator"
+        );
+        for arg in [
+            r#"{"name": "amount", "type": "u64"}"#,
+            r#"{"name": "taker", "type": "publicKey"}"#,
+            r#"{"name": "credential_expires_at", "type": "u64"}"#,
+            r#"{"name": "signature", "type": {"vec": "u8"}}"#,
+            r#"{"name": "settle_mint", "type": "publicKey"}"#,
+            r#"{"name": "numerator", "type": "u64"}"#,
+            r#"{"name": "denominator", "type": "u64"}"#,
+            r#"{"name": "rate_expires_at", "type": "u64"}"#,
+            r#"{"name": "initializer_signature", "type": {"array": ["u8", 64]}}"#,
+            r#"{"name": "taker_signature", "type": {"array": ["u8", 64]}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_handler_settles_and_emits_released() {
+        // AV-617: the program handler mirrors
+        // `IndexedEscrow::release_with_credential_with_settlement_rate`
+        // — the initializer signs, `now` comes from the clock,
+        // the revocation verdict comes from the issuer's
+        // registry account (here a registry listing a *different*
+        // revoked credential, so this credential reads as live),
+        // and a valid credential plus a valid dual-signed quote
+        // settles in the settlement mint and emits `Released`
+        // (no new event kind). The funded counters still move in
+        // funded units while the returned legs are settle units.
+        // The remainder then closes the escrow under the same
+        // attestations (both are reusable within their windows).
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = 1_750_000_000;
+        let (e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let other_cred = sign_release_credential(&issuer_key(), [0xBC; 32], EXPIRES_AT);
+        let registry = credential_message(&other_cred);
+        let is_revoked =
+            |c: &ReleaseCredential| credential_is_revoked(&registry, c);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        let settled = indexed
+            .release_with_credential_with_settlement_rate(
+                init,
+                400_000,
+                None,
+                tak,
+                &cred,
+                &is_revoked,
+                &quote,
+                NOW,
+            )
+            .unwrap();
+        // Funded legs 390_000 payout + 10_000 fee (2.5% of the
+        // 400_000 gross), converted at 3/2; no late confirmation,
+        // so the penalty leg is zero.
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (585_000, 15_000, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 600_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 15_000);
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        assert_eq!(indexed.inner().released_amount(), 400_000, "funded units");
+        assert_eq!(indexed.inner().fees_paid(), 10_000, "funded units");
+        assert_eq!(indexed.inner().penalty_paid(), 0);
+        // The remainder settles under the same credential and
+        // quote, carrying the escrow to `Released`.
+        let rest = indexed
+            .release_with_credential_with_settlement_rate(
+                init,
+                600_000,
+                None,
+                tak,
+                &cred,
+                &is_revoked,
+                &quote,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!((rest.payout, rest.fee, rest.penalty), (877_500, 22_500, 0));
+        assert_eq!(indexed.inner().state(), EscrowState::Released);
+        assert_eq!(indexed.inner().released_amount(), 1_000_000);
+        assert_eq!(indexed.inner().fees_paid(), 25_000);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_plain_legs_still_gated() {
+        // AV-617 closes the gap without opening a bypass: on an
+        // escrow bound to both gates the plain `release` and the
+        // plain settled leg still refuse with
+        // CredentialGateRequired, and the plain credential leg
+        // still settles in funded units only.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release(init, NOW, 400_000, None, tak),
+            Err(EscrowError::CredentialGateRequired)
+        );
+        assert_eq!(
+            e.release_with_settlement_rate(init, NOW, 400_000, None, tak, &quote),
+            Err(EscrowError::CredentialGateRequired)
+        );
+        assert_eq!(EscrowError::CredentialGateRequired.code(), 334);
+        assert_eq!(e.released_amount(), 0, "refused legs move nothing");
+        assert_eq!(e.fees_paid(), 0);
+        let (payout, fee) = e
+            .release_with_credential(init, NOW, 400_000, None, tak, &cred, &not_revoked)
+            .unwrap();
+        assert_eq!((payout, fee), (390_000, 10_000), "funded units, unchanged");
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_expired_rate_quote_refuses_first() {
+        // AV-617: an expired quote settles nothing — and reports
+        // before the credential block, so a stale quote paired
+        // with a stale credential is SettlementRateExpired, not
+        // CredentialExpired. Neither attestation is consumed:
+        // the same credential settles under a live quote.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let stale_cred = sign_release_credential(&issuer_key(), tak, NOW - 1);
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &stale
+            ),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &stale_cred, &not_revoked, &stale
+            ),
+            Err(EscrowError::SettlementRateExpired),
+            "rate gate runs before the credential block"
+        );
+        assert_eq!(EscrowError::SettlementRateExpired.code(), 348);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let live =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &live
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+        assert_eq!(e.released_amount(), 400_000);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_expired_credential_refuses() {
+        // AV-617: a stale credential settles nothing under a live
+        // quote — expiry is the credential block's first check,
+        // before revocation — and the gate stays bound, so a live
+        // credential then settles under the same quote.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let stale_cred = sign_release_credential(&issuer_key(), tak, NOW - 1);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &stale_cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::CredentialExpired)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &stale_cred, &|_| true, &quote
+            ),
+            Err(EscrowError::CredentialExpired),
+            "expiry runs before revocation"
+        );
+        assert_eq!(EscrowError::CredentialExpired.code(), 337);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let cred = live_credential_for(tak);
+        let settled = e
+            .release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_unbound_mint_refuses_first() {
+        // AV-617: the settled credential leg on an escrow with no
+        // settlement mint bound refuses fail-closed — there is no
+        // denomination to settle in. The unbound check runs
+        // first, before the credential block and
+        // pause/authority/state (a stranger, or a stale
+        // credential, reports SettlementMintNotBound).
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) =
+            credential_settlement_escrow_with(None, false, true, false, None);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let stale_cred = sign_release_credential(&issuer_key(), tak, NOW - 1);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                MALLORY, NOW, 400_000, None, tak, &stale_cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(EscrowError::SettlementMintNotBound.code(), 346);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_non_allowlisted_mint_refuses() {
+        // AV-617: a quote for a non-allowlisted mint is a policy
+        // refusal, not a quote problem — it fails before the rate
+        // signatures and before the credential block, even when
+        // perfectly signed and paired with a stale credential,
+        // and the gates still settle a quote for the allowlisted
+        // mint.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow_with(
+            None,
+            false,
+            true,
+            true,
+            Some(&[SETTLE_MINT]),
+        );
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let stale_cred = sign_release_credential(&issuer_key(), tak, NOW - 1);
+        let foreign =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &foreign
+            ),
+            Err(EscrowError::SettlementMintNotAllowlisted)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &stale_cred, &not_revoked, &foreign
+            ),
+            Err(EscrowError::SettlementMintNotAllowlisted),
+            "allowlist runs before the credential block"
+        );
+        assert_eq!(EscrowError::SettlementMintNotAllowlisted.code(), 350);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let good =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let settled = e
+            .release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &good
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_wrong_mint_and_zero_denominator_refuse() {
+        // AV-617: with no allowlist configured, a quote for a
+        // mint other than the bound settlement mint and a quote
+        // with a zero denominator both refuse with
+        // SettlementRateInvalid before the credential block.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let wrong_mint =
+            settlement_rate_quote(&init_key, &taker_key, OTHER_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &wrong_mint
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let zero_denominator =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 0, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &zero_denominator
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(EscrowError::SettlementRateInvalid.code(), 347);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_bad_rate_signature_refuses() {
+        // AV-617: either rate signature failing refuses with
+        // SettlementRateInvalid before the credential block — a
+        // bad quote paired with a foreign credential reports the
+        // quote, not the credential.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let foreign_cred = sign_release_credential(&issuer_key(), [0xBC; 32], EXPIRES_AT);
+        let mut quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        quote.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &foreign_cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::SettlementRateInvalid),
+            "rate verification runs before the credential block"
+        );
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_unbound_credential_gate_refuses() {
+        // AV-617: the settled credential leg on an escrow with no
+        // credential issuer bound refuses fail-closed — there is
+        // no gate to verify against. The unbound check sits in
+        // the credential block, after the rate gate: an expired
+        // quote on the same escrow reports SettlementRateExpired
+        // first. The plain settled leg still settles (no gate is
+        // bound, so nothing is bypassed).
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) =
+            credential_settlement_escrow_with(None, false, false, true, None);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let stale =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &stale
+            ),
+            Err(EscrowError::SettlementRateExpired),
+            "rate gate runs before the credential block"
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::CredentialGateNotBound)
+        );
+        assert_eq!(EscrowError::CredentialGateNotBound.code(), 335);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let settled = e
+            .release_with_settlement_rate(init, NOW, 400_000, None, tak, &quote)
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_revoked_credential_refuses() {
+        // AV-617: a revoked credential settles nothing under a
+        // live quote — revocation is checked after expiry and
+        // before the taker binding — and the credential is not
+        // consumed by the refusal: the same credential settles
+        // once the registry no longer lists it.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let foreign_cred = sign_release_credential(&issuer_key(), [0xBC; 32], EXPIRES_AT);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &|_| true, &quote
+            ),
+            Err(EscrowError::CredentialRevoked)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &foreign_cred, &|_| true, &quote
+            ),
+            Err(EscrowError::CredentialRevoked),
+            "revocation runs before the taker binding"
+        );
+        assert_eq!(EscrowError::CredentialRevoked.code(), 338);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let settled = e
+            .release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_foreign_taker_and_bad_signature_refuse() {
+        // AV-617: a credential naming another taker and a
+        // credential whose issuer signature does not verify both
+        // refuse with CredentialInvalid under a live quote, and
+        // neither refusal consumes the live credential.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let foreign_cred = sign_release_credential(&issuer_key(), [0xBC; 32], EXPIRES_AT);
+        let mut forged = cred.clone();
+        forged.signature[0] ^= 0xFF;
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &foreign_cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::CredentialInvalid)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &forged, &not_revoked, &quote
+            ),
+            Err(EscrowError::CredentialInvalid)
+        );
+        assert_eq!(EscrowError::CredentialInvalid.code(), 336);
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let settled = e
+            .release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_refuses_stranger() {
+        // AV-617: the shared settlement still runs after both
+        // attestation blocks — a stranger with a live credential
+        // and a live quote is Unauthorized, while a stranger
+        // with a stale credential learns the credential refusal
+        // first (the attestation blocks run before authority,
+        // the AV-527 ordering).
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let stale_cred = sign_release_credential(&issuer_key(), tak, NOW - 1);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                MALLORY, NOW, 400_000, None, tak, &stale_cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::CredentialExpired)
+        );
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate(
+                MALLORY, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(e.released_amount(), 0, "a refused release moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_price_gated_gate_first() {
+        // AV-617: the price-gated variant evaluates the AV-113
+        // gate first — an unsatisfied or dark gate reports
+        // PriceGateNotSatisfied even with both attestations
+        // stale, settles nothing, and consumes neither
+        // attestation, so the same live pair settles once the
+        // market condition holds, with the plain variant's exact
+        // converted legs.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow_with(
+            Some(floor_gate()),
+            false,
+            true,
+            true,
+            None,
+        );
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let stale_cred = sign_release_credential(&issuer_key(), tak, NOW - 1);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let stale_quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        let low = StaticPriceFeed::new(99_999, NOW);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate_price_gated(
+                init, NOW, 400_000, None, tak, &stale_cred, &not_revoked, &stale_quote, &low
+            ),
+            Err(EscrowError::PriceGateNotSatisfied),
+            "price gate runs before both attestation blocks"
+        );
+        let dark = StaticPriceFeed::empty();
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate_price_gated(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote, &dark
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0, "a gate failure moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        let settled = e
+            .release_with_credential_with_settlement_rate_price_gated(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote, &feed
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (585_000, 15_000, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.released_amount(), 400_000, "funded units");
+        assert_eq!(e.fees_paid(), 10_000, "funded units");
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_twap_gated_gate_first() {
+        // AV-617: the TWAP-gated variant evaluates the AV-128
+        // gate first, then the AV-113 single-point gate when
+        // also configured — both before either attestation
+        // block. A gate failure settles nothing and consumes
+        // neither attestation; once both gates hold, the same
+        // live pair settles with the plain variant's exact
+        // converted legs.
+        const NOW: u64 = 1_750_000_000;
+        const S0: u64 = 10_000; // evaluation slot
+        let (mut e, init_key, taker_key) = credential_settlement_escrow_with(
+            Some(floor_gate()),
+            true,
+            true,
+            true,
+            None,
+        );
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let stale_cred = sign_release_credential(&issuer_key(), tak, NOW - 1);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let stale_quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, NOW - 1);
+        let feed_at = |price: u64| {
+            ScriptedPriceFeed::new(
+                PriceQuote {
+                    price,
+                    observed_at: NOW,
+                },
+                vec![PriceSample {
+                    slot: S0 - 100,
+                    price,
+                }],
+            )
+        };
+        // TWAP unsatisfied (window average below the floor):
+        // reports before both stale attestations.
+        let low = feed_at(99_999);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate_twap_gated(
+                init, NOW, S0, 400_000, None, tak, &stale_cred, &not_revoked, &stale_quote, &low
+            ),
+            Err(EscrowError::TwapGateNotSatisfied),
+            "TWAP gate runs before both attestation blocks"
+        );
+        // Dark feed: fails closed as TwapGateNotSatisfied.
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate_twap_gated(
+                init, NOW, S0, 400_000, None, tak, &cred, &not_revoked, &quote, &dark
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0, "a gate failure moves nothing");
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+        // Both gates satisfied: the same live pair settles.
+        let feed = feed_at(120_000);
+        let settled = e
+            .release_with_credential_with_settlement_rate_twap_gated(
+                init, NOW, S0, 400_000, None, tak, &cred, &not_revoked, &quote, &feed
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee, settled.penalty), (585_000, 15_000, 0));
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.released_amount(), 400_000, "funded units");
+        assert_eq!(e.fees_paid(), 10_000, "funded units");
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_twap_dual_gate_price_leg_refuses() {
+        // AV-617: both gates configured — the TWAP passes but
+        // the single-point quote misses its higher floor: both
+        // must hold, so the settled credential leg refuses with
+        // PriceGateNotSatisfied and consumes neither attestation.
+        const NOW: u64 = 1_750_000_000;
+        const S0: u64 = 10_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow_with(
+            Some(PriceGate {
+                direction: PriceDirection::AtOrAbove,
+                target: 200_000,
+                max_staleness_secs: 300,
+            }),
+            true,
+            true,
+            true,
+            None,
+        );
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let feed_at = |price: u64| {
+            ScriptedPriceFeed::new(
+                PriceQuote {
+                    price,
+                    observed_at: NOW,
+                },
+                vec![PriceSample {
+                    slot: S0 - 100,
+                    price,
+                }],
+            )
+        };
+        let feed = feed_at(120_000);
+        assert_eq!(
+            e.release_with_credential_with_settlement_rate_twap_gated(
+                init, NOW, S0, 400_000, None, tak, &cred, &not_revoked, &quote, &feed
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        let feed = feed_at(220_000);
+        let settled = e
+            .release_with_credential_with_settlement_rate_twap_gated(
+                init, NOW, S0, 400_000, None, tak, &cred, &not_revoked, &quote, &feed
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_gated_indexed_mirrors_emit_released() {
+        // AV-617: the price- and TWAP-gated IndexedEscrow mirrors
+        // emit `Released` with the settle-unit gross exactly like
+        // the plain mirror, and a gate failure emits nothing.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const NOW: u64 = 1_750_000_000;
+        const S0: u64 = 10_000;
+        // Price-gated mirror.
+        let (e, init_key, taker_key) = credential_settlement_escrow_with(
+            Some(floor_gate()),
+            false,
+            true,
+            true,
+            None,
+        );
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let quote =
+            settlement_rate_quote(&init_key, &taker_key, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let low = StaticPriceFeed::new(1, NOW);
+        assert_eq!(
+            indexed.release_with_credential_with_settlement_rate_price_gated(
+                init, 400_000, None, tak, &cred, &not_revoked, &quote, NOW, &low
+            ),
+            Err(EscrowError::PriceGateNotSatisfied)
+        );
+        assert!(indexed.events().is_empty(), "gate failure emits nothing");
+        let feed = StaticPriceFeed::new(120_000, NOW);
+        let settled = indexed
+            .release_with_credential_with_settlement_rate_price_gated(
+                init, 400_000, None, tak, &cred, &not_revoked, &quote, NOW, &feed
+            )
+            .unwrap();
+        assert_eq!((settled.payout, settled.fee), (585_000, 15_000));
+        assert_eq!(indexed.events().len(), 1);
+        let ev = &indexed.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::Released);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 600_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 15_000);
+        // TWAP-gated mirror.
+        let (e2, init_key2, taker_key2) = credential_settlement_escrow_with(
+            None,
+            true,
+            true,
+            true,
+            None,
+        );
+        let init2 = init_key2.public_key();
+        let tak2 = taker_key2.public_key();
+        let cred2 = live_credential_for(tak2);
+        let quote2 =
+            settlement_rate_quote(&init_key2, &taker_key2, SETTLE_MINT, 3, 2, 2_000_000_000);
+        let mut indexed2 = IndexedEscrow::wrap(VAULT, e2);
+        let dark = ScriptedPriceFeed::empty();
+        assert_eq!(
+            indexed2.release_with_credential_with_settlement_rate_twap_gated(
+                init2, 400_000, None, tak2, &cred2, &not_revoked, &quote2, NOW, S0, &dark
+            ),
+            Err(EscrowError::TwapGateNotSatisfied)
+        );
+        assert!(indexed2.events().is_empty(), "gate failure emits nothing");
+        let feed2 = ScriptedPriceFeed::new(
+            PriceQuote {
+                price: 120_000,
+                observed_at: NOW,
+            },
+            vec![PriceSample {
+                slot: S0 - 100,
+                price: 120_000,
+            }],
+        );
+        let settled2 = indexed2
+            .release_with_credential_with_settlement_rate_twap_gated(
+                init2, 400_000, None, tak2, &cred2, &not_revoked, &quote2, NOW, S0, &feed2
+            )
+            .unwrap();
+        assert_eq!((settled2.payout, settled2.fee), (585_000, 15_000));
+        assert_eq!(indexed2.events().len(), 1);
+        let ev2 = &indexed2.events()[0];
+        assert_eq!(ev2.kind, EscrowEventKind::Released);
+        assert_eq!(ev2.amounts.payout, 600_000, "settle-unit gross");
+        assert_eq!(ev2.amounts.fee, 15_000);
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_pathological_rate_saturates() {
+        // AV-617: a pathological rate saturates each settle-unit
+        // leg at u64::MAX (the SettlementRate::convert rule)
+        // instead of wrapping, while the funded counters move by
+        // the funded gross exactly.
+        const NOW: u64 = 1_750_000_000;
+        let (mut e, init_key, taker_key) = credential_settlement_escrow();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let cred = live_credential_for(tak);
+        let quote = settlement_rate_quote(
+            &init_key,
+            &taker_key,
+            SETTLE_MINT,
+            u64::MAX,
+            1,
+            2_000_000_000,
+        );
+        let settled = e
+            .release_with_credential_with_settlement_rate(
+                init, NOW, 400_000, None, tak, &cred, &not_revoked, &quote
+            )
+            .unwrap();
+        assert_eq!(settled.payout, u64::MAX);
+        assert_eq!(settled.fee, u64::MAX);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(e.released_amount(), 400_000, "funded units");
+        assert_eq!(e.fees_paid(), 10_000, "funded units");
     }
 
     #[test]
@@ -99130,8 +100447,10 @@ pub(crate) mod anchor_idl_tests {
         // `crank_release_period_with_settlement_rate` (282
         // instructions); AV-549 adds
         // `crank_release_period_with_settlement_rate_oracle`
-        // (283 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 283, "no new IDL instruction");
+        // (283 instructions); AV-617 adds
+        // `release_with_credential_with_settlement_rate` (284
+        // instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 284, "no new IDL instruction");
     }
 
     #[test]
@@ -107712,6 +109031,40 @@ pub(crate) mod anchor_idl_tests {
         ("release_with_credential", "taker"),
         ("release_with_credential", "expires_at"),
         ("release_with_credential", "signature"),
+        // AV-617: both attestations' fields are consumed at call
+        // time and never persisted — the credential's taker,
+        // expiry and signature are checked at call time against
+        // the live taker, the clock sysvar and the bound issuer
+        // key, and the rate attestation's settle mint, rate,
+        // expiry and signatures are checked at call time against
+        // the bound settlement mint, the dual signatures, the
+        // clock sysvar and the live parties (the AV-523 + AV-525
+        // precedents: only the funded-unit gross persists, into
+        // `released` — see PARAM_FIELD_MAP).
+        ("release_with_credential_with_settlement_rate", "taker"),
+        (
+            "release_with_credential_with_settlement_rate",
+            "credential_expires_at",
+        ),
+        ("release_with_credential_with_settlement_rate", "signature"),
+        ("release_with_credential_with_settlement_rate", "settle_mint"),
+        ("release_with_credential_with_settlement_rate", "numerator"),
+        (
+            "release_with_credential_with_settlement_rate",
+            "denominator",
+        ),
+        (
+            "release_with_credential_with_settlement_rate",
+            "rate_expires_at",
+        ),
+        (
+            "release_with_credential_with_settlement_rate",
+            "initializer_signature",
+        ),
+        (
+            "release_with_credential_with_settlement_rate",
+            "taker_signature",
+        ),
         // AV-524: the attestation's five fields are consumed at call
         // time and never persisted — the vault is checked at call
         // time against the vault account's own key (the cross-vault
@@ -107977,6 +109330,18 @@ pub(crate) mod anchor_idl_tests {
         // is a release, not a new accounting path (the
         // release_via_intent precedent).
         ("release_with_credential", "amount", "released"),
+        // AV-617: the settled credentialed release's funded-unit
+        // gross amount accumulates into the same `released`
+        // counter — the settled credentialed release is a
+        // release with two attestation checks in front, not a
+        // new accounting path (the AV-523 + AV-525 precedents);
+        // the settle-unit legs are transfer sizings, not a
+        // second ledger.
+        (
+            "release_with_credential_with_settlement_rate",
+            "amount",
+            "released",
+        ),
         // AV-525: the settled release's funded-unit gross amount
         // accumulates into the same `released` counter — the
         // settled release is a release, not a new accounting path
@@ -172004,6 +173369,24 @@ mod arbiter_rotation_tests {
             .map(|s| &s.name)
             .collect();
         assert!(names.contains(&&"release_milestone_verified"));
+    }
+
+    #[test]
+    fn release_with_credential_with_settlement_rate_instruction_discriminator_is_pinned() {
+        // AV-617. IDL:
+        // sha256("global:release_with_credential_with_settlement_rate")[..8] —
+        // the Anchor instruction discriminator, pinned here and in
+        // the generated escrow_vault.json.
+        assert_eq!(
+            instruction_discriminator("release_with_credential_with_settlement_rate"),
+            [7, 4, 17, 45, 251, 206, 82, 113]
+        );
+        // And the INSTRUCTIONS table carries the spec.
+        let names: Vec<&&str> = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .map(|s| &s.name)
+            .collect();
+        assert!(names.contains(&&"release_with_credential_with_settlement_rate"));
     }
 
     #[test]
