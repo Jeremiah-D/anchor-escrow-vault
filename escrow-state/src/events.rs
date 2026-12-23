@@ -21544,6 +21544,66 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Release a subscription period through the AV-116
+    /// slot-based relative timelock (mirrors
+    /// [`Escrow::release_period_slot_gated`], AV-615). Emits
+    /// `SubscriptionPeriodReleased` with the gross per-period
+    /// amount in `amounts.payout` exactly like
+    /// [`IndexedEscrow::release_period`]; `from == Funded`,
+    /// `to == Funded` — or `to == Released` on the last
+    /// period. A gate failure (still locked) emits nothing
+    /// and consumes nothing — `subscription_next` does not
+    /// advance, and the same period retries at the unlock
+    /// slot. `at` is both the event timestamp and the state
+    /// machine's `now` (due-date + AV-27 timelock gates);
+    /// `clock` is the slot source (the clock sysvar on-chain,
+    /// never an instruction param).
+    ///
+    /// [`Escrow::release_period_slot_gated`]: super::Escrow::release_period_slot_gated
+    pub fn release_period_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_period_slot_gated(authority, at, index, mint, payout_to, clock);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the gross per-period amount
+        // (`== per_period` by construction); no overflow possible.
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok((payout, fee))
+    }
+
     /// Release a subscription period to the taker in the
     /// settlement mint at a dual-signed rate (mirrors
     /// [`Escrow::release_period_with_settlement_rate`], AV-544 —
@@ -21944,6 +22004,144 @@ impl IndexedEscrow {
             .inner
             .release_period_with_settlement_rate_oracle_twap_gated(
                 authority, at, now_slot, index, mint, payout_to, rate, feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled push's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok(settled)
+    }
+
+    /// Release a subscription period to the taker in the
+    /// settlement mint at a dual-signed rate, through the
+    /// AV-116 slot-based relative timelock (mirrors
+    /// [`Escrow::release_period_with_settlement_rate_slot_gated`],
+    /// AV-615). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::release_period_with_settlement_rate`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. A gate failure (still locked)
+    /// emits nothing, consumes nothing and does not consume
+    /// the attestation — `subscription_next` does not
+    /// advance, and the same period retries under the same
+    /// quote at the unlock slot. `at` is both the event
+    /// timestamp and the state machine's `now` (due-date +
+    /// AV-27 timelock gates); `clock` is the slot source (the
+    /// clock sysvar on-chain, never an instruction param).
+    ///
+    /// [`Escrow::release_period_with_settlement_rate_slot_gated`]: super::Escrow::release_period_with_settlement_rate_slot_gated
+    pub fn release_period_with_settlement_rate_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self.inner.release_period_with_settlement_rate_slot_gated(
+            authority,
+            at,
+            index,
+            mint,
+            payout_to,
+            attestation,
+            clock,
+        );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled push's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        Ok(settled)
+    }
+
+    /// Release a subscription period to the taker in the
+    /// settlement mint at a live on-chain oracle rate, through
+    /// the AV-116 slot-based relative timelock (mirrors
+    /// [`Escrow::release_period_with_settlement_rate_oracle_slot_gated`],
+    /// AV-615). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::release_period_with_settlement_rate_oracle`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. A gate failure (still locked)
+    /// emits nothing and consumes nothing —
+    /// `subscription_next` does not advance, and the same
+    /// period retries at the unlock slot. `at` is both the
+    /// event timestamp and the state machine's `now`
+    /// (due-date + AV-27 timelock gates); `clock` is the slot
+    /// source (the clock sysvar on-chain, never an instruction
+    /// param).
+    ///
+    /// [`Escrow::release_period_with_settlement_rate_oracle_slot_gated`]: super::Escrow::release_period_with_settlement_rate_oracle_slot_gated
+    pub fn release_period_with_settlement_rate_oracle_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: crate::SettlementRate,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .release_period_with_settlement_rate_oracle_slot_gated(
+                authority, at, index, mint, payout_to, rate, clock,
             );
         let settled = match result {
             Ok(v) => v,

@@ -11520,12 +11520,35 @@ pub mod escrow_vault {
     /// check inside this handler, not a lifecycle move, so the IDL
     /// instruction count and the `SubscriptionPeriodReleased` event
     /// kind are unchanged.
+    /// AV-615: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing and the period guard
+    /// chain (slot first, then twap > price > plain),
+    /// mirroring `Escrow::release_period_slot_gated` — a
+    /// still-locked escrow is `TimelockNotReached` even when
+    /// the escrow is paused, the caller is unauthorized, or
+    /// the period is not due yet, and consumes no period, so
+    /// the same period retries at the unlock slot. The gate
+    /// oracle stays at `remaining_accounts[0]` on the gated
+    /// wiring; with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn release_period(ctx: Context<ReleasePeriod>, period_index: u8) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
         // AV-27: the timelock gate reads the Solana clock sysvar (see
         // `release`).
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-615: the AV-116 slot timelock gates the period
+        // payout on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`.
+        // Evaluated first, before the TWAP/price routing and
+        // the period guard chain, so the gates compose and
+        // the authority cannot pay out period by period
+        // before the unlock slot by taking subscription
+        // shape; account positions never shift; a no-op when
+        // no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-564: route through the TWAP gate when one is
         // configured — the oracle account is the first remaining
         // account, read with the same `read_oracle_quote` /
@@ -11687,6 +11710,22 @@ pub mod escrow_vault {
     /// handler, not a lifecycle move, so the IDL instruction
     /// count and the `SubscriptionPeriodReleased` event kind are
     /// unchanged.
+    /// AV-615: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing, before the attestation
+    /// is assembled or verified, and before the period guard
+    /// chain (slot first, then twap > price > plain),
+    /// mirroring
+    /// `Escrow::release_period_with_settlement_rate_slot_gated`
+    /// — a still-locked escrow is `TimelockNotReached` even
+    /// when the escrow is paused, the caller is unauthorized,
+    /// the settlement mint is unbound, or the attestation
+    /// would fail verification, and a gate failure does not
+    /// consume the attestation or the period, so the same
+    /// period retries under the same quote at the unlock
+    /// slot. The gate oracle stays at `remaining_accounts[0]`
+    /// on the gated wiring; with no slot lock configured the
+    /// wiring is byte-identical. No new instruction or event
+    /// kind.
     pub fn release_period_with_settlement_rate(
         ctx: Context<ReleasePeriodWithSettlementRate>,
         period_index: u8,
@@ -11703,6 +11742,19 @@ pub mod escrow_vault {
         // `release_period`) — never an instruction param, so the
         // initializer cannot fast-forward the quote's expiry.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-615: the AV-116 slot timelock gates the settled
+        // period payout on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`.
+        // Evaluated first, before the TWAP/price routing and
+        // the attestation assembly, so the gates compose, a
+        // gate failure does not consume the attestation, and
+        // the authority cannot pay out period by period
+        // before the unlock slot by switching denomination to
+        // this settled period leg; account positions never
+        // shift; a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-544: the attestation's six fields ride as discrete
         // instruction params (the release_with_credential
         // precedent: SettlementRateAttestation carries no
@@ -11913,6 +11965,21 @@ pub mod escrow_vault {
     /// a check inside this handler, not a lifecycle move, so the
     /// IDL instruction count and the
     /// `SubscriptionPeriodReleased` event kind are unchanged.
+    /// AV-615: the AV-116 slot timelock is checked first,
+    /// before the TWAP/price routing, before the gate-oracle
+    /// reads and the rate decode, and before the period guard
+    /// chain (slot first, then twap > price > plain),
+    /// mirroring
+    /// `Escrow::release_period_with_settlement_rate_oracle_slot_gated`
+    /// — a still-locked escrow is `TimelockNotReached` even
+    /// when the escrow is paused, the caller is unauthorized,
+    /// the settlement mint is unbound, or the rate is zero,
+    /// and consumes no period, so the same period retries at
+    /// the unlock slot. The rate oracle stays at
+    /// `remaining_accounts[0]` and the gate oracle at
+    /// `remaining_accounts[1]` on the gated wiring; with no
+    /// slot lock configured the wiring is byte-identical. No
+    /// new instruction or event kind.
     pub fn release_period_with_settlement_rate_oracle(
         ctx: Context<ReleasePeriodWithSettlementRateOracle>,
         period_index: u8,
@@ -11923,6 +11990,20 @@ pub mod escrow_vault {
         // `release_period`) — never an instruction param, so the
         // initializer cannot fast-forward the quote's freshness.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-615: the AV-116 slot timelock gates the
+        // oracle-rated settled period payout on the clock
+        // sysvar's slot — never an instruction param, same
+        // rule as `release`. Evaluated first, before the
+        // TWAP/price routing, the gate-oracle reads, and the
+        // rate decode, so the gates compose and the authority
+        // cannot pay out period by period before the unlock
+        // slot by switching denomination to this oracle-rated
+        // settled period leg, which needs no attestation at
+        // all; account positions never shift; a no-op when no
+        // slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // AV-545: the oracle rate is decoded from the first
         // remaining account — a Pyth price account validated by
         // the AV-193 adapter, or the keeper 16-byte quote layout

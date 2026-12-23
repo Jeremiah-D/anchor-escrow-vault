@@ -42937,6 +42937,64 @@ let fee = self.charge_protocol_fee(net_tranche)?;
         self.release_period(authority, now, period_index, mint, payout_to)
     }
 
+    /// Release the next due subscription period to the taker
+    /// through the AV-116 slot-based relative timelock
+    /// (AV-615; mirrors [`Escrow::release_period`], AV-56,
+    /// behind the slot gate). The slot check runs first,
+    /// before the pause guard, the authority, the schedule,
+    /// the strict in-order sequence, and the due-date gate:
+    /// a still-locked escrow is
+    /// [`EscrowError::TimelockNotReached`] (code 118) even
+    /// when the escrow is paused, the caller is unauthorized,
+    /// the period is not due yet, or the index skips ahead,
+    /// and the failure mutates nothing —
+    /// `subscription_next`, the released bitmap, `released`
+    /// and `fees_paid` stay untouched and the state does not
+    /// move, so the initializer can retry the same period
+    /// once the unlock slot
+    /// (`fund_slot + slot_timelock_slots`) arrives. Without
+    /// this entry point the authority on a slot-locked escrow
+    /// could pay out period by period (through the last
+    /// period, moving `Funded -> Released`) before the unlock
+    /// slot simply by taking subscription shape, while the
+    /// plain `release` routing is slot-blocked. Once the gate
+    /// passes, the full `release_period` check order applies
+    /// unchanged (pause, reentrancy, authority, state,
+    /// schedule, strict in-order sequence, due date, mint,
+    /// payout policy, quorum, timelock), so payout/fee are
+    /// exactly the plain period release's and the last period
+    /// still moves `Funded -> Released`. With no slot lock
+    /// configured this is exactly `release_period` (the
+    /// predicate no-ops) — the Anchor `release_period`
+    /// handler evaluates the slot check (clock sysvar slot,
+    /// never an instruction param) before the TWAP/price
+    /// routing, keeping the gate oracle at
+    /// `remaining_accounts[0]` on the gated wiring, so account
+    /// positions never shift and the slot lock composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
+    /// emits
+    /// [`EscrowEventKind::SubscriptionPeriodReleased`](crate::EscrowEventKind::SubscriptionPeriodReleased)
+    /// exactly like a plain period release — the gate is a
+    /// check, not a lifecycle move, and a gate failure emits
+    /// nothing.
+    pub fn release_period_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        period_index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
+        self.release_period(authority, now, period_index, mint, payout_to)
+    }
+
     /// Release the next due subscription period to the taker in
     /// the settlement mint at a dual-signed rate (AV-544 — Solana
     /// / payment fintech: the AV-56 periodic tranche settled in
@@ -43472,6 +43530,139 @@ let fee = self.charge_protocol_fee(net_tranche)?;
         // Both gates configured -> both must pass (the single-point
         // gate no-ops when unconfigured).
         self.require_price_gate(feed, now)?;
+        self.release_period_with_settlement_rate_oracle(
+            authority,
+            now,
+            period_index,
+            mint,
+            payout_to,
+            rate,
+        )
+    }
+
+    /// Release the next due subscription period to the taker
+    /// in the settlement mint at a dual-signed rate, through
+    /// the AV-116 slot-based relative timelock (AV-615;
+    /// mirrors [`Escrow::release_period_with_settlement_rate`]
+    /// behind the slot gate, the settled counterpart of
+    /// [`Escrow::release_period_slot_gated`]). The slot check
+    /// runs first, before the pause guard, the authority, the
+    /// settlement-mint binding and allowlist, the rate
+    /// verification, and the period due-date gate: a
+    /// still-locked escrow is
+    /// [`EscrowError::TimelockNotReached`] (code 118) even
+    /// when the escrow is paused, the caller is unauthorized,
+    /// the settlement mint is unbound, the attestation would
+    /// fail verification, or the period is not due yet, and
+    /// the failure mutates nothing — `subscription_next`,
+    /// the released bitmap, `released` and `fees_paid` stay
+    /// untouched, so the same period retries once the unlock
+    /// slot (`fund_slot + slot_timelock_slots`) arrives. The
+    /// attestation is not consumed by a gate failure, so the
+    /// same period retries under the same quote at the unlock
+    /// slot. Without this entry point the authority could pay
+    /// out period by period before the unlock slot by
+    /// switching denomination to this settled period leg.
+    /// Once the gate passes, the wrapped call's check order
+    /// applies unchanged, so the three settle-unit legs are
+    /// byte-identical to the ungated settled period release
+    /// and the last period still moves `Funded -> Released`.
+    /// With no slot lock configured this is exactly the
+    /// wrapped call (the predicate no-ops) — the
+    /// `release_period_with_settlement_rate` handler
+    /// evaluates the slot check (clock sysvar slot, never an
+    /// instruction param) before the TWAP/price routing and
+    /// the attestation assembly, keeping the gate oracle at
+    /// `remaining_accounts[0]` on the gated wiring, so account
+    /// positions never shift and the slot lock composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
+    /// emits
+    /// [`EscrowEventKind::SubscriptionPeriodReleased`](crate::EscrowEventKind::SubscriptionPeriodReleased)
+    /// exactly like the ungated settled period release — the
+    /// gate is a check, not a lifecycle move, and a gate
+    /// failure emits nothing.
+    pub fn release_period_with_settlement_rate_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        period_index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        attestation: &SettlementRateAttestation,
+        clock: &dyn SlotClock,
+    ) -> Result<SettledRelease, EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
+        self.release_period_with_settlement_rate(
+            authority,
+            now,
+            period_index,
+            mint,
+            payout_to,
+            attestation,
+        )
+    }
+
+    /// Release the next due subscription period to the taker
+    /// in the settlement mint at a live on-chain oracle rate,
+    /// through the AV-116 slot-based relative timelock
+    /// (AV-615; mirrors
+    /// [`Escrow::release_period_with_settlement_rate_oracle`]
+    /// behind the slot gate, the settled counterpart of
+    /// [`Escrow::release_period_slot_gated`]). The slot check
+    /// runs first, before the pause guard, the authority, the
+    /// settlement-mint binding and allowlist, the rate
+    /// sanity, and the period due-date gate: a still-locked
+    /// escrow is [`EscrowError::TimelockNotReached`] (code
+    /// 118) even when the escrow is paused, the caller is
+    /// unauthorized, the settlement mint is unbound, the rate
+    /// is zero, or the period is not due yet, and the failure
+    /// mutates nothing — `subscription_next`, the released
+    /// bitmap, `released` and `fees_paid` stay untouched, so
+    /// the same period retries once the unlock slot
+    /// (`fund_slot + slot_timelock_slots`) arrives. This leg
+    /// needs no attestation at all, so without the gate it
+    /// would be the cheapest denomination switch around the
+    /// slot lock. Once the gate passes, the wrapped call's
+    /// check order applies unchanged, so the three
+    /// settle-unit legs are byte-identical to the ungated
+    /// oracle-rated settled period release and the last
+    /// period still moves `Funded -> Released`. With no slot
+    /// lock configured this is exactly the wrapped call (the
+    /// predicate no-ops) — the
+    /// `release_period_with_settlement_rate_oracle` handler
+    /// evaluates the slot check (clock sysvar slot, never an
+    /// instruction param) before the TWAP/price routing, the
+    /// gate-oracle reads, and the rate decode, keeping the
+    /// rate oracle at `remaining_accounts[0]` and the gate
+    /// oracle at `remaining_accounts[1]`, so account
+    /// positions never shift and the slot lock composes with
+    /// either market gate (slot first, then twap > price >
+    /// plain).
+    ///
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper
+    /// emits
+    /// [`EscrowEventKind::SubscriptionPeriodReleased`](crate::EscrowEventKind::SubscriptionPeriodReleased)
+    /// exactly like the ungated oracle-rated settled period
+    /// release — the gate is a check, not a lifecycle move,
+    /// and a gate failure emits nothing.
+    pub fn release_period_with_settlement_rate_oracle_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        period_index: u8,
+        mint: Option<[u8; 32]>,
+        payout_to: [u8; 32],
+        rate: SettlementRate,
+        clock: &dyn SlotClock,
+    ) -> Result<SettledRelease, EscrowError> {
+        if !self.is_slot_unlock_eligible(clock.slot()) {
+            return Err(EscrowError::TimelockNotReached);
+        }
         self.release_period_with_settlement_rate_oracle(
             authority,
             now,
@@ -51188,7 +51379,7 @@ pub(crate) mod anchor_idl_tests {
                             the SubscriptionPeriodReleased indexer event \\
                             (from == Funded, to == Funded — or Released \\
                             on the last period; payout = gross \\
-                            per-period amount, fee, refund = 0); AV-562: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_price_gated — the price gate runs first, before the period settlement (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the same period retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by taking the subscription leg; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-564: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_period_twap_gated first (TWAP > price > plain, the release routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the period settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the same period retries once the window average holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history (a missing or short oracle account fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by taking the subscription leg; with no TWAP gate the AV-562 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
+                            per-period amount, fee, refund = 0); AV-562: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_price_gated — the price gate runs first, before the period settlement (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the same period retries once the market condition holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by taking the subscription leg; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-564: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_period_twap_gated first (TWAP > price > plain, the release routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the period settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the same period retries once the window average holds), the oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history (a missing or short oracle account fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by taking the subscription leg; with no TWAP gate the AV-562 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period path; AV-615: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the period guard chain (slot first, then twap > price > plain) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param), mirroring Escrow::release_period_slot_gated; a still-locked escrow is TimelockNotReached (code 118) even when the escrow is paused, the caller is unauthorized, or the period is not due yet, and a gate failure consumes no period: subscription_next, the released bitmap, released and fees_paid stay untouched and the state does not move, so the initializer retries the same period once the unlock slot (fund_slot + slot_timelock_slots) arrives — the authority cannot pay out period by period before the unlock slot by taking subscription shape while the plain release routing is slot-blocked; the gate oracle stays at remaining_accounts[0] on the gated wiring, so account positions never shift; with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-544: the attested settled subscription-period
@@ -51241,7 +51432,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "Escrow::release_period_with_settlement_rate",
-            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_period push shape (NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); period_index <- param (must equal the next due period, PeriodNotDue otherwise); the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's expiry or the due-date gate); mint <- the vault token account's mint, pinned exactly like release_period; payout_to <- accounts.payout_to; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared period settlement (pause, reentrancy, the initializer-only authority, Funded-only, the AV-105 swap-link refusal, an attached schedule — InvalidSubscription otherwise — the strict in-order sequence and the due-date gate, both PeriodNotDue, the funded-mint binding, the AV-49 payout policy, the quorum and timelock gates, then the amount math); a failed rate or a not-yet-due refusal settles nothing and does not consume the quote — subscription_next, the released bitmap and released are untouched, so the same period can still settle under the same quote once due; AV-17: the protocol fee slices the period tranche first and the AV-100 streaming slice folds into the same fee leg, the AV-107 interest yield bundles into the payout leg fee-free, and each funded-unit leg is then converted at the verified rate with floor rounding (see SettlementRate::convert); released accumulates the full funded-unit period tranche, so the conservation invariant is untouched and the settle-unit legs are transfer sizings; the penalty leg is the penalty_paid delta across the shared settlement — zero on this path, because release_period prices no late-delivery penalty; Funded -> Funded on a partial period, Funded -> Released on the last period, exactly like release_period; returns (taker_payout, fee, penalty) — the three settle-unit legs; emits the SubscriptionPeriodReleased indexer event (from == Funded, to == Funded — or Released on the last period; payout = the settle-unit gross (payout + fee), fee = the settle-unit fee, refund = 0; no new event kind — the period family keeps its period event; the fold books a SubscriptionPeriodReleased gross as released, so an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit tranche); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call, so one live quote can settle several periods; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint, allowlist and subscription schedule are already stored); AV-570: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_price_gated — the price gate runs first, before the AV-544 rate gate (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same period under the same quote once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by switching denomination to the settlement push leg the AV-562 routing does not cover; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-571: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_twap_gated first (TWAP > price > plain, the release_period routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-544 rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same period under the same quote once the window average holds — a single-point spike cannot unlock the period), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by switching denomination to the settlement push leg; with no TWAP gate the AV-570 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
+            input_mapping: "authority <- accounts.initializer (signer) — the initializer only, along the release_period push shape (NOT dual-signed at the transaction level — the taker does not sign, the 'dual' signing lives in the rate attestation's two Ed25519 signatures over the quote); period_index <- param (must equal the next due period, PeriodNotDue otherwise); the attestation's six fields (settle_mint, numerator, denominator, expires_at, initializer_signature, taker_signature) <- params (the attestation travels as discrete instruction params, never as a struct: SettlementRateAttestation carries no AnchorSerialize derive, the release_with_credential precedent); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's expiry or the due-date gate); mint <- the vault token account's mint, pinned exactly like release_period; payout_to <- accounts.payout_to; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate verification, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to quote) -> the live allowlist gates the rate attestation's mint (SettlementMintNotAllowlisted, code 350, before any rate verification — a quote for a non-allowlisted mint is a policy refusal, not a quote problem, so it fails before signatures are checked, even when unsigned) -> the rate verification: expiry first (SettlementRateExpired, code 348; exactly at expires_at is still valid, the AV-206 deadline convention) -> the mint binding and the zero denominator (SettlementRateInvalid, code 347) -> both signatures last (SettlementRateInvalid, code 347 — both failures share this error so a prober learns nothing about which binding failed) -> the shared period settlement (pause, reentrancy, the initializer-only authority, Funded-only, the AV-105 swap-link refusal, an attached schedule — InvalidSubscription otherwise — the strict in-order sequence and the due-date gate, both PeriodNotDue, the funded-mint binding, the AV-49 payout policy, the quorum and timelock gates, then the amount math); a failed rate or a not-yet-due refusal settles nothing and does not consume the quote — subscription_next, the released bitmap and released are untouched, so the same period can still settle under the same quote once due; AV-17: the protocol fee slices the period tranche first and the AV-100 streaming slice folds into the same fee leg, the AV-107 interest yield bundles into the payout leg fee-free, and each funded-unit leg is then converted at the verified rate with floor rounding (see SettlementRate::convert); released accumulates the full funded-unit period tranche, so the conservation invariant is untouched and the settle-unit legs are transfer sizings; the penalty leg is the penalty_paid delta across the shared settlement — zero on this path, because release_period prices no late-delivery penalty; Funded -> Funded on a partial period, Funded -> Released on the last period, exactly like release_period; returns (taker_payout, fee, penalty) — the three settle-unit legs; emits the SubscriptionPeriodReleased indexer event (from == Funded, to == Funded — or Released on the last period; payout = the settle-unit gross (payout + fee), fee = the settle-unit fee, refund = 0; no new event kind — the period family keeps its period event; the fold books a SubscriptionPeriodReleased gross as released, so an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit tranche); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the rate quote is reusable within its validity window and is re-verified on every call, so one live quote can settle several periods; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the attestation fields are transient params, the settlement mint, allowlist and subscription schedule are already stored); AV-570: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_price_gated — the price gate runs first, before the AV-544 rate gate (a dark, stale, or unsatisfied quote is PriceGateNotSatisfied (code 175) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same period under the same quote once the market condition holds), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied), so a price-gated escrow cannot be paid out period by period around the market condition by switching denomination to the settlement push leg the AV-562 routing does not cover; ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period_with_settlement_rate path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-571: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_twap_gated first (TWAP > price > plain, the release_period routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-544 rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched and the attestation is not consumed, so the initializer retries the same period under the same quote once the window average holds — a single-point spike cannot unlock the period), the gate oracle account travels as accounts.remaining_accounts[0] feeding read_oracle_quote + read_oracle_history (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by switching denomination to the settlement push leg; with no TWAP gate the AV-570 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (no oracle account expected or read) and take the plain release_period_with_settlement_rate path; AV-615: the AV-116 slot timelock is checked first, before the TWAP/price routing, before the attestation is assembled or verified, before the settlement-mint binding and allowlist, and before the period guard chain (slot first, then twap > price > plain) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param), mirroring Escrow::release_period_with_settlement_rate_slot_gated; a still-locked escrow is TimelockNotReached (code 118) even when the escrow is paused, the caller is unauthorized, the settlement mint is unbound, or the attestation would fail verification, and a gate failure does not consume the attestation and consumes no period: subscription_next, the released bitmap, released and fees_paid stay untouched, so the initializer retries the same period under the same quote once the unlock slot (fund_slot + slot_timelock_slots) arrives — the authority cannot pay out period by period before the unlock slot by switching denomination to this settled period leg; the gate oracle stays at remaining_accounts[0] on the gated wiring, so account positions never shift; with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-545: the oracle-rated settled subscription-period
@@ -51264,7 +51455,7 @@ pub(crate) mod anchor_idl_tests {
                 "instruction param; must equal the next due period (PeriodNotDue otherwise — skip-ahead and replay rejected)",
             )],
             method: "Escrow::release_period_with_settlement_rate_oracle",
-            input_mapping: "period_index <- param (must equal the next due period, PeriodNotDue otherwise); no params for the rate — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing and the period does not advance; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; authority <- accounts.initializer (signer) — the initializer only, along the release_period push shape (NOT dual-signed at the transaction level — the taker does not sign, and no attestation is signed here at all: the rate comes from the oracle account, the AV-544 dual-signed quote is the other rate source, never mixed into this path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's freshness or the due-date gate); mint <- the vault token account's mint, pinned exactly like release_period; payout_to <- accounts.payout_to; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to price) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared period settlement (pause, reentrancy, the initializer-only authority, Funded-only, the AV-105 swap-link refusal, an attached schedule — InvalidSubscription otherwise — the strict in-order sequence and the due-date gate, both PeriodNotDue, the funded-mint binding, the AV-49 payout policy, the quorum and timelock gates, then the amount math); a failed rate or a not-yet-due refusal settles nothing — subscription_next, the released bitmap and released are untouched, so the same period can still settle under a later quote once due; there is no attestation expiry to check — the quote's freshness is the decode layer's job; AV-17: the protocol fee slices the period tranche first and the AV-100 streaming slice folds into the same fee leg, the AV-107 interest yield bundles into the payout leg fee-free, and each funded-unit leg is then converted at the oracle rate with floor rounding (see SettlementRate::convert); released accumulates the full funded-unit period tranche, so the conservation invariant is untouched and the settle-unit legs are transfer sizings; the penalty leg is the penalty_paid delta across the shared settlement — zero on this path, because release_period prices no late-delivery penalty; Funded -> Funded on a partial period, Funded -> Released on the last period, exactly like release_period; returns (taker_payout, fee, penalty) — the three settle-unit legs; emits the SubscriptionPeriodReleased indexer event (from == Funded, to == Funded — or Released on the last period; payout = the settle-unit gross (payout + fee), fee = the settle-unit fee, refund = 0; no new event kind — the period family keeps its period event; the fold books a SubscriptionPeriodReleased gross as released, so an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit tranche); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the oracle price is re-read and re-validated on every call (a live quote, not a stored rate), so each period prices at its own moment's market; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint, allowlist and subscription schedule are already stored); AV-570: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_oracle_price_gated — the price gate runs first, before the AV-545 oracle rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the initializer retries the same period once the market condition holds), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before and the gate oracle account travels as accounts.remaining_accounts[1] feeding read_oracle_quote over the remaining_accounts[1..] slice, read before the rate decode (a missing or short gate oracle account fails closed with PriceGateNotSatisfied; the two accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), so a price-gated escrow cannot be paid out period by period around the market condition by switching denomination to the oracle-rated settlement push leg, which needs no attestation at all; ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0], no gate account expected or read) and take the plain release_period_with_settlement_rate_oracle path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-571: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_oracle_twap_gated first (TWAP > price > plain, the release_period routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-545 oracle rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the initializer retries the same period once the window average holds — a single-point spike cannot unlock the period), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before and the gate oracle account travels as accounts.remaining_accounts[1] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[1..] slice, read before the rate decode (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied; the two accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by switching denomination to the oracle-rated settlement push leg, which needs no attestation at all; with no TWAP gate the AV-570 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0], no gate account expected or read) and take the plain release_period_with_settlement_rate_oracle path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
+            input_mapping: "period_index <- param (must equal the next due period, PeriodNotDue otherwise); no params for the rate — the rate comes from the oracle account, which travels as the FIRST remaining account (the read_oracle_quote convention) and is decoded by read_oracle_settlement_rate: bytes at least PYTH_MIN_ACCOUNT_LEN long carrying the Pyth magic header validate via PythPriceFeed::from_account_data(bytes, now, OracleValidationParams { max_age_secs: 120, max_conf_bps: 200 }) — the AV-193 defaults — with the fail-closed mapping InvalidOracleAccount (code 279, short account or header/exponent mismatch), OraclePriceStale (code 280, publish timestamp missing, future, or older than 120s), OraclePriceUnreliable (code 281, non-positive price, non-trading status, confidence wider than 2% of the price, or a normalization overflow/round-to-zero); otherwise bytes at least 16 long use the keeper 16-byte layout (price u64 LE ++ observed_at u64 LE, the read_oracle_quote morphology — this is how Switchboard/keeper-fed quotes arrive, since Switchboard carries no confidence interval to check): stale when now.saturating_sub(observed_at) > 120 is OraclePriceStale (code 280), a zero price is OraclePriceUnreliable (code 281); a missing account or fewer than 16 bytes is InvalidOracleAccount (code 279); the decode never panics on short data; the decode fails closed before any settlement runs, so a dark, stale, or unreliable oracle settles nothing and the period does not advance; the rate is constructed as SettlementRate { numerator: oracle_price, denominator: 10^ORACLE_QUOTE_DECIMALS } — the oracle price is interpreted as settle-mint units per funded-mint unit at 8-decimal fixed point, so one funded unit settles as price / 10^8 settle units; authority <- accounts.initializer (signer) — the initializer only, along the release_period push shape (NOT dual-signed at the transaction level — the taker does not sign, and no attestation is signed here at all: the rate comes from the oracle account, the AV-544 dual-signed quote is the other rate source, never mixed into this path); now <- clock sysvar (NOT an instruction param — the AV-27 rule, so the initializer cannot fast-forward the quote's freshness or the due-date gate); mint <- the vault token account's mint, pinned exactly like release_period; payout_to <- accounts.payout_to; the pure-logic check order runs — unbound settlement mint is SettlementMintNotBound (code 346) FIRST, before the allowlist, the rate sanity, pause/authority/state (an unbound escrow has no denomination to settle in, so there is nothing to price) -> the live allowlist gates the bound mint itself (SettlementMintNotAllowlisted, code 350, before any rate sanity — a non-allowlisted mint is a policy refusal, not a rate problem, so it fails before the rate is trusted; there is no attestation mint here, the rate is decoded for the bound mint by construction) -> the rate sanity (a zero numerator or denominator is SettlementRateInvalid, code 347 — a zero price prices nothing) -> the shared period settlement (pause, reentrancy, the initializer-only authority, Funded-only, the AV-105 swap-link refusal, an attached schedule — InvalidSubscription otherwise — the strict in-order sequence and the due-date gate, both PeriodNotDue, the funded-mint binding, the AV-49 payout policy, the quorum and timelock gates, then the amount math); a failed rate or a not-yet-due refusal settles nothing — subscription_next, the released bitmap and released are untouched, so the same period can still settle under a later quote once due; there is no attestation expiry to check — the quote's freshness is the decode layer's job; AV-17: the protocol fee slices the period tranche first and the AV-100 streaming slice folds into the same fee leg, the AV-107 interest yield bundles into the payout leg fee-free, and each funded-unit leg is then converted at the oracle rate with floor rounding (see SettlementRate::convert); released accumulates the full funded-unit period tranche, so the conservation invariant is untouched and the settle-unit legs are transfer sizings; the penalty leg is the penalty_paid delta across the shared settlement — zero on this path, because release_period prices no late-delivery penalty; Funded -> Funded on a partial period, Funded -> Released on the last period, exactly like release_period; returns (taker_payout, fee, penalty) — the three settle-unit legs; emits the SubscriptionPeriodReleased indexer event (from == Funded, to == Funded — or Released on the last period; payout = the settle-unit gross (payout + fee), fee = the settle-unit fee, refund = 0; no new event kind — the period family keeps its period event; the fold books a SubscriptionPeriodReleased gross as released, so an indexer must treat a settle-unit gross as the transfer sizing, not the funded-unit tranche); the event gross saturates rather than wraps on a pathological rate (each leg saturates at u64::MAX in convert, so the gross saturates with it); the oracle price is re-read and re-validated on every call (a live quote, not a stored rate), so each period prices at its own moment's market; no GovernanceAction variant (no delay routing, the AV-434 precedent); no layout / rent change (the oracle account is an external remaining account, the settlement mint, allowlist and subscription schedule are already stored); AV-570: when an AV-113 price gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_oracle_price_gated — the price gate runs first, before the AV-545 oracle rate gate (a dark, stale, or unsatisfied gate quote is PriceGateNotSatisfied (code 175) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the initializer retries the same period once the market condition holds), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before and the gate oracle account travels as accounts.remaining_accounts[1] feeding read_oracle_quote over the remaining_accounts[1..] slice, read before the rate decode (a missing or short gate oracle account fails closed with PriceGateNotSatisfied; the two accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price), so a price-gated escrow cannot be paid out period by period around the market condition by switching denomination to the oracle-rated settlement push leg, which needs no attestation at all; ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0], no gate account expected or read) and take the plain release_period_with_settlement_rate_oracle path — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged); AV-571: when an AV-128 TWAP gate is configured the handler auto-routes through Escrow::release_period_with_settlement_rate_oracle_twap_gated first (TWAP > price > plain, the release_period routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the AV-545 oracle rate gate (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: subscription_next, the released bitmap, released and fees_paid stay untouched, so the initializer retries the same period once the window average holds — a single-point spike cannot unlock the period), the rate oracle stays at accounts.remaining_accounts[0] decoded by read_oracle_settlement_rate exactly as before and the gate oracle account travels as accounts.remaining_accounts[1] feeding read_oracle_quote + read_oracle_history over the remaining_accounts[1..] slice, read before the rate decode (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied; the two accounts are never the same read — read_oracle_quote's keeper 16-byte layout would misread a Pyth rate account's magic header as a price) and the evaluation slot is read from the Clock sysvar, never an instruction param, so a TWAP-gated escrow cannot be paid out period by period around the manipulation-resistant condition by switching denomination to the oracle-rated settlement push leg, which needs no attestation at all; with no TWAP gate the AV-570 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before (only the rate oracle at remaining_accounts[0], no gate account expected or read) and take the plain release_period_with_settlement_rate_oracle path; AV-615: the AV-116 slot timelock is checked first, before the TWAP/price routing, before the gate-oracle reads and the rate decode (the rate oracle stays at remaining_accounts[0] and the gate oracle at remaining_accounts[1] fed as the remaining_accounts[1..] slice, so the account positions never shift and the two oracle accounts are never the same read — read_oracle_quote keeper layout would misread a Pyth rate account magic header as a price), before the settlement-mint binding and allowlist, and before the period guard chain (slot first, then twap > price > plain) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param), mirroring Escrow::release_period_with_settlement_rate_oracle_slot_gated; a still-locked escrow is TimelockNotReached (code 118) even when the escrow is paused, the caller is unauthorized, the settlement mint is unbound, or the rate is zero, and a gate failure consumes no period: subscription_next, the released bitmap, released and fees_paid stay untouched, so the initializer retries the same period once the unlock slot (fund_slot + slot_timelock_slots) arrives — the authority cannot pay out period by period before the unlock slot by switching denomination to this oracle-rated settled period leg, which needs no attestation at all; with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the SubscriptionPeriodReleased event is unchanged)",
         },
         InstructionSpec {
             // AV-160: the permissionless subscription-period crank —
@@ -140371,6 +140562,707 @@ mod basket_slot_gate_tests {
             assert!(
                 all.input_mapping.contains(phrase),
                 "release_basket_all input_mapping must mention {phrase}"
+            );
+        }
+    }
+}
+
+// ---------- AV-615: subscription-period slot timelock gate tests ----------
+#[cfg(test)]
+mod period_slot_gate_tests {
+    use super::*;
+    use crate::{EscrowEventKind, IndexedEscrow};
+
+    const MALLORY: [u8; 32] = [0xCC; 32]; // stranger
+    const SETTLE_MINT: [u8; 32] = [0x5E; 32];
+    const EXPIRES_AT: u64 = 1_800_000_000;
+    const FUND_SLOT: u64 = 5_000;
+    const LOCK_SLOTS: u64 = 1_000;
+    // 4 periods of 250_000, one per 100_000 seconds,
+    // back-scheduled from EXPIRES_AT: period 0 due here.
+    const DUE0: u64 = EXPIRES_AT - 300_000;
+
+    fn keys() -> (SigningKey, SigningKey) {
+        (
+            SigningKey::from_seed([0x11; 32]),
+            SigningKey::from_seed([0x22; 32]),
+        )
+    }
+
+    fn rate_quote(
+        init_key: &SigningKey,
+        taker_key: &SigningKey,
+        expires_at: u64,
+    ) -> SettlementRateAttestation {
+        let mut attestation = SettlementRateAttestation {
+            settle_mint: SETTLE_MINT,
+            numerator: 3,
+            denominator: 2,
+            expires_at,
+            initializer_signature: [0u8; 64],
+            taker_signature: [0u8; 64],
+        };
+        let message = settlement_rate_message(&attestation);
+        attestation.initializer_signature = init_key.sign(&message);
+        attestation.taker_signature = taker_key.sign(&message);
+        attestation
+    }
+
+    fn period_escrow(locked: bool, bound: bool) -> (Escrow, SigningKey, SigningKey) {
+        let (init_key, taker_key) = keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT).unwrap();
+        if bound {
+            e = e.with_settlement_mint(SETTLE_MINT).unwrap();
+        }
+        e = e
+            .with_protocol_fee(250)
+            .unwrap()
+            .with_pause_authority(init)
+            .unwrap()
+            .with_subscription(100_000, 4, 250_000)
+            .unwrap();
+        if locked {
+            e = e.with_slot_timelock(LOCK_SLOTS).unwrap();
+        }
+        e.fund_with_slot(init, EXPIRES_AT - 400_000, FUND_SLOT)
+            .unwrap();
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.subscription_period_due_at(0), Some(DUE0));
+        if locked {
+            assert_eq!(e.slot_unlock_slot(), FUND_SLOT + LOCK_SLOTS);
+        }
+        (e, init_key, taker_key)
+    }
+
+    fn assert_untouched(e: &Escrow) {
+        assert_eq!(e.subscription_next_period(), 0);
+        assert_eq!(e.subscription_released_periods(), 0);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn period_slot_gate_plain_passes_at_unlock_through_last_period() {
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        // Exactly at the unlock slot counts as eligible.
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        for i in 0..4u8 {
+            // 2.5% floored on the 250_000 tranche: fee 6_250.
+            let (payout, fee) = e
+                .release_period_slot_gated(
+                    init,
+                    DUE0 + u64::from(i) * 100_000,
+                    i,
+                    None,
+                    tak,
+                    &at,
+                )
+                .unwrap();
+            assert_eq!((payout, fee), (243_750, 6_250));
+        }
+        assert_eq!(e.state(), EscrowState::Released);
+        assert_eq!(e.subscription_next_period(), 4);
+        assert_eq!(e.subscription_released_periods(), 0b1111);
+        assert_eq!(e.released_amount(), 1_000_000);
+        assert_eq!(e.fees_paid(), 25_000);
+    }
+
+    #[test]
+    fn period_slot_gate_attested_passes_at_unlock_and_settles_exactly() {
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let quote = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        let settled = e
+            .release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &at,
+            )
+            .unwrap();
+        // Funded fee 6_250 / payout 243_750 at 3/2.
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(settled.fee, 9_375);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.subscription_next_period(), 1);
+        assert_eq!(e.subscription_released_periods(), 0b0001);
+        assert_eq!(e.released_amount(), 250_000);
+        assert_eq!(e.fees_paid(), 6_250);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn period_slot_gate_oracle_passes_at_unlock_and_settles_exactly() {
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let rate = SettlementRate {
+            numerator: 3,
+            denominator: 2,
+        };
+        let settled = e
+            .release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(settled.fee, 9_375);
+        assert_eq!(settled.penalty, 0);
+        assert_eq!(settled.settle_mint, SETTLE_MINT);
+        assert_eq!(e.subscription_next_period(), 1);
+        assert_eq!(e.subscription_released_periods(), 0b0001);
+        assert_eq!(e.released_amount(), 250_000);
+        assert_eq!(e.fees_paid(), 6_250);
+        assert_eq!(e.state(), EscrowState::Funded);
+    }
+
+    #[test]
+    fn period_slot_gate_plain_locked_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        // One slot before the unlock: no period pays out early,
+        // even though period 0 is already due.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0, 0, None, tak, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_untouched(&e);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let (payout, fee) = e
+            .release_period_slot_gated(init, DUE0, 0, None, tak, &at)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_slot_gate_attested_locked_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let quote = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_untouched(&e);
+        // The attestation is not consumed: the same quote
+        // settles the same period at the unlock slot.
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let settled = e
+            .release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_slot_gate_oracle_locked_consumes_nothing_and_retries() {
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let rate = SettlementRate {
+            numerator: 3,
+            denominator: 2,
+        };
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(EscrowError::TimelockNotReached.code(), 118);
+        assert_untouched(&e);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let settled = e
+            .release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(e.subscription_next_period(), 1);
+    }
+
+    #[test]
+    fn period_slot_gate_plain_runs_before_pause_authority_and_due_gates() {
+        // Gate-first ordering: a still-locked escrow answers
+        // TimelockNotReached even when the caller is
+        // unauthorized, the period is not due, the index skips
+        // ahead, the payout destination fails the payout
+        // policy, or the escrow is paused; at the unlock slot
+        // all refusals still apply unchanged.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        assert_eq!(
+            e.release_period_slot_gated(MALLORY, DUE0, 0, None, tak, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_slot_gated(MALLORY, DUE0, 0, None, tak, &at),
+            Err(EscrowError::Unauthorized)
+        );
+        // Not due yet, and skip-ahead to period 1.
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0 - 1, 0, None, tak, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0 - 1, 0, None, tak, &at),
+            Err(EscrowError::PeriodNotDue)
+        );
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0 + 100_000, 1, None, tak, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0 + 100_000, 1, None, tak, &at),
+            Err(EscrowError::PeriodNotDue)
+        );
+        // Payout policy: a stranger destination.
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0, 0, None, MALLORY, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0, 0, None, MALLORY, &at),
+            Err(EscrowError::PayoutNotAllowlisted)
+        );
+        // Pause guard.
+        e.pause(init, None).unwrap();
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0, 0, None, tak, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0, 0, None, tak, &at),
+            Err(EscrowError::Paused)
+        );
+        assert_untouched(&e);
+    }
+
+    #[test]
+    fn period_slot_gate_settled_runs_before_binding_and_verification() {
+        // Gate-first ordering on both settled legs: a
+        // still-locked escrow answers TimelockNotReached even
+        // when the settlement mint is unbound, the attestation
+        // is expired or badly signed, or the oracle rate is
+        // zero; at the unlock slot the wrapped refusals apply.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        // Unbound settlement mint, both legs.
+        let (mut e, init_key, taker_key) = period_escrow(true, false);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        let rate = SettlementRate {
+            numerator: 3,
+            denominator: 2,
+        };
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &at,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &at,
+            ),
+            Err(EscrowError::SettlementMintNotBound)
+        );
+        assert_untouched(&e);
+        // Bound: expired quote, bad signature, zero rate, and
+        // the pause guard on both settled legs.
+        let (mut e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let stale = rate_quote(&init_key, &taker_key, DUE0 - 1);
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &stale, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &stale, &at,
+            ),
+            Err(EscrowError::SettlementRateExpired)
+        );
+        let mut forged = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        forged.taker_signature[0] ^= 0xFF;
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &forged, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &forged, &at,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        let zero = SettlementRate {
+            numerator: 0,
+            denominator: 2,
+        };
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, zero, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, zero, &at,
+            ),
+            Err(EscrowError::SettlementRateInvalid)
+        );
+        // Unauthorized and not-due on the settled legs.
+        let live = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                MALLORY, DUE0, 0, None, tak, &live, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                MALLORY, DUE0, 0, None, tak, &live, &at,
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0 - 1, 0, None, tak, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0 - 1, 0, None, tak, rate, &at,
+            ),
+            Err(EscrowError::PeriodNotDue)
+        );
+        // Pause guard, both settled legs. (The attested leg
+        // verifies the quote before the shared settlement's
+        // pause guard, so a live quote reaches Paused.)
+        e.pause(init, None).unwrap();
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &live, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &live, &at,
+            ),
+            Err(EscrowError::Paused)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &at,
+            ),
+            Err(EscrowError::Paused)
+        );
+        assert_untouched(&e);
+    }
+
+    #[test]
+    fn period_slot_gate_runs_before_schedule_presence() {
+        // A slot-locked escrow with no subscription schedule
+        // still answers TimelockNotReached first on all three
+        // legs; the schedule refusal applies only once the
+        // gate passes.
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        let (init_key, taker_key) = keys();
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut e = Escrow::initialize(init, tak, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_settlement_mint(SETTLE_MINT)
+            .unwrap()
+            .with_slot_timelock(LOCK_SLOTS)
+            .unwrap();
+        e.fund_with_slot(init, EXPIRES_AT - 400_000, FUND_SLOT)
+            .unwrap();
+        let quote = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        let rate = SettlementRate {
+            numerator: 3,
+            denominator: 2,
+        };
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0, 0, None, tak, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_slot_gated(init, DUE0, 0, None, tak, &at),
+            Err(EscrowError::InvalidSubscription)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &at,
+            ),
+            Err(EscrowError::InvalidSubscription)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert_eq!(
+            e.release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &at,
+            ),
+            Err(EscrowError::InvalidSubscription)
+        );
+        assert_eq!(e.state(), EscrowState::Funded);
+        assert_eq!(e.released_amount(), 0);
+        assert_eq!(e.fees_paid(), 0);
+    }
+
+    #[test]
+    fn period_slot_gate_ungated_degrades_to_plain() {
+        // No slot lock configured: the predicate no-ops even
+        // at slot zero, on all three legs.
+        let zero = StaticSlotClock::new(0);
+        let (mut e, init_key, taker_key) = period_escrow(false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let (payout, fee) = e
+            .release_period_slot_gated(init, DUE0, 0, None, tak, &zero)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        let (mut e, init_key, taker_key) = period_escrow(false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        let settled = e
+            .release_period_with_settlement_rate_slot_gated(
+                init, DUE0, 0, None, tak, &quote, &zero,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        let (mut e, init_key, taker_key) = period_escrow(false, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = SettlementRate {
+            numerator: 3,
+            denominator: 2,
+        };
+        let settled = e
+            .release_period_with_settlement_rate_oracle_slot_gated(
+                init, DUE0, 0, None, tak, rate, &zero,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+    }
+
+    #[test]
+    fn period_slot_gate_indexed_mirrors_emit_same_kind() {
+        let early = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS - 1);
+        let at = StaticSlotClock::new(FUND_SLOT + LOCK_SLOTS);
+        // Plain mirror.
+        let (e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let mut ix = IndexedEscrow::wrap([0xEE; 32], e);
+        assert_eq!(
+            ix.release_period_slot_gated(init, 0, None, tak, DUE0, &early),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let (payout, fee) = ix
+            .release_period_slot_gated(init, 0, None, tak, DUE0, &at)
+            .unwrap();
+        assert_eq!((payout, fee), (243_750, 6_250));
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::SubscriptionPeriodReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 250_000, "period gross");
+        assert_eq!(ev.amounts.fee, 6_250);
+        // Attested mirror.
+        let (e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let quote = rate_quote(&init_key, &taker_key, 2_000_000_000);
+        let mut ix = IndexedEscrow::wrap([0xEE; 32], e);
+        assert_eq!(
+            ix.release_period_with_settlement_rate_slot_gated(
+                init, 0, None, tak, &quote, DUE0, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .release_period_with_settlement_rate_slot_gated(
+                init, 0, None, tak, &quote, DUE0, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::SubscriptionPeriodReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 375_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 9_375);
+        // Oracle mirror.
+        let (e, init_key, taker_key) = period_escrow(true, true);
+        let init = init_key.public_key();
+        let tak = taker_key.public_key();
+        let rate = SettlementRate {
+            numerator: 3,
+            denominator: 2,
+        };
+        let mut ix = IndexedEscrow::wrap([0xEE; 32], e);
+        assert_eq!(
+            ix.release_period_with_settlement_rate_oracle_slot_gated(
+                init, 0, None, tak, rate, DUE0, &early,
+            ),
+            Err(EscrowError::TimelockNotReached)
+        );
+        assert!(ix.events().is_empty(), "gate failure emits nothing");
+        let settled = ix
+            .release_period_with_settlement_rate_oracle_slot_gated(
+                init, 0, None, tak, rate, DUE0, &at,
+            )
+            .unwrap();
+        assert_eq!(settled.payout, 365_625);
+        assert_eq!(ix.events().len(), 1);
+        let ev = &ix.events()[0];
+        assert_eq!(ev.kind, EscrowEventKind::SubscriptionPeriodReleased);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 375_000, "settle-unit gross");
+        assert_eq!(ev.amounts.fee, 9_375);
+    }
+
+    #[test]
+    fn period_slot_gate_handler_specs_pinned() {
+        // AV-615: no new instruction — the existing period
+        // handlers check the AV-116 slot timelock first,
+        // before the TWAP/price routing (slot first, then
+        // twap > price > plain), at the clock sysvar slot,
+        // keeping the oracle account positions so they never
+        // shift. The ungated wiring is unchanged.
+        let plain = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_period")
+            .expect("INSTRUCTIONS carries release_period");
+        assert_eq!(plain.method, "Escrow::release_period");
+        assert_eq!(plain.params.len(), 1);
+        for phrase in [
+            "AV-615",
+            "release_period_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "clock sysvar",
+            "byte-identical",
+            "SubscriptionPeriodReleased",
+            "remaining_accounts[0]",
+        ] {
+            assert!(
+                plain.input_mapping.contains(phrase),
+                "release_period input_mapping must mention {phrase}"
+            );
+        }
+        let attested = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_period_with_settlement_rate")
+            .expect("INSTRUCTIONS carries release_period_with_settlement_rate");
+        assert_eq!(
+            attested.method,
+            "Escrow::release_period_with_settlement_rate"
+        );
+        assert_eq!(attested.params.len(), 7);
+        for phrase in [
+            "AV-615",
+            "release_period_with_settlement_rate_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "clock sysvar",
+            "byte-identical",
+            "SubscriptionPeriodReleased",
+            "not consume the attestation",
+            "remaining_accounts[0]",
+        ] {
+            assert!(
+                attested.input_mapping.contains(phrase),
+                "attested input_mapping must mention {phrase}"
+            );
+        }
+        let oracle = crate::anchor_idl_tests::INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "release_period_with_settlement_rate_oracle")
+            .expect("INSTRUCTIONS carries release_period_with_settlement_rate_oracle");
+        assert_eq!(
+            oracle.method,
+            "Escrow::release_period_with_settlement_rate_oracle"
+        );
+        assert_eq!(oracle.params.len(), 1);
+        for phrase in [
+            "AV-615",
+            "release_period_with_settlement_rate_oracle_slot_gated",
+            "TimelockNotReached",
+            "slot first, then twap > price > plain",
+            "remaining_accounts[0]",
+            "remaining_accounts[1]",
+            "before the gate-oracle reads and the rate decode",
+            "clock sysvar",
+            "byte-identical",
+            "SubscriptionPeriodReleased",
+            "magic header",
+        ] {
+            assert!(
+                oracle.input_mapping.contains(phrase),
+                "oracle input_mapping must mention {phrase}"
             );
         }
     }

@@ -5974,6 +5974,46 @@ no slot lock configured the wiring is byte-identical. No
 new instruction or event kind — the `BasketReleased`
 event is unchanged.
 
+**Slot timelock (AV-615).** The AV-116 slot timelock is
+checked first on all three subscription-period payout
+legs — plain `release_period`, attested
+`release_period_with_settlement_rate`, and oracle-rated
+`release_period_with_settlement_rate_oracle` — before the
+TWAP/price routing, before the attestation assembly or
+rate decode, and before the pause guard, the authority,
+the settlement-mint binding, the rate verification, and
+the period due-date gate, mirroring
+`release_period_slot_gated(authority, now, period_index,
+mint, payout_to, clock)`,
+`release_period_with_settlement_rate_slot_gated(authority,
+now, period_index, mint, payout_to, attestation, clock)`,
+and
+`release_period_with_settlement_rate_oracle_slot_gated(authority,
+now, period_index, mint, payout_to, rate, clock)`, with
+`is_slot_unlock_eligible` at the clock sysvar slot (never
+an instruction param). A still-locked escrow is
+`TimelockNotReached` (code 118) even when the escrow is
+paused, the caller is unauthorized, the period is not due
+yet, the settlement mint is unbound, or the attestation
+would fail verification; `subscription_next`, the released
+bitmap, `released`, and `fees_paid` stay untouched and the
+state does not move — the same period retries (under the
+same quote on the attested leg, which a gate failure does
+not consume) once the unlock slot
+(`fund_slot + slot_timelock_slots`) arrives, so the
+authority can no longer pay out period by period before
+the unlock slot by taking subscription shape, or by
+switching denomination, while the plain `release` routing
+is slot-blocked. Once the gate passes, the period
+semantics apply exactly as above. The slot check composes
+with either market gate (slot first, then twap > price >
+plain); the gate oracle keeps its position (at
+`remaining_accounts[0]`, and at `remaining_accounts[1]`
+behind the rate oracle on the oracle leg), and with no
+slot lock configured the wiring is byte-identical. No new
+instruction or event kind — the
+`SubscriptionPeriodReleased` event is unchanged.
+
 ## IDL pipeline (AV-29)
 
 `programs/escrow-vault/idl/escrow_vault.json` is a checked-in Anchor IDL
