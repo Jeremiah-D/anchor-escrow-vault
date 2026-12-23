@@ -22338,6 +22338,69 @@ impl IndexedEscrow {
         Ok((payout, fee))
     }
 
+    /// Crank a due subscription period permissionlessly
+    /// through the AV-116 slot-based relative timelock
+    /// (mirrors [`Escrow::crank_release_period_slot_gated`],
+    /// AV-616). Emits `SubscriptionPeriodReleased` with the
+    /// gross per-period amount in `amounts.payout` exactly
+    /// like [`IndexedEscrow::crank_release_period`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. The event's `caller` (and history
+    /// actor) is the cranker's key, so the indexer
+    /// distinguishes crank-driven period releases from the
+    /// initializer's push path; the payout itself is pinned
+    /// to the taker and the cranker receives zero. A gate
+    /// failure (still locked) emits nothing and consumes
+    /// nothing — `subscription_next` does not advance, and
+    /// any keeper retries the same period at the unlock
+    /// slot. `at` is both the event timestamp and the state
+    /// machine's `now` (due-date + AV-27 timelock gates);
+    /// `clock` is the slot source (the clock sysvar on-chain,
+    /// never an instruction param).
+    ///
+    /// [`Escrow::crank_release_period_slot_gated`]: super::Escrow::crank_release_period_slot_gated
+    pub fn crank_release_period_slot_gated(
+        &mut self,
+        caller: [u8; 32],
+        at: u64,
+        mint: Option<[u8; 32]>,
+        clock: &dyn SlotClock,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .crank_release_period_slot_gated(caller, at, mint, clock);
+        let (payout, fee) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // `payout + fee` is the gross per-period amount
+        // (`== per_period` by construction); no overflow possible.
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(payout + fee, fee),
+            at,
+            None,
+            None,
+            None,
+            Some(caller),
+            Some(caller),
+        );
+        Ok((payout, fee))
+    }
+
     /// Crank a due subscription period permissionlessly,
     /// settled in the settlement mint at a dual-signed rate
     /// (mirrors [`Escrow::crank_release_period_with_settlement_rate`],
@@ -22738,6 +22801,147 @@ impl IndexedEscrow {
             .inner
             .crank_release_period_with_settlement_rate_oracle_twap_gated(
                 caller, at, now_slot, mint, rate, feed,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled crank's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            Some(caller),
+            Some(caller),
+        );
+        Ok(settled)
+    }
+
+    /// Crank a due subscription period permissionlessly,
+    /// settled in the settlement mint at a dual-signed rate,
+    /// through the AV-116 slot-based relative timelock
+    /// (mirrors
+    /// [`Escrow::crank_release_period_with_settlement_rate_slot_gated`],
+    /// AV-616). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::crank_release_period_with_settlement_rate`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. The event's `caller` is the
+    /// cranker's key; the payout itself is pinned to the
+    /// taker and the cranker receives zero. A gate failure
+    /// (still locked) emits nothing, consumes nothing and
+    /// does not consume the attestation — `subscription_next`
+    /// does not advance, and any keeper retries the same
+    /// period under the same quote at the unlock slot. `at`
+    /// is both the event timestamp and the state machine's
+    /// `now` (due-date + AV-27 timelock gates); `clock` is
+    /// the slot source (the clock sysvar on-chain, never an
+    /// instruction param).
+    ///
+    /// [`Escrow::crank_release_period_with_settlement_rate_slot_gated`]: super::Escrow::crank_release_period_with_settlement_rate_slot_gated
+    pub fn crank_release_period_with_settlement_rate_slot_gated(
+        &mut self,
+        caller: [u8; 32],
+        mint: Option<[u8; 32]>,
+        attestation: &crate::SettlementRateAttestation,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .crank_release_period_with_settlement_rate_slot_gated(
+                caller,
+                at,
+                mint,
+                attestation,
+                clock,
+            );
+        let settled = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        // The settle-unit gross rides the
+        // `SubscriptionPeriodReleased` event exactly like the
+        // plain settled crank's, saturating rather than wrapping.
+        let gross = settled.payout.saturating_add(settled.fee);
+        self.push_event(
+            EscrowEventKind::SubscriptionPeriodReleased,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(gross, settled.fee),
+            at,
+            None,
+            None,
+            None,
+            Some(caller),
+            Some(caller),
+        );
+        Ok(settled)
+    }
+
+    /// Crank a due subscription period permissionlessly,
+    /// settled in the settlement mint at a live on-chain
+    /// oracle rate, through the AV-116 slot-based relative
+    /// timelock (mirrors
+    /// [`Escrow::crank_release_period_with_settlement_rate_oracle_slot_gated`],
+    /// AV-616). Emits `SubscriptionPeriodReleased` with the
+    /// settle-unit gross exactly like
+    /// [`IndexedEscrow::crank_release_period_with_settlement_rate_oracle`];
+    /// `from == Funded`, `to == Funded` — or `to == Released`
+    /// on the last period. The event's `caller` is the
+    /// cranker's key; the payout itself is pinned to the
+    /// taker and the cranker receives zero. A gate failure
+    /// (still locked) emits nothing and consumes nothing —
+    /// `subscription_next` does not advance, and any keeper
+    /// retries the same period at the unlock slot. `at` is
+    /// both the event timestamp and the state machine's
+    /// `now` (due-date + AV-27 timelock gates); `clock` is
+    /// the slot source (the clock sysvar on-chain, never an
+    /// instruction param).
+    ///
+    /// [`Escrow::crank_release_period_with_settlement_rate_oracle_slot_gated`]: super::Escrow::crank_release_period_with_settlement_rate_oracle_slot_gated
+    pub fn crank_release_period_with_settlement_rate_oracle_slot_gated(
+        &mut self,
+        caller: [u8; 32],
+        mint: Option<[u8; 32]>,
+        rate: crate::SettlementRate,
+        at: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<crate::SettledRelease, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .crank_release_period_with_settlement_rate_oracle_slot_gated(
+                caller, at, mint, rate, clock,
             );
         let settled = match result {
             Ok(v) => v,

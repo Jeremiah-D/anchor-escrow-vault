@@ -12186,10 +12186,39 @@ pub mod escrow_vault {
     /// handler, not a lifecycle move, so the IDL instruction
     /// count and the `SubscriptionPeriodReleased` event kind are
     /// unchanged.
+    /// AV-616: the AV-116 slot timelock is checked first,
+    /// before the pinned-taker assertion, before the
+    /// TWAP/price routing, and before the crank guard chain
+    /// (slot first, then twap > price > plain), mirroring
+    /// `Escrow::crank_release_period_slot_gated` — a
+    /// still-locked escrow is `TimelockNotReached` even when
+    /// the escrow is paused or the period is not due yet,
+    /// and consumes no period, so any keeper retries the
+    /// same period at the unlock slot. Without it the slot
+    /// lock would be decorative on a subscription escrow:
+    /// AV-615 gates the initializer's push path, but this
+    /// crank is permissionless, so anyone could pay out
+    /// period by period before the unlock slot with no party
+    /// signature at all. The gate oracle stays at
+    /// `remaining_accounts[0]` on the gated wiring; with no
+    /// slot lock configured the wiring is byte-identical.
+    /// No new instruction or event kind.
     pub fn crank_release_period(ctx: Context<CrankReleasePeriod>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-616: the AV-116 slot timelock gates the cranked
+        // period payout on the clock sysvar's slot — never an
+        // instruction param, same rule as `release`.
+        // Evaluated first, before the pinned-taker assertion
+        // and the TWAP/price routing, so the gates compose
+        // and nobody can crank period by period before the
+        // unlock slot around the AV-615 push-path gate;
+        // account positions never shift; a no-op when no slot
+        // lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The state machine pins the payout destination to the taker
         // (AV-160); the skeleton additionally asserts the transfer
         // target account matches the pinned taker, so a swapped
@@ -12374,6 +12403,22 @@ pub mod escrow_vault {
     /// handler, not a lifecycle move, so the IDL instruction
     /// count and the `SubscriptionPeriodReleased` event kind are
     /// unchanged.
+    /// AV-616: the AV-116 slot timelock is checked first,
+    /// before the pinned-taker assertion, before the
+    /// TWAP/price routing, before the attestation is
+    /// assembled or verified, and before the crank guard
+    /// chain (slot first, then twap > price > plain),
+    /// mirroring
+    /// `Escrow::crank_release_period_with_settlement_rate_slot_gated`
+    /// — a still-locked escrow is `TimelockNotReached` even
+    /// when the escrow is paused, the settlement mint is
+    /// unbound, or the attestation would fail verification,
+    /// and a gate failure does not consume the attestation
+    /// or the period, so any keeper retries the same period
+    /// under the same quote at the unlock slot. The gate
+    /// oracle stays at `remaining_accounts[0]` on the gated
+    /// wiring; with no slot lock configured the wiring is
+    /// byte-identical. No new instruction or event kind.
     pub fn crank_release_period_with_settlement_rate(
         ctx: Context<CrankReleasePeriodWithSettlementRate>,
         settle_mint: Pubkey,
@@ -12389,6 +12434,20 @@ pub mod escrow_vault {
         // `crank_release_period`) — never an instruction param, so
         // the cranker cannot fast-forward the quote's expiry.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-616: the AV-116 slot timelock gates the settled
+        // cranked period payout on the clock sysvar's slot —
+        // never an instruction param, same rule as `release`.
+        // Evaluated first, before the pinned-taker assertion,
+        // the TWAP/price routing, and the attestation
+        // assembly, so the gates compose, a gate failure does
+        // not consume the attestation, and nobody can crank
+        // period by period before the unlock slot by
+        // switching denomination to this settled crank leg;
+        // account positions never shift; a no-op when no slot
+        // lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The state machine pins the payout destination to the taker
         // (AV-160); the skeleton additionally asserts the transfer
         // target account matches the pinned taker, so a swapped
@@ -12618,6 +12677,21 @@ pub mod escrow_vault {
     /// a check inside this handler, not a lifecycle move, so the
     /// IDL instruction count and the
     /// `SubscriptionPeriodReleased` event kind are unchanged.
+    /// AV-616: the AV-116 slot timelock is checked first,
+    /// before the pinned-taker assertion, before the
+    /// TWAP/price routing, before the gate-oracle reads and
+    /// the rate decode, and before the crank guard chain
+    /// (slot first, then twap > price > plain), mirroring
+    /// `Escrow::crank_release_period_with_settlement_rate_oracle_slot_gated`
+    /// — a still-locked escrow is `TimelockNotReached` even
+    /// when the escrow is paused, the settlement mint is
+    /// unbound, or the rate is zero, and consumes no period,
+    /// so any keeper retries the same period at the unlock
+    /// slot. The rate oracle stays at
+    /// `remaining_accounts[0]` and the gate oracle at
+    /// `remaining_accounts[1]` on the gated wiring; with no
+    /// slot lock configured the wiring is byte-identical.
+    /// No new instruction or event kind.
     pub fn crank_release_period_with_settlement_rate_oracle(
         ctx: Context<CrankReleasePeriodWithSettlementRateOracle>,
     ) -> Result<(u64, u64, u64)> {
@@ -12627,6 +12701,20 @@ pub mod escrow_vault {
         // `crank_release_period`) — never an instruction param, so
         // the cranker cannot fast-forward the quote's freshness.
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-616: the AV-116 slot timelock gates the
+        // oracle-rated settled cranked period payout on the
+        // clock sysvar's slot — never an instruction param,
+        // same rule as `release`. Evaluated first, before the
+        // pinned-taker assertion, the TWAP/price routing, the
+        // gate-oracle reads, and the rate decode, so the
+        // gates compose and nobody can crank period by period
+        // before the unlock slot by switching denomination to
+        // this oracle-rated settled crank leg, which needs no
+        // attestation at all; account positions never shift;
+        // a no-op when no slot lock is configured.
+        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
         // The state machine pins the payout destination to the taker
         // (AV-160); the skeleton additionally asserts the transfer
         // target account matches the pinned taker, so a swapped

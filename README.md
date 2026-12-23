@@ -6014,6 +6014,50 @@ slot lock configured the wiring is byte-identical. No new
 instruction or event kind — the
 `SubscriptionPeriodReleased` event is unchanged.
 
+**Slot timelock (AV-616).** The AV-116 slot timelock is
+also checked first on all three permissionless
+subscription-period crank legs — plain
+`crank_release_period`, attested
+`crank_release_period_with_settlement_rate`, and
+oracle-rated
+`crank_release_period_with_settlement_rate_oracle` —
+before the pinned-taker assertion, before the TWAP/price
+routing, before the attestation assembly or rate decode,
+and before the pause guard, the settlement-mint binding,
+the rate verification, and the period due-date gate,
+mirroring `crank_release_period_slot_gated(caller, now,
+mint, clock)`,
+`crank_release_period_with_settlement_rate_slot_gated(caller,
+now, mint, attestation, clock)`, and
+`crank_release_period_with_settlement_rate_oracle_slot_gated(caller,
+now, mint, rate, clock)`, with `is_slot_unlock_eligible`
+at the clock sysvar slot (never an instruction param). A
+still-locked escrow is `TimelockNotReached` (code 118)
+even when the escrow is paused, the period is not due
+yet, the settlement mint is unbound, or the attestation
+would fail verification; `subscription_next`, the
+released bitmap, `released`, and `fees_paid` stay
+untouched and the state does not move — any keeper
+retries the same period (under the same quote on the
+attested leg, which a gate failure does not consume)
+once the unlock slot (`fund_slot + slot_timelock_slots`)
+arrives. Without this the slot lock would be decorative
+on a subscription escrow: AV-615 gates the initializer's
+push path, but the crank is permissionless, so anyone
+could pay out period by period before the unlock slot
+with no party signature at all, or by switching
+denomination on the settled crank legs. The crank stays
+permissionless — the payout is still pinned to the taker
+and the cranker still receives zero. Once the gate
+passes, the crank semantics apply exactly as above. The
+slot check composes with either market gate (slot first,
+then twap > price > plain); the gate oracle keeps its
+position (at `remaining_accounts[0]`, and at
+`remaining_accounts[1]` behind the rate oracle on the
+oracle leg), and with no slot lock configured the wiring
+is byte-identical. No new instruction or event kind —
+the `SubscriptionPeriodReleased` event is unchanged.
+
 ## IDL pipeline (AV-29)
 
 `programs/escrow-vault/idl/escrow_vault.json` is a checked-in Anchor IDL
