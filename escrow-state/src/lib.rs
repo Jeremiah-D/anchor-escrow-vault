@@ -50717,6 +50717,63 @@ pub(crate) mod anchor_idl_tests {
                             rule); a refused reallocation writes no state",
         },
         InstructionSpec {
+            // AV-623: milestone tranche append by dual-signed
+            // governance (AV-226 pure logic, program-wired here —
+            // the new tranche is carved from the skipped remainder
+            // and lands at the plan tail). IDL: discriminator =
+            // sha256("global:append_milestone_tranche")[..8] =
+            // [83, 116, 239, 239, 225, 172, 175, 247] — the Anchor
+            // instruction discriminator for the
+            // append_milestone_tranche handler (pinned by the
+            // discriminator test below).
+            name: "append_milestone_tranche",
+            params: &[(
+                "amount",
+                "u64",
+                "instruction param; the appended tranche amount — \
+                 must be positive and must not exceed the skipped \
+                 remainder, and the plan must have a free slot \
+                 below MAX_MILESTONES; carved from the skipped \
+                 pool only, so the locked amount is unchanged \
+                 and existing tranches keep position and amount",
+            )],
+            method: "Escrow::append_milestone_tranche",
+            input_mapping: "initializer <- accounts.initializer (signer) \
+                            AND taker <- accounts.taker (signer) — both \
+                            parties must sign in the same call, one \
+                            alone (or a stranger pair) is Unauthorized; \
+                            the degenerate initializer == taker \
+                            self-escrow authorizes with one key passed \
+                            twice, like AV-12 activation; Funded only \
+                            (Uninitialized / terminal states / Disputed \
+                            are InvalidStateTransition); amount <- \
+                            param; no plan attached is \
+                            InvalidMilestones; a zero amount, an amount \
+                            above the skipped remainder, or a plan \
+                            already at MAX_MILESTONES is \
+                            InvalidMilestoneAmendment; the new tranche \
+                            is carved from the skipped pool only — the \
+                            locked amount is unchanged and the skipped \
+                            remainder decreases by exactly the new \
+                            amount; existing tranches keep position and \
+                            amount, confirmed/settled tranches are \
+                            untouched, and a skipped tranche stays \
+                            skipped (the append never revives the \
+                            skipped slot); the appended tranche starts \
+                            unconfirmed with no due date and no claim \
+                            deadline and settles last in order once \
+                            dual-confirmed; a paused escrow fails fast \
+                            (Paused); appends into the milestone amount \
+                            table in place — no layout / rent change; \
+                            protocol fees charge on the appended amount \
+                            at release time via protocol_fee_for (still \
+                            floored by fee_cap); emits \
+                            MilestoneTrancheAppended (discriminant 91) \
+                            with all amounts zero on success — the new \
+                            tranche is read from the vault's plan tail; \
+                            a refused append writes no state",
+        },
+        InstructionSpec {
             // AV-158: delayed dual-signed governance — stage a config
             // change (either party proposes; the delay window is the
             // second signature).
@@ -55787,6 +55844,10 @@ pub(crate) mod anchor_idl_tests {
             // governance (AV-224 pure logic, program-wired here —
             // unconfirmed tranches may be repriced to zero).
             "Escrow::reallocate_milestones",
+            // AV-623: milestone tranche append by dual-signed
+            // governance (AV-226 pure logic, program-wired here —
+            // carved from the skipped remainder, at the plan tail).
+            "Escrow::append_milestone_tranche",
             // AV-158: delayed dual-signed governance — propose, then
             // execute after the delay, or cancel while pending.
             "Escrow::propose_governance",
@@ -56703,6 +56764,10 @@ pub(crate) mod anchor_idl_tests {
                 // instruction param; confirmed/settled tranches stay
                 // pinned, unconfirmed ones may clear to zero.
                 &"reallocate_milestones",
+                // AV-623: the appended tranche amount rides as the
+                // instruction param; carved from the skipped pool,
+                // existing tranches untouched.
+                &"append_milestone_tranche",
                 // AV-158: the staged governance action rides as the
                 // instruction param (execute/cancel take no params —
                 // the live proposal determines the action).
@@ -64532,6 +64597,88 @@ pub(crate) mod anchor_idl_tests {
     }
 
     #[test]
+    fn append_milestone_tranche_instruction_spec_and_idl_pinned() {
+        // AV-623: the INSTRUCTIONS table carries the program-level
+        // entry point for the dual-signed milestone tranche append
+        // — the amount u64 param, the initializer + taker
+        // dual-signer mapping, the Funded-only window, the
+        // skipped-pool carve, the plan-tail placement and the
+        // MilestoneTrancheAppended event — and the checked-in IDL
+        // JSON carries the instruction with the pinned
+        // discriminator and the amount arg.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "append_milestone_tranche")
+            .expect("INSTRUCTIONS carries append_milestone_tranche");
+        assert_eq!(spec.method, "Escrow::append_milestone_tranche");
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].0, "amount");
+        assert_eq!(spec.params[0].1, "u64");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "accounts.taker (signer)",
+            "both",
+            "Unauthorized",
+            "Funded only",
+            "InvalidStateTransition",
+            "amount <- param",
+            "InvalidMilestones",
+            "InvalidMilestoneAmendment",
+            "MAX_MILESTONES",
+            "carved from the skipped pool only",
+            "locked amount is unchanged",
+            "skipped remainder decreases by exactly",
+            "keep position and amount",
+            "never revives the skipped slot",
+            "no due date and no claim deadline",
+            "settles last in order",
+            "in place",
+            "MilestoneTrancheAppended",
+            "all amounts zero",
+            "plan tail",
+            "writes no state",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The appended amount lands in the milestones.amounts table
+        // at the plan tail — a fifth param source for the region,
+        // paralleling reallocate_milestones.
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "append_milestone_tranche",
+                "amount",
+                "milestones.amounts"
+            )),
+            "PARAM_FIELD_MAP carries the amount mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "append_milestone_tranche"
+            ),
+            [83, 116, 239, 239, 225, 172, 175, 247],
+            "sha256(\"global:append_milestone_tranche\")[..8]"
+        );
+        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"append_milestone_tranche\""),
+            "checked-in IDL carries append_milestone_tranche"
+        );
+        assert!(
+            idl.contains("[83, 116, 239, 239, 225, 172, 175, 247]"),
+            "checked-in IDL pins the AV-623 discriminator"
+        );
+        assert!(
+            idl.contains("{\"name\": \"amount\", \"type\": \"u64\"}"),
+            "checked-in IDL carries the amount arg"
+        );
+    }
+
+    #[test]
     fn reallocate_milestones_instruction_spec_and_idl_pinned() {
         // AV-622: the INSTRUCTIONS table carries the program-level
         // entry point for the dual-signed milestone tranche
@@ -64593,7 +64740,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64653,7 +64800,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64708,7 +64855,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64778,7 +64925,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -101042,8 +101189,9 @@ pub(crate) mod anchor_idl_tests {
         // instructions); AV-620 adds `unskip_milestone` (288
         // instructions); AV-621 adds `waive_delivery_confirmation`
         // (289 instructions); AV-622 adds `reallocate_milestones`
-        // (290 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 290, "no new IDL instruction");
+        // (290 instructions); AV-623 adds `append_milestone_tranche`
+        // (291 instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 291, "no new IDL instruction");
     }
 
     #[test]
@@ -110051,6 +110199,11 @@ pub(crate) mod anchor_idl_tests {
         // (confirmed/settled tranches stay pinned; unconfirmed ones
         // may clear to zero, unlike AV-155).
         ("reallocate_milestones", "new_amounts", "milestones.amounts"),
+        // AV-623: the appended tranche amount lands in the same
+        // amount table at the plan tail — a fifth param source for
+        // `milestones.amounts` (carved from the skipped pool;
+        // existing tranches keep position and amount).
+        ("append_milestone_tranche", "amount", "milestones.amounts"),
         // AV-158: the staged governance action is persisted as the
         // live `governance_proposal` (action + proposer + timestamp +
         // delay); `execute_governance` / `cancel_governance` take no
@@ -146563,8 +146716,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            290,
-            "AV-622 adds one instruction"
+            291,
+            "AV-623 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

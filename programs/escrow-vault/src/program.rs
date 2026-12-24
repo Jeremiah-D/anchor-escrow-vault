@@ -19046,6 +19046,74 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Append one milestone tranche to the end of the plan by
+    /// dual-signed governance (AV-623; mirrors
+    /// `Escrow::append_milestone_tranche`, AV-226). Both the
+    /// *current* initializer and the *current* taker must sign in
+    /// the same call — one party alone (or a stranger pair) is
+    /// `Unauthorized`; the degenerate initializer == taker
+    /// self-escrow authorizes with one key passed twice, like AV-12
+    /// activation. `Funded` only: `Uninitialized` has no live
+    /// schedule to extend (the plan is built there), and the
+    /// terminal states and `Disputed` are `InvalidStateTransition`.
+    /// A plan must be attached (`InvalidMilestones` otherwise). The
+    /// new tranche is carved from the skipped remainder only:
+    /// `amount` must be positive, must not exceed the skipped pool,
+    /// and the plan must have a free slot below `MAX_MILESTONES`
+    /// (`InvalidMilestoneAmendment` otherwise) — the locked amount
+    /// is unchanged and the skipped remainder decreases by exactly
+    /// the new amount, so the skipped-pool conservation is
+    /// untouched. Existing tranches keep position and amount,
+    /// confirmed/settled tranches are untouched, and a skipped
+    /// tranche stays skipped: the append schedules a *new*
+    /// deliverable at the plan tail, it never revives the skipped
+    /// slot. The appended tranche starts unconfirmed, carries no
+    /// due date and no claim deadline, and settles last in order
+    /// once dual-confirmed. A paused escrow fails fast (`Paused`).
+    /// The rewrite is in place (the tranche table is already
+    /// reserved to `MAX_MILESTONES`) — no realloc, no rent change.
+    /// Emits `MilestoneTrancheAppended` (discriminant 91) with all
+    /// amounts zero on success — appending moves no funds, and the
+    /// new tranche is read from the vault's plan tail — mirroring
+    /// `IndexedEscrow::append_milestone_tranche`; a refused append
+    /// writes no state and emits nothing. No new pure logic, error
+    /// code, layout or event kind.
+    pub fn append_milestone_tranche(
+        ctx: Context<AppendMilestoneTranche>,
+        amount: u64,
+    ) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        escrow
+            .append_milestone_tranche(
+                ctx.accounts.initializer.key().to_bytes(),
+                ctx.accounts.taker.key().to_bytes(),
+                amount,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // Appends into the `vault.milestones.amounts` table in place
+        // (the 8-slot region is always reserved) and shrinks the
+        // skipped counter by the same amount — no realloc, no rent
+        // change.
+        let state = escrow.state() as u8;
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::MilestoneTrancheAppended,
+            state,
+            state,
+            0,
+            0,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok(())
+    }
+
     /// Re-split the subscription per-period amounts by dual-signed
     /// governance (AV-73; mirrors `Escrow::adjust_period_amounts`). Both
     /// the *current* initializer and the *current* taker must sign —
@@ -27441,6 +27509,24 @@ pub struct ReallocateMilestones<'info> {
     /// pair) is `Unauthorized`; the degenerate initializer == taker
     /// self-escrow authorizes with one key passed twice, like AV-12
     /// activation.
+    pub initializer: Signer<'info>,
+    /// Second governance signer: must equal the escrow's *current*
+    /// taker.
+    pub taker: Signer<'info>,
+}
+
+#[derive(Accounts)]
+/// AV-623: accounts for `append_milestone_tranche` — the dual-signed
+/// milestone tranche append (the new tranche is carved from the
+/// skipped remainder and lands at the plan tail).
+pub struct AppendMilestoneTranche<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// First governance signer: must equal the escrow's *current*
+    /// initializer. Both parties must sign in the same call — one
+    /// alone (or a stranger pair) is `Unauthorized`; the degenerate
+    /// initializer == taker self-escrow authorizes with one key
+    /// passed twice, like AV-12 activation.
     pub initializer: Signer<'info>,
     /// Second governance signer: must equal the escrow's *current*
     /// taker.

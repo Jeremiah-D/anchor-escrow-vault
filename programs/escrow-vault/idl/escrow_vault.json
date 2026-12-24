@@ -543,6 +543,14 @@
       ]
     },
     {
+      "name": "append_milestone_tranche",
+      "discriminator": [83, 116, 239, 239, 225, 172, 175, 247],
+      "accounts": [],
+      "args": [
+        {"name": "amount", "type": "u64"}
+      ]
+    },
+    {
       "name": "propose_governance",
       "discriminator": [129, 138, 213, 117, 56, 242, 208, 54],
       "accounts": [],
