@@ -55510,6 +55510,39 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "authority <- accounts.taker (signer); the taker confirms receipt of the goods / services; Funded or Disputed only (InvalidStateTransition otherwise); idempotent — a repeat confirmation is a no-op; the IndexedEscrow wrapper emits DeliveryConfirmed only on the first transition, like confirm_milestone. The unilateral exits (cancel, cancel_expired) and the arbiter's resolve are deliberately not gated, so a taker who refuses to confirm can never trap funds forever",
         },
         InstructionSpec {
+            // AV-621: the dual-signed waiver of the
+            // delivery-confirmation gate (AV-406 pure logic,
+            // program-wired here — until now the chain could arm
+            // the gate and confirm, but never waive). IDL:
+            // discriminator =
+            // sha256("global:waive_delivery_confirmation")[..8] =
+            // [48, 116, 122, 142, 102, 157, 39, 53] — the Anchor
+            // instruction discriminator for the
+            // waive_delivery_confirmation handler (pinned by the
+            // discriminator test below).
+            name: "waive_delivery_confirmation",
+            params: &[],
+            method: "Escrow::waive_delivery_confirmation",
+            input_mapping: "initializer <- accounts.initializer (signer) \
+                            AND taker <- accounts.taker (signer) — both \
+                            parties must sign in the same call, one \
+                            alone (or a stranger pair) is Unauthorized; \
+                            no instruction params; Funded or Disputed \
+                            only, paralleling confirm_delivery's state \
+                            window; a paused escrow fails fast; the \
+                            waiver records the confirmation fact \
+                            (delivery_confirmed = true) and leaves the \
+                            gate configuration (delivery_confirmation) \
+                            untouched — waiving is not dismantling the \
+                            gate; idempotent — waiving an \
+                            already-confirmed escrow is a no-op success \
+                            that emits nothing; emits \
+                            DeliveryConfirmationWaived (discriminant \
+                            171) with all amounts zero only on the \
+                            first transition; a refused waiver writes \
+                            no state",
+        },
+        InstructionSpec {
             name: "initialize_max_release_cap",
             params: &[
                 (
@@ -56341,6 +56374,9 @@ pub(crate) mod anchor_idl_tests {
             // release_milestone payout paths.
             "Escrow::with_delivery_confirmation",
             "Escrow::confirm_delivery",
+            // AV-621: the dual-signed delivery-confirmation waiver
+            // (AV-406 pure logic, program-wired here).
+            "Escrow::waive_delivery_confirmation",
             // AV-205: the per-call release cap — the opt-in
             // builder (Uninitialized only) and the dual-signed
             // adjustment on a live escrow.
@@ -64434,6 +64470,62 @@ pub(crate) mod anchor_idl_tests {
     }
 
     #[test]
+    fn waive_delivery_confirmation_instruction_spec_and_idl_pinned() {
+        // AV-621: the INSTRUCTIONS table carries the program-level
+        // entry point for the dual-signed delivery-confirmation
+        // waiver — no params, the initializer + taker dual-signer
+        // mapping, the Funded/Disputed window, the fact-only flip
+        // (gate config untouched), idempotency and the
+        // DeliveryConfirmationWaived event — and the checked-in IDL
+        // JSON carries the instruction with the pinned
+        // discriminator and no args.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "waive_delivery_confirmation")
+            .expect("INSTRUCTIONS carries waive_delivery_confirmation");
+        assert_eq!(spec.method, "Escrow::waive_delivery_confirmation");
+        assert!(spec.params.is_empty(), "the waiver takes no params");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "accounts.taker (signer)",
+            "both",
+            "Unauthorized",
+            "Funded or Disputed",
+            "gate configuration (delivery_confirmation)",
+            "untouched",
+            "idempotent",
+            "DeliveryConfirmationWaived",
+            "all amounts zero",
+            "first transition",
+            "writes",
+            "no state",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "waive_delivery_confirmation"
+            ),
+            [48, 116, 122, 142, 102, 157, 39, 53],
+            "sha256(\"global:waive_delivery_confirmation\")[..8]"
+        );
+        assert_eq!(INSTRUCTIONS.len(), 289, "AV-621 adds one instruction");
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"waive_delivery_confirmation\""),
+            "checked-in IDL carries waive_delivery_confirmation"
+        );
+        assert!(
+            idl.contains("[48, 116, 122, 142, 102, 157, 39, 53]"),
+            "checked-in IDL pins the AV-621 discriminator"
+        );
+    }
+
+    #[test]
     fn unskip_milestone_instruction_spec_and_idl_pinned() {
         // AV-620: the INSTRUCTIONS table carries the program-level
         // entry point for the dual-signed skipped-tranche restoration
@@ -64475,7 +64567,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 288, "AV-620 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 289, "AV-621 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64545,7 +64637,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 288, "AV-620 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 289, "AV-621 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -100807,8 +100899,9 @@ pub(crate) mod anchor_idl_tests {
         // (285 instructions); AV-619 adds
         // `initialize_partial_funding` + `fund_partial` (287
         // instructions); AV-620 adds `unskip_milestone` (288
-        // instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 288, "no new IDL instruction");
+        // instructions); AV-621 adds `waive_delivery_confirmation`
+        // (289 instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 289, "no new IDL instruction");
     }
 
     #[test]
@@ -146323,8 +146416,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            288,
-            "AV-620 adds one instruction"
+            289,
+            "AV-621 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

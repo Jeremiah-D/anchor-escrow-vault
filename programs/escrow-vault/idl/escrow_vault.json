@@ -2338,6 +2338,12 @@
       "args": []
     },
     {
+      "name": "waive_delivery_confirmation",
+      "discriminator": [48, 116, 122, 142, 102, 157, 39, 53],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "initialize_max_release_cap",
       "discriminator": [112, 5, 7, 39, 201, 4, 225, 231],
       "accounts": [],

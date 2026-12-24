@@ -11396,6 +11396,61 @@ pub mod escrow_vault {
         }
         Ok(())
     }
+    /// Waive the delivery-confirmation gate by mutual agreement
+    /// (AV-621; mirrors `Escrow::waive_delivery_confirmation`,
+    /// AV-406). Both the initializer and the taker sign in the same
+    /// call — the gate protects the initializer and the confirmation
+    /// fact is the taker's to assert, so either party alone (or a
+    /// stranger pair) is `Unauthorized`. `Funded` or `Disputed`
+    /// only, paralleling `confirm_delivery`'s state window; a
+    /// paused escrow fails fast. The waiver records the
+    /// confirmation fact (`delivery_confirmed = true`) and leaves
+    /// the gate configuration (`delivery_confirmation`) untouched —
+    /// waiving is not dismantling the gate, so the escrow still
+    /// reads as a gated deal whose delivery was confirmed by
+    /// consensus rather than by the taker's own call, and the three
+    /// payout paths may then settle without `confirm_delivery`
+    /// (until now the chain could arm the gate and confirm, but
+    /// never waive, so an unreachable taker left the gate shut).
+    /// Idempotent: waiving an already-confirmed escrow is a no-op
+    /// success. Emits `DeliveryConfirmationWaived` (discriminant
+    /// 171) with all amounts zero only on the first transition
+    /// (mirrors `IndexedEscrow::waive_delivery_confirmation` and
+    /// the `confirm_delivery` before/after emission rule); a
+    /// refused waiver writes no state. No new pure logic, error
+    /// code, layout or event kind.
+    pub fn waive_delivery_confirmation(
+        ctx: Context<WaiveDeliveryConfirmation>,
+    ) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let confirmed_before = escrow.delivery_confirmed();
+        escrow
+            .waive_delivery_confirmation(
+                ctx.accounts.initializer.key().to_bytes(),
+                ctx.accounts.taker.key().to_bytes(),
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        if !confirmed_before && escrow.delivery_confirmed() {
+            let state = escrow.state() as u8;
+            emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::DeliveryConfirmationWaived,
+            state,
+            state,
+            0,
+            0,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        }
+        Ok(())
+    }
     /// Adjust the per-call release cap (AV-205; mirrors
     /// `Escrow::update_release_cap`). Both the initializer and the
     /// taker sign — either party alone, or a stranger, is
@@ -26668,6 +26723,19 @@ pub struct ConfirmDelivery<'info> {
     pub vault: Account<'info, Vault>,
     /// Only the taker confirms delivery; a constraint in the real
     /// build additionally asserts `taker.key() == vault.taker`.
+    pub taker: Signer<'info>,
+}
+
+/// AV-621: accounts for `waive_delivery_confirmation` — both
+/// parties sign the waiver in the same call (AV-406 pure logic);
+/// the state machine rejects either party alone (`Unauthorized`).
+#[derive(Accounts)]
+pub struct WaiveDeliveryConfirmation<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// First governance signer: must equal the escrow's initializer.
+    pub initializer: Signer<'info>,
+    /// Second governance signer: must equal the escrow's taker.
     pub taker: Signer<'info>,
 }
 
