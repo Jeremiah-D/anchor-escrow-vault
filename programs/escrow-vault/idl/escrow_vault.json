@@ -1153,6 +1153,12 @@
       "args": []
     },
     {
+      "name": "withdraw_appeal",
+      "discriminator": [28, 6, 61, 160, 143, 150, 224, 84],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "release_basket",
       "discriminator": [11, 43, 169, 142, 42, 81, 185, 60],
       "accounts": [],

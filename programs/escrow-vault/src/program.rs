@@ -19900,6 +19900,78 @@ pub mod escrow_vault {
         Ok(forfeited)
     }
 
+    /// Withdraw a filed slash appeal before the panel decides it
+    /// (AV-624; mirrors `Escrow::withdraw_appeal`, AV-341):
+    /// `Funded -> Funded` — the taker concedes the slash, ending the
+    /// appeal early (an out-of-court settlement). The appeal moves
+    /// terminally to `Upheld` — the concession upholds the original
+    /// ruling, so the slash stands — and the locked appeal bond (if
+    /// any) is forfeited to the initializer (the
+    /// anti-malicious-appeal-delay rule: filing and then walking
+    /// away is never free). AV-106: when the insurance pool is
+    /// opted in the forfeit credits the pool instead — the bond
+    /// stays in the vault, no initializer transfer. Only the taker
+    /// signs and only the taker may withdraw their own appeal: the
+    /// initializer cannot concede for them (`Unauthorized`,
+    /// checked before state validity, so a stranger learns nothing
+    /// about the appeal) — there is deliberately no
+    /// initializer-withdraws path. Only a `Filed` appeal can be
+    /// withdrawn (`InvalidAppealWindow`, code 146, when never filed
+    /// or already resolved), and there is deliberately no deadline
+    /// gate: the window gates the filing, not the concession, so a
+    /// `Filed` appeal may still be withdrawn after the deadline,
+    /// racing the permissionless `expire_appeal` sweep — whichever
+    /// lands first wins. The ballot stays as the audit trail of
+    /// votes cast before the withdrawal. `now` comes from the
+    /// Solana clock sysvar (never an instruction param). Emits
+    /// `AppealWithdrawn` (discriminant 165; from == to == `Funded`),
+    /// mirroring `IndexedEscrow::withdraw_appeal` — the skeleton's
+    /// `emit_transition` carries payout/fee/refund only, so the
+    /// real build stamps `amounts.penalty = forfeited` on the event
+    /// (the `expire_appeal` / `review_appeal` uphold form; see
+    /// `escrow_state::EventAmounts::appeal_bond_forfeited`). Returns
+    /// the forfeited bond (`0` when no bond was locked) so the real
+    /// build can size the transfer to the initializer — zero when
+    /// pool-routed, since the forfeit already credited the pool
+    /// inside the vault and no transfer remains to size (the
+    /// `expire_appeal` return form). A refused withdrawal writes no
+    /// state and emits nothing. No new pure logic, error code,
+    /// layout or event kind.
+    pub fn withdraw_appeal(ctx: Context<WithdrawAppeal>) -> Result<u64> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let forfeited = escrow
+            .withdraw_appeal(ctx.accounts.taker.key().to_bytes(), now)
+            .map_err(|e| escrow_error(e))?;
+        // AV-106: a pool-routed forfeit already credited the pool
+        // counters inside the vault — the initializer transfer the
+        // return value sizes is zero, never the forfeited amount
+        // again.
+        let transfer = if escrow.insurance_pool() {
+            0
+        } else {
+            forfeited
+        };
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::AppealWithdrawn,
+            from,
+            escrow.state() as u8,
+            0,
+            0,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(ctx.accounts.taker.key()),
+        );
+        Ok(transfer)
+    }
+
     /// Clear the AV-27 timelock by dual-signed emergency governance
     /// (AV-41; mirrors `Escrow::emergency_unlock`). Both the initializer
     /// and the taker must sign — one party alone is `Unauthorized`.
@@ -23371,11 +23443,10 @@ pub enum EscrowVaultEventKind {
     BasketAmended,
     /// AV-341: the taker withdrew a filed slash appeal before the
     /// panel decided it (`Escrow::withdraw_appeal`). Mirrors
-    /// `escrow_state::EscrowEventKind::AppealWithdrawn`. No Anchor
-    /// instruction surface (AV-341 is logic + event layer only, the
-    /// AV-260/AV-266 precedent — the on-chain event stream still
-    /// names the kind so the indexer can follow the conceded appeal
-    /// and the forfeited bond).
+    /// `escrow_state::EscrowEventKind::AppealWithdrawn`. AV-624 adds
+    /// the Anchor instruction surface (`withdraw_appeal`, taker
+    /// signer only, no deadline gate) — until then AV-341 was logic
+    /// + event layer only, the AV-260/AV-266 precedent.
     AppealWithdrawn,
     /// AV-377: the off-chain reference memo was revised after
     /// funding (`Escrow::amend_reference`). Mirrors
@@ -26730,6 +26801,26 @@ pub struct ExpireAppeal<'info> {
     pub caller: Signer<'info>,
     /// CHECK: Solana clock sysvar, read for the window-lapse check
     /// (never an instruction param).
+    pub clock: AccountInfo<'info>,
+}
+
+/// AV-624: the taker withdraws their filed slash appeal before the
+/// panel decides it (the AV-341 concession, program-wired here) —
+/// same shape as `ExpireAppeal`, with the permissionless caller
+/// replaced by the taker.
+#[derive(Accounts)]
+pub struct WithdrawAppeal<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Must equal the escrow's taker; the state machine rejects anyone
+    /// else with `Unauthorized` (checked before state validity, so a
+    /// stranger learns nothing about the appeal) — the initializer
+    /// cannot concede for the taker. A constraint in the real build
+    /// additionally asserts `taker.key() == vault.taker`.
+    pub taker: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the event timestamp (never
+    /// an instruction param — and deliberately not a deadline gate:
+    /// the concession may land after the appeal window lapses).
     pub clock: AccountInfo<'info>,
 }
 

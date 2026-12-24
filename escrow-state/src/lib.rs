@@ -52827,6 +52827,20 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "caller <- accounts.caller (signer) - permissionless (the AV-48 crank_expired precedent: anyone may crank a lapsed appeal; no authority check, the caller only acts as the event actor); a paused escrow fails fast (Paused); Funded only (InvalidStateTransition otherwise); the appeal must be Filed (InvalidAppealWindow, code 146, when never filed or already resolved); now <- clock sysvar (NOT an instruction param) must be past the window (AppealExpiryNotDue, code 159, when now <= appeal_deadline - the window is inclusive, mirroring file_appeal's filing bar); the appeal moves terminally to Expired (the slash stands, like an upheld appeal) and the locked appeal bond - if any - is forfeited to the initializer (the anti-malicious-appeal-delay rule); returns the forfeited bond (0 when no bond was locked) so the real build can size the transfer to the initializer; emits the AppealExpired indexer event (from == to == Funded, amounts.penalty = the forfeited bond, actor = the caller)",
         },
         InstructionSpec {
+            // AV-624: taker withdraws a filed slash appeal before the
+            // panel decides it (AV-341 pure logic, program-wired
+            // here — the concession upholds the slash and forfeits
+            // the bond). IDL: discriminator =
+            // sha256("global:withdraw_appeal")[..8] =
+            // [28, 6, 61, 160, 143, 150, 224, 84] — the Anchor
+            // instruction discriminator for the withdraw_appeal
+            // handler (pinned by the discriminator test below).
+            name: "withdraw_appeal",
+            params: &[],
+            method: "Escrow::withdraw_appeal",
+            input_mapping: "taker <- accounts.taker (signer) - only the taker may withdraw their own appeal (a stranger or the initializer is Unauthorized, checked before state validity, so a stranger learns nothing about the appeal; there is no initializer-withdraws path - the initializer cannot concede for the taker); a paused escrow fails fast (Paused); Funded only (InvalidStateTransition otherwise); the appeal must be Filed (InvalidAppealWindow, code 146, when never filed or already resolved); now <- clock sysvar (NOT an instruction param) and deliberately no deadline gate - the window gates the filing, not the concession, so a Filed appeal may still be withdrawn after the deadline, racing the permissionless expire_appeal sweep (whichever lands first wins); the appeal moves terminally to Upheld (the concession upholds the original ruling, the slash stands, and the ballot stays as the audit trail of votes cast before the withdrawal) and the locked appeal bond - if any - is forfeited to the initializer (the anti-malicious-appeal-delay rule), or credited to the insurance pool when opted in (AV-106 - the bond stays in the vault, no transfer); returns the forfeited bond (0 when no bond was locked, and 0 when pool-routed since the forfeit already credited the pool) so the real build can size the transfer to the initializer; emits the AppealWithdrawn indexer event (discriminant 165; from == to == Funded, amounts.penalty = the forfeited bond, actor = the taker); a refused withdrawal writes no state",
+        },
+        InstructionSpec {
             // AV-95b: settle one basket leg to the taker — the basket
             // twin of `release`. IDL:
             // sha256("global:release_basket")[..8] — the Anchor
@@ -55985,6 +55999,10 @@ pub(crate) mod anchor_idl_tests {
             // a lapsed unresolved appeal.
             "Escrow::with_appeal_bond",
             "Escrow::expire_appeal",
+            // AV-624: taker withdraws a filed appeal (AV-341 pure
+            // logic, program-wired here — concession, no deadline
+            // gate, bond forfeited).
+            "Escrow::withdraw_appeal",
             // AV-84: opt-in multisig authority binding.
             "Escrow::with_multisig_authority",
             // AV-90: opt-in non-linear vesting unlock curve.
@@ -64597,6 +64615,68 @@ pub(crate) mod anchor_idl_tests {
     }
 
     #[test]
+    fn withdraw_appeal_instruction_spec_and_idl_pinned() {
+        // AV-624: the INSTRUCTIONS table carries the program-level
+        // entry point for the taker's appeal withdrawal — no params,
+        // the taker-signer mapping, the Filed-only window with no
+        // deadline gate, the bond forfeiture (pool-routed return
+        // zero) and the AppealWithdrawn event — and the checked-in
+        // IDL JSON carries the instruction with the pinned
+        // discriminator and no args.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "withdraw_appeal")
+            .expect("INSTRUCTIONS carries withdraw_appeal");
+        assert_eq!(spec.method, "Escrow::withdraw_appeal");
+        assert_eq!(spec.params.len(), 0, "withdraw_appeal takes no params");
+        for phrase in [
+            "accounts.taker (signer)",
+            "only the taker may withdraw",
+            "Unauthorized",
+            "no initializer-withdraws path",
+            "Funded only",
+            "InvalidStateTransition",
+            "must be Filed",
+            "InvalidAppealWindow, code 146",
+            "clock sysvar",
+            "no deadline gate",
+            "racing the permissionless expire_appeal sweep",
+            "terminally to Upheld",
+            "slash stands",
+            "ballot stays as the audit trail",
+            "forfeited to the initializer",
+            "insurance pool",
+            "0 when pool-routed",
+            "AppealWithdrawn",
+            "discriminant 165",
+            "amounts.penalty = the forfeited bond",
+            "actor = the taker",
+            "writes no state",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("withdraw_appeal"),
+            [28, 6, 61, 160, 143, 150, 224, 84],
+            "sha256(\"global:withdraw_appeal\")[..8]"
+        );
+        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"withdraw_appeal\""),
+            "checked-in IDL carries withdraw_appeal"
+        );
+        assert!(
+            idl.contains("[28, 6, 61, 160, 143, 150, 224, 84]"),
+            "checked-in IDL pins the AV-624 discriminator"
+        );
+    }
+
+    #[test]
     fn append_milestone_tranche_instruction_spec_and_idl_pinned() {
         // AV-623: the INSTRUCTIONS table carries the program-level
         // entry point for the dual-signed milestone tranche append
@@ -64661,7 +64741,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64740,7 +64820,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64800,7 +64880,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64855,7 +64935,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64925,7 +65005,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 291, "AV-623 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -101190,8 +101270,9 @@ pub(crate) mod anchor_idl_tests {
         // instructions); AV-621 adds `waive_delivery_confirmation`
         // (289 instructions); AV-622 adds `reallocate_milestones`
         // (290 instructions); AV-623 adds `append_milestone_tranche`
-        // (291 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 291, "no new IDL instruction");
+        // (291 instructions); AV-624 adds `withdraw_appeal`
+        // (292 instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 292, "no new IDL instruction");
     }
 
     #[test]
@@ -112127,7 +112208,8 @@ pub(crate) mod anchor_idl_tests {
         // stamps the deadline from the clock sysvar (NOT an instruction
         // param) plus the configured window, and the lifecycle state
         // moves on `file_appeal` / `review_appeal` (whose params map to
-        // `appeal_window_secs` / `appeal_ballot` instead), so both are
+        // `appeal_window_secs` / `appeal_ballot` instead) and, since
+        // AV-624, on the param-less `withdraw_appeal`, so both are
         // field sources, not param mappings.
         (
             "appeal_deadline",
@@ -112139,19 +112221,22 @@ pub(crate) mod anchor_idl_tests {
             "appeal_state",
             "zeroed (None) by initialize; Filed by file_appeal, \
              terminally Upheld/Overturned by review_appeal, terminally \
-             Expired by expire_appeal",
+             Upheld by withdraw_appeal (the taker's concession, \
+             AV-624), terminally Expired by expire_appeal",
         ),
         // AV-103: no instruction param writes this field:
         // `file_appeal` locks the configured `appeal_bond` (a
         // param-less side effect of filing), and `review_appeal` /
-        // `expire_appeal` zero it on resolution / expiry, so it is a
-        // field source, not a param mapping.
+        // `withdraw_appeal` (AV-624) / `expire_appeal` zero it on
+        // resolution / concession / expiry, so it is a field source,
+        // not a param mapping.
         (
             "appeal_bond_paid",
             "zeroed by initialize; locked to appeal_bond by \
              file_appeal, zeroed by review_appeal (refunded on \
-             overturn, forfeited on uphold) and by expire_appeal \
-             (forfeited on window lapse)",
+             overturn, forfeited on uphold), by withdraw_appeal \
+             (forfeited on the taker's concession, AV-624) and by \
+             expire_appeal (forfeited on window lapse)",
         ),
         // AV-106: the pool counters move only as transition side
         // effects: slash credits pool_paid / pool_slashed /
@@ -146716,8 +146801,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            291,
-            "AV-623 adds one instruction"
+            292,
+            "AV-624 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
@@ -187444,6 +187529,122 @@ mod appeal_bond_tests {
         assert_eq!(e.event_count(), before, "a failed call emits nothing");
         assert_eq!(e.inner().appeal_state(), AppealState::Filed);
         assert_eq!(e.inner().appeal_bond_paid(), BOND);
+    }
+
+    #[test]
+    fn withdraw_appeal_program_surface_contract() {
+        // AV-624 handler contract, exercised through the indexed
+        // wrapper the Anchor handler mirrors (read vault -> pure
+        // logic at clock now -> write only on success -> emit
+        // AppealWithdrawn -> return the transfer sizing): success
+        // forfeits the bond and emits once; a non-taker and a
+        // non-Filed appeal are refused with zero writes and zero
+        // emits; a pool-routed forfeit credits the pool, which is
+        // why the handler's transfer sizing is zero there.
+        let mut e = IndexedEscrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT, [0xF1; 32], T0)
+            .unwrap()
+            .with_slash_terms(PENALTY, DEADLINE)
+            .unwrap()
+            .with_appeal_window(WINDOW)
+            .unwrap()
+            .with_appeal_bond(BOND)
+            .unwrap()
+            .with_arbiter_panel(&[M1, M2, M3], 2)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e.slash(ALICE, SLASHED, None, DEADLINE).unwrap();
+
+        // Non-Filed (never filed): refused, nothing written/emitted.
+        let before = e.event_count();
+        assert_eq!(
+            e.withdraw_appeal(BOB, DEADLINE + 1),
+            Err(EscrowError::InvalidAppealWindow)
+        );
+        assert_eq!(e.event_count(), before, "refused: zero emits");
+        assert_eq!(e.inner().appeal_state(), AppealState::None);
+        assert_eq!(e.inner().appeal_bond_paid(), 0);
+        assert_eq!(e.inner().penalty_paid(), SLASHED);
+
+        e.file_appeal(BOB, DEADLINE + 1).unwrap();
+
+        // Non-taker (initializer and panel member alike): refused,
+        // the filed appeal and locked bond are untouched.
+        let before = e.event_count();
+        for stranger in [ALICE, M1] {
+            assert_eq!(
+                e.withdraw_appeal(stranger, DEADLINE + 2),
+                Err(EscrowError::Unauthorized)
+            );
+        }
+        assert_eq!(e.event_count(), before, "refused: zero emits");
+        assert_eq!(e.inner().appeal_state(), AppealState::Filed);
+        assert_eq!(e.inner().appeal_bond_paid(), BOND, "bond untouched");
+        assert_eq!(e.inner().penalty_paid(), SLASHED, "slash untouched");
+        assert_eq!(e.inner().released_amount(), 0);
+
+        // Success, after the deadline (no deadline gate — the
+        // concession races the expire sweep): bond forfeited and
+        // returned for transfer sizing, appeal terminally Upheld,
+        // exactly one AppealWithdrawn (Funded -> Funded, penalty =
+        // forfeited bond, payout/fee/refund zero).
+        let before = e.event_count();
+        let forfeited = e.withdraw_appeal(BOB, DEADLINE + WINDOW + 1).unwrap();
+        assert_eq!(forfeited, BOND, "returned for transfer sizing");
+        assert_eq!(e.inner().state(), EscrowState::Funded);
+        assert_eq!(e.inner().appeal_state(), AppealState::Upheld);
+        assert_eq!(e.inner().appeal_bond_paid(), 0, "bond forfeited");
+        assert_eq!(e.inner().penalty_paid(), SLASHED, "slash stands");
+        assert_eq!(e.event_count(), before + 1, "exactly one emit");
+        let withdrawn = &e.events()[before];
+        assert_eq!(withdrawn.kind, EscrowEventKind::AppealWithdrawn);
+        assert_eq!(withdrawn.from, EscrowState::Funded);
+        assert_eq!(withdrawn.to, EscrowState::Funded);
+        assert_eq!(withdrawn.amounts.penalty, BOND);
+        assert_eq!(withdrawn.amounts.payout, 0);
+        assert_eq!(withdrawn.amounts.fee, 0);
+        assert_eq!(withdrawn.amounts.refund, 0);
+
+        // Already resolved (Upheld): a second withdrawal is refused
+        // with zero writes/emits.
+        let before = e.event_count();
+        assert_eq!(
+            e.withdraw_appeal(BOB, DEADLINE + WINDOW + 2),
+            Err(EscrowError::InvalidAppealWindow)
+        );
+        assert_eq!(e.event_count(), before, "refused: zero emits");
+        assert_eq!(e.inner().appeal_state(), AppealState::Upheld);
+        assert_eq!(e.inner().appeal_bond_paid(), 0);
+
+        // Pool-routed: the forfeit credits the pool counters inside
+        // the vault, so no initializer transfer remains — the
+        // handler returns zero there even though the pure logic
+        // reports the forfeited amount.
+        let mut pooled = Escrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT)
+            .unwrap()
+            .with_slash_terms(PENALTY, DEADLINE)
+            .unwrap()
+            .with_appeal_window(WINDOW)
+            .unwrap()
+            .with_appeal_bond(BOND)
+            .unwrap()
+            .with_insurance_pool()
+            .unwrap()
+            .with_arbiter_panel(&[M1, M2, M3], 2)
+            .unwrap();
+        pooled.fund(ALICE, T0).unwrap();
+        pooled.slash(ALICE, SLASHED, None, DEADLINE).unwrap();
+        pooled.file_appeal(BOB, DEADLINE + 1).unwrap();
+        assert_eq!(pooled.pool_paid(), SLASHED);
+        let forfeited = pooled.withdraw_appeal(BOB, DEADLINE + 2).unwrap();
+        assert_eq!(forfeited, BOND, "pure logic reports the forfeit");
+        assert!(pooled.insurance_pool());
+        assert_eq!(
+            pooled.pool_paid(),
+            SLASHED + BOND,
+            "forfeit credited to the pool — handler transfer is zero"
+        );
+        assert_eq!(pooled.appeal_bond_paid(), 0);
+        assert_eq!(pooled.appeal_state(), AppealState::Upheld);
     }
 
     #[test]
