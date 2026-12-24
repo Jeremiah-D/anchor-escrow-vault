@@ -18966,6 +18966,86 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Reallocate the milestone tranche amounts by dual-signed
+    /// governance (AV-622; mirrors `Escrow::reallocate_milestones`,
+    /// AV-224). Both the *current* initializer and the *current*
+    /// taker must sign — one party alone (or a stranger pair) is
+    /// `Unauthorized`; the degenerate initializer == taker
+    /// self-escrow authorizes with one key passed twice, like AV-12
+    /// activation. Only `Uninitialized` / `Funded`: the terminal
+    /// states have no live tranches left to reallocate, and
+    /// `Disputed` is `InvalidStateTransition` (arbitration in
+    /// flight adjudicates the tranches). Confirmed or settled
+    /// tranches keep their exact amounts — repricing one is
+    /// `InvalidMilestoneAmendment`; only the still-unconfirmed
+    /// tranches may move. Unlike `amend_milestones` (AV-155), an
+    /// unconfirmed tranche may be repriced to zero — cleared, not
+    /// deleted: the plan keeps its tranche count and the in-order
+    /// sequence still walks the zero slot, so a deliverable can be
+    /// dropped from the schedule mid-flight without renumbering the
+    /// later tranches (the zero semantics are why this is its own
+    /// instruction, not merged into `amend_milestones`). The new
+    /// amounts must have exactly the plan's tranche count and sum
+    /// to exactly the locked amount in `u128`
+    /// (`InvalidMilestoneAmendment` otherwise); no plan attached is
+    /// `InvalidMilestones`. A paused escrow fails fast (`Paused`).
+    /// The rewrite is in place (the tranche table is always
+    /// reserved) — no realloc, no rent change; the refundable
+    /// remainder is unchanged (repricing without rerouting, the
+    /// mirror of `skip_milestone`'s rerouting without repricing).
+    /// Protocol fees charge on the new amounts at release time via
+    /// `protocol_fee_for` (still floored by `fee_cap`). Emits
+    /// `MilestonesReallocated` (discriminant 89) with all amounts
+    /// zero only on an actual change (a no-op re-affirmation emits
+    /// nothing), mirroring `IndexedEscrow::reallocate_milestones`
+    /// and the `amend_milestones` before/after snapshot rule; a
+    /// refused reallocation writes no state. No new pure logic,
+    /// error code, layout or event kind.
+    pub fn reallocate_milestones(
+        ctx: Context<ReallocateMilestones>,
+        new_amounts: Vec<u64>,
+    ) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let before: Vec<u64> = escrow
+            .milestone_plan()
+            .map(|p| (0..p.count()).map(|i| p.amount_at(i as usize).unwrap_or(0)).collect())
+            .unwrap_or_default();
+        escrow
+            .reallocate_milestones(
+                ctx.accounts.initializer.key().to_bytes(),
+                ctx.accounts.taker.key().to_bytes(),
+                &new_amounts,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // Rewrites the `vault.milestones.amounts` table in place (the
+        // 8-slot region is always reserved, zeroed when no plan) — no
+        // realloc, no rent change.
+        let after: Vec<u64> = escrow
+            .milestone_plan()
+            .map(|p| (0..p.count()).map(|i| p.amount_at(i as usize).unwrap_or(0)).collect())
+            .unwrap_or_default();
+        if after != before {
+            emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::MilestonesReallocated,
+            state,
+            state,
+            0,
+            0,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        }
+        Ok(())
+    }
+
     /// Re-split the subscription per-period amounts by dual-signed
     /// governance (AV-73; mirrors `Escrow::adjust_period_amounts`). Both
     /// the *current* initializer and the *current* taker must sign —
@@ -27336,6 +27416,24 @@ pub struct AdjustMilestoneAmounts<'info> {
 /// milestone tranche renegotiation (confirmed/settled tranches stay
 /// pinned, the unconfirmed ones may move).
 pub struct AmendMilestones<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// First governance signer: must equal the escrow's *current*
+    /// initializer. Both parties must sign — one alone (or a stranger
+    /// pair) is `Unauthorized`; the degenerate initializer == taker
+    /// self-escrow authorizes with one key passed twice, like AV-12
+    /// activation.
+    pub initializer: Signer<'info>,
+    /// Second governance signer: must equal the escrow's *current*
+    /// taker.
+    pub taker: Signer<'info>,
+}
+
+#[derive(Accounts)]
+/// AV-622: accounts for `reallocate_milestones` — the dual-signed
+/// milestone tranche reallocation (confirmed/settled tranches stay
+/// pinned, the unconfirmed ones may move, including to zero).
+pub struct ReallocateMilestones<'info> {
     #[account(mut)]
     pub vault: Account<'info, Vault>,
     /// First governance signer: must equal the escrow's *current*

@@ -50663,6 +50663,60 @@ pub(crate) mod anchor_idl_tests {
                             protocol_fee_for (still floored by fee_cap)",
         },
         InstructionSpec {
+            // AV-622: milestone tranche reallocation by dual-signed
+            // governance (AV-224 pure logic, program-wired here —
+            // confirmed/settled tranches stay pinned, the
+            // unconfirmed ones may move, including to zero). IDL:
+            // discriminator =
+            // sha256("global:reallocate_milestones")[..8] =
+            // [142, 38, 9, 186, 162, 68, 127, 197] — the Anchor
+            // instruction discriminator for the
+            // reallocate_milestones handler (pinned by the
+            // discriminator test below).
+            name: "reallocate_milestones",
+            params: &[(
+                "new_amounts",
+                "Vec<u64>",
+                "instruction param; the replacement tranche amounts in \
+                 release order — must have exactly the plan's tranche \
+                 count, every confirmed/settled tranche's amount \
+                 unchanged, and the exact u128 sum must equal the \
+                 locked amount; confirmed/settled tranches are \
+                 locked, only unconfirmed ones may move — and, \
+                 unlike amend_milestones, an unconfirmed tranche may \
+                 be repriced to zero (cleared, not deleted)",
+            )],
+            method: "Escrow::reallocate_milestones",
+            input_mapping: "initializer <- accounts.initializer (signer) \
+                            AND taker <- accounts.taker (signer) — both \
+                            parties must sign, one alone (or a stranger \
+                            pair) is Unauthorized; the degenerate \
+                            initializer == taker self-escrow authorizes \
+                            with one key passed twice, like AV-12 \
+                            activation; Uninitialized / Funded only \
+                            (terminal states / Disputed are \
+                            InvalidStateTransition); new_amounts <- \
+                            param; no plan attached is InvalidMilestones; \
+                            a changed confirmed/settled tranche amount, \
+                            a wrong tranche count, or a sum != locked \
+                            amount is InvalidMilestoneAmendment; unlike \
+                            amend_milestones, an unconfirmed tranche may \
+                            be repriced to zero — cleared, not deleted, \
+                            the plan keeps its tranche count and the \
+                            in-order sequence still walks the zero slot; \
+                            a paused escrow fails fast (Paused); the \
+                            refundable remainder is unchanged (repricing \
+                            without rerouting); rewrites the milestone \
+                            amount table in place — no layout / rent \
+                            change; protocol fees charge on the new \
+                            amounts at release time via protocol_fee_for \
+                            (still floored by fee_cap); emits \
+                            MilestonesReallocated (discriminant 89) with \
+                            all amounts zero only on an actual change \
+                            (the amend_milestones before/after snapshot \
+                            rule); a refused reallocation writes no state",
+        },
+        InstructionSpec {
             // AV-158: delayed dual-signed governance — stage a config
             // change (either party proposes; the delay window is the
             // second signature).
@@ -55729,6 +55783,10 @@ pub(crate) mod anchor_idl_tests {
             // governance (mid-flight — confirmed/settled tranches stay
             // pinned).
             "Escrow::amend_milestones",
+            // AV-622: milestone tranche reallocation by dual-signed
+            // governance (AV-224 pure logic, program-wired here —
+            // unconfirmed tranches may be repriced to zero).
+            "Escrow::reallocate_milestones",
             // AV-158: delayed dual-signed governance — propose, then
             // execute after the delay, or cancel while pending.
             "Escrow::propose_governance",
@@ -56641,6 +56699,10 @@ pub(crate) mod anchor_idl_tests {
                 // instruction param; confirmed/settled tranches stay
                 // pinned.
                 &"amend_milestones",
+                // AV-622: the reallocated tranche amounts ride as the
+                // instruction param; confirmed/settled tranches stay
+                // pinned, unconfirmed ones may clear to zero.
+                &"reallocate_milestones",
                 // AV-158: the staged governance action rides as the
                 // instruction param (execute/cancel take no params —
                 // the live proposal determines the action).
@@ -64470,6 +64532,85 @@ pub(crate) mod anchor_idl_tests {
     }
 
     #[test]
+    fn reallocate_milestones_instruction_spec_and_idl_pinned() {
+        // AV-622: the INSTRUCTIONS table carries the program-level
+        // entry point for the dual-signed milestone tranche
+        // reallocation — the new_amounts Vec<u64> param, the
+        // initializer + taker dual-signer mapping, the
+        // Uninitialized/Funded window, the confirmed/settled lock,
+        // the zero-amount delta over amend_milestones and the
+        // MilestonesReallocated event — and the checked-in IDL JSON
+        // carries the instruction with the pinned discriminator and
+        // the new_amounts arg.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "reallocate_milestones")
+            .expect("INSTRUCTIONS carries reallocate_milestones");
+        assert_eq!(spec.method, "Escrow::reallocate_milestones");
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].0, "new_amounts");
+        assert_eq!(spec.params[0].1, "Vec<u64>");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "accounts.taker (signer)",
+            "both",
+            "Unauthorized",
+            "Uninitialized / Funded only",
+            "InvalidStateTransition",
+            "new_amounts <- param",
+            "InvalidMilestones",
+            "InvalidMilestoneAmendment",
+            "repriced to zero",
+            "cleared, not deleted",
+            "sum != locked amount",
+            "refundable remainder is unchanged",
+            "in place",
+            "MilestonesReallocated",
+            "all amounts zero",
+            "actual change",
+            "writes no state",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The replacement amounts rewrite the milestones.amounts
+        // table in place — a fourth param source for the region,
+        // paralleling amend_milestones.
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "reallocate_milestones",
+                "new_amounts",
+                "milestones.amounts"
+            )),
+            "PARAM_FIELD_MAP carries the new_amounts mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "reallocate_milestones"
+            ),
+            [142, 38, 9, 186, 162, 68, 127, 197],
+            "sha256(\"global:reallocate_milestones\")[..8]"
+        );
+        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"reallocate_milestones\""),
+            "checked-in IDL carries reallocate_milestones"
+        );
+        assert!(
+            idl.contains("[142, 38, 9, 186, 162, 68, 127, 197]"),
+            "checked-in IDL pins the AV-622 discriminator"
+        );
+        assert!(
+            idl.contains("{\"name\": \"new_amounts\", \"type\": {\"vec\": \"u64\"}}"),
+            "checked-in IDL carries the new_amounts arg"
+        );
+    }
+
+    #[test]
     fn waive_delivery_confirmation_instruction_spec_and_idl_pinned() {
         // AV-621: the INSTRUCTIONS table carries the program-level
         // entry point for the dual-signed delivery-confirmation
@@ -64512,7 +64653,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 289, "AV-621 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64567,7 +64708,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 289, "AV-621 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64637,7 +64778,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 289, "AV-621 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 290, "AV-622 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -100900,8 +101041,9 @@ pub(crate) mod anchor_idl_tests {
         // `initialize_partial_funding` + `fund_partial` (287
         // instructions); AV-620 adds `unskip_milestone` (288
         // instructions); AV-621 adds `waive_delivery_confirmation`
-        // (289 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 289, "no new IDL instruction");
+        // (289 instructions); AV-622 adds `reallocate_milestones`
+        // (290 instructions); split_escrow itself adds none.
+        assert_eq!(INSTRUCTIONS.len(), 290, "no new IDL instruction");
     }
 
     #[test]
@@ -109904,6 +110046,11 @@ pub(crate) mod anchor_idl_tests {
         // `milestones.amounts` (confirmed/settled tranches stay
         // pinned, unlike AV-70's pre-settlement re-split).
         ("amend_milestones", "new_amounts", "milestones.amounts"),
+        // AV-622: the reallocation rewrites the same amount table in
+        // place — a fourth param source for `milestones.amounts`
+        // (confirmed/settled tranches stay pinned; unconfirmed ones
+        // may clear to zero, unlike AV-155).
+        ("reallocate_milestones", "new_amounts", "milestones.amounts"),
         // AV-158: the staged governance action is persisted as the
         // live `governance_proposal` (action + proposer + timestamp +
         // delay); `execute_governance` / `cancel_governance` take no
@@ -146416,8 +146563,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            289,
-            "AV-621 adds one instruction"
+            290,
+            "AV-622 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

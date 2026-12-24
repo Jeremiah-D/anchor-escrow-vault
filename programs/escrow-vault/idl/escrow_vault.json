@@ -535,6 +535,14 @@
       ]
     },
     {
+      "name": "reallocate_milestones",
+      "discriminator": [142, 38, 9, 186, 162, 68, 127, 197],
+      "accounts": [],
+      "args": [
+        {"name": "new_amounts", "type": {"vec": "u64"}}
+      ]
+    },
+    {
       "name": "propose_governance",
       "discriminator": [129, 138, 213, 117, 56, 242, 208, 54],
       "accounts": [],
