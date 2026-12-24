@@ -50567,6 +50567,36 @@ pub(crate) mod anchor_idl_tests {
                             skip); strictly in-order, idempotent per party",
         },
         InstructionSpec {
+            // AV-620: the dual-signed restoration of a skipped
+            // milestone tranche (AV-232 pure logic, program-wired
+            // here — until now the chain could dual-approve a skip
+            // but never undo one). IDL: discriminator =
+            // sha256("global:unskip_milestone")[..8] = [207, 77, 134,
+            // 19, 206, 28, 106, 163] — the Anchor instruction
+            // discriminator for the unskip_milestone handler (pinned
+            // by the discriminator test below).
+            name: "unskip_milestone",
+            params: &[("index", "u8", "instruction param; milestone index")],
+            method: "Escrow::unskip_milestone",
+            input_mapping: "initializer <- accounts.initializer (signer) \
+                            AND taker <- accounts.taker (signer) — both \
+                            parties must sign in the same call, one \
+                            alone (or a stranger pair) is Unauthorized; \
+                            index <- param; Funded only; the tranche \
+                            must currently be skipped, every earlier \
+                            tranche settled and no later tranche \
+                            settled (last-settled-first-restored — a \
+                            skip followed by a later settlement is \
+                            final); the skipped bit and both \
+                            skip-approval bits clear and the tranche \
+                            amount leaves the skipped pool (checked, \
+                            fail-closed, zero-write on refusal); \
+                            per-tranche confirmations survive; emits \
+                            MilestoneUnskipped (discriminant 96) with \
+                            all amounts zero — unskipping moves no \
+                            funds",
+        },
+        InstructionSpec {
             // AV-70: milestone tranche re-split by dual-signed
             // governance (before any settlement).
             name: "adjust_milestone_amounts",
@@ -55656,6 +55686,9 @@ pub(crate) mod anchor_idl_tests {
             // pure logic, program-wired here).
             "Escrow::release_milestone_partial",
             "Escrow::skip_milestone",
+            // AV-620: the dual-signed skipped-tranche restoration
+            // (AV-232 pure logic, program-wired here).
+            "Escrow::unskip_milestone",
             // AV-70: milestone tranche re-split by dual-signed
             // governance (before any settlement).
             "Escrow::adjust_milestone_amounts",
@@ -56563,6 +56596,10 @@ pub(crate) mod anchor_idl_tests {
                 // the vault token account's mint.
                 &"release_milestone_partial",
                 &"skip_milestone",
+                // AV-620: the milestone index rides as the instruction
+                // param; initializer + taker <- accounts.initializer +
+                // accounts.taker (BOTH signers, same call).
+                &"unskip_milestone",
                 &"adjust_milestone_amounts",
                 // AV-155: the renegotiated tranche amounts ride as the
                 // instruction param; confirmed/settled tranches stay
@@ -64397,6 +64434,65 @@ pub(crate) mod anchor_idl_tests {
     }
 
     #[test]
+    fn unskip_milestone_instruction_spec_and_idl_pinned() {
+        // AV-620: the INSTRUCTIONS table carries the program-level
+        // entry point for the dual-signed skipped-tranche restoration
+        // — the milestone index as the sole param, the
+        // initializer + taker dual-signer mapping, the
+        // last-settled-first-restored eligibility, the skipped-pool
+        // debit and the MilestoneUnskipped event — and the checked-in
+        // IDL JSON carries the instruction with the pinned
+        // discriminator and the index arg.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "unskip_milestone")
+            .expect("INSTRUCTIONS carries unskip_milestone");
+        assert_eq!(spec.method, "Escrow::unskip_milestone");
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].0, "index");
+        assert_eq!(spec.params[0].1, "u8");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "accounts.taker (signer)",
+            "both",
+            "Unauthorized",
+            "Funded only",
+            "last-settled-first-restored",
+            "skipped pool",
+            "zero-write on refusal",
+            "confirmations survive",
+            "MilestoneUnskipped",
+            "all amounts zero",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The index selects the milestone_flags bits that clear (the
+        // skip_milestone precedent).
+        assert!(
+            PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
+            "PARAM_FIELD_MAP carries the index mapping"
+        );
+        assert_eq!(INSTRUCTIONS.len(), 288, "AV-620 adds one instruction");
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"unskip_milestone\""),
+            "checked-in IDL carries unskip_milestone"
+        );
+        assert!(
+            idl.contains("[207, 77, 134, 19, 206, 28, 106, 163]"),
+            "checked-in IDL pins the AV-620 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "index", "type": "u8"}"#),
+            "checked-in IDL carries the index arg"
+        );
+    }
+
+    #[test]
     fn release_milestone_partial_instruction_spec_and_idl_pinned() {
         // AV-618: the INSTRUCTIONS table carries the program-level
         // entry point for the funded-mint milestone slice release —
@@ -64449,7 +64545,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 287, "AV-619 adds two instructions");
+        assert_eq!(INSTRUCTIONS.len(), 288, "AV-620 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -100710,8 +100806,9 @@ pub(crate) mod anchor_idl_tests {
         // instructions); AV-618 adds `release_milestone_partial`
         // (285 instructions); AV-619 adds
         // `initialize_partial_funding` + `fund_partial` (287
+        // instructions); AV-620 adds `unskip_milestone` (288
         // instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 287, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 288, "no new IDL instruction");
     }
 
     #[test]
@@ -109810,6 +109907,10 @@ pub(crate) mod anchor_idl_tests {
             "released",
         ),
         ("skip_milestone", "index", "milestone_flags"),
+        // AV-620: the restored tranche's index selects the
+        // milestone_flags bits that clear (the skip_milestone
+        // precedent — the same bitmap, written in reverse).
+        ("unskip_milestone", "index", "milestone_flags"),
         // AV-16: the base58 mint param populates the bound mint address;
         // the `Option` discriminant is implied (a bound mint is `Some`).
         ("initialize_mint", "mint", "mint"),
@@ -146222,8 +146323,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            287,
-            "AV-619 adds two instructions"
+            288,
+            "AV-620 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

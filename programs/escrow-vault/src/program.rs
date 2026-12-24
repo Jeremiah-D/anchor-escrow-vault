@@ -11883,6 +11883,52 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Restore a skipped milestone to the claimable schedule by mutual
+    /// agreement (AV-620; mirrors `Escrow::unskip_milestone`, AV-232).
+    /// Both the initializer and the taker sign in the same call — unlike
+    /// `skip_milestone`'s two-call approval accumulation, restoration is
+    /// a single dual-signed instruction, so one party alone cannot
+    /// resurrect a tranche the other agreed to refund. `Funded` only;
+    /// the tranche must currently be skipped, every earlier tranche
+    /// settled (so the restored tranche becomes the earliest unsettled
+    /// one) and no later tranche settled — restoration is
+    /// last-settled-first-restored, and a skip followed by a later
+    /// settlement is final. On success the skipped bit and both
+    /// skip-approval bits clear and the tranche amount leaves the
+    /// skipped pool (checked, fail-closed: a refused restoration writes
+    /// no state); per-tranche confirmations survive. Emits
+    /// `MilestoneUnskipped` (discriminant 96) with all amounts zero —
+    /// unskipping moves no funds; the restored tranche is read from
+    /// the vault. No new pure logic, error code, layout or event kind.
+    pub fn unskip_milestone(ctx: Context<UnskipMilestone>, index: u8) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        escrow
+            .unskip_milestone(
+                ctx.accounts.initializer.key().to_bytes(),
+                ctx.accounts.taker.key().to_bytes(),
+                index,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        let state = escrow.state() as u8;
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::MilestoneUnskipped,
+            state,
+            state,
+            0,
+            0,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok(())
+    }
+
     /// Attach a periodic subscription release schedule (AV-56; mirrors
     /// `Escrow::with_subscription`). `Uninitialized` only, like
     /// `initialize_milestones`: the release cadence is fixed before
@@ -28454,6 +28500,20 @@ pub struct SkipMilestone<'info> {
     /// `authority.key() == vault.initializer || authority.key() ==
     /// vault.taker`.
     pub authority: Signer<'info>,
+}
+
+/// AV-620: accounts for `unskip_milestone` — the dual-signed
+/// restoration of a skipped milestone tranche (AV-232 pure logic).
+#[derive(Accounts)]
+pub struct UnskipMilestone<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// First governance signer: must equal the escrow's initializer.
+    /// Both parties must sign in the same call — one alone (or a
+    /// stranger pair) is `Unauthorized`.
+    pub initializer: Signer<'info>,
+    /// Second governance signer: must equal the escrow's taker.
+    pub taker: Signer<'info>,
 }
 
 #[derive(Accounts)]

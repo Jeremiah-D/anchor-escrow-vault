@@ -511,6 +511,14 @@
       ]
     },
     {
+      "name": "unskip_milestone",
+      "discriminator": [207, 77, 134, 19, 206, 28, 106, 163],
+      "accounts": [],
+      "args": [
+        {"name": "index", "type": "u8"}
+      ]
+    },
+    {
       "name": "adjust_milestone_amounts",
       "discriminator": [240, 224, 99, 74, 41, 45, 129, 178],
       "accounts": [],
