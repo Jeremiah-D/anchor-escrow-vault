@@ -1245,6 +1245,16 @@
       ]
     },
     {
+      "name": "delegate_authority_with_spend_cap",
+      "discriminator": [56, 9, 168, 152, 231, 88, 48, 175],
+      "accounts": [],
+      "args": [
+        {"name": "delegate", "type": "publicKey"},
+        {"name": "scopes", "type": "u32"},
+        {"name": "spend_cap", "type": "u64"}
+      ]
+    },
+    {
       "name": "revoke_delegation",
       "discriminator": [188, 92, 135, 67, 160, 181, 54, 62],
       "accounts": [],

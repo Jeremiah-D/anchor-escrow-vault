@@ -53026,6 +53026,39 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "delegate <- param (Pubkey -> [u8; 32] conversion); scopes <- param (u32); expires_at <- param (u64); caller <- accounts.caller (signer) — the grant is a party power: only the initializer or the taker may grant, a stranger (or the operator themselves — no sub-delegation) is Unauthorized; a paused escrow fails fast (Paused); Uninitialized / Funded only (InvalidStateTransition otherwise); the zero operator key, an empty scope bitmap, scope bits outside the mask, or a zero expiry are InvalidDelegation (code 160); the grant overwrites any previous grant (single slot) and writes the 53-byte delegation region plus the 9-byte delegation_expires_at tail field in place; re-granting the identical (operator, scopes, expiry) bound is a no-op success with no event that keeps the live spent (the AV-208 precedent); changing only the expiry on the identical grant keeps spent too (a re-bound grant is the same grant with a new window, not a new grant) while changing the grant identity starts fresh with spent == 0; while now < expires_at the grant behaves exactly like an AV-104 grant and once now >= expires_at every operator operation is refused with DelegationExpired (code 345) by require_scoped_authority — the parties are never gated and the grant itself is not cleared, so the owner may still renew it with its spent intact via renew_delegation or revoke it; emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the granting party) — a pure expiry move on the identical grant is a change too, so the handler compares the grant and its window together before deciding to emit; no new event kind, no new error code, no layout change (delegation_expires_at is the AV-215 tail field)",
         },
         InstructionSpec {
+            // AV-625: grant a spend-capped slice of the caller's
+            // authority to an operator (the AV-208 pure-logic
+            // `delegate_authority_with_spend_cap` wired to the chain —
+            // until now the chain could only grant uncapped and then
+            // amend the cap, leaving an uncapped window between the
+            // two transactions). IDL: discriminator =
+            // sha256("global:delegate_authority_with_spend_cap")[..8]
+            // = [56, 9, 168, 152, 231, 88, 48, 175] — the Anchor
+            // instruction discriminator for the
+            // delegate_authority_with_spend_cap handler (pinned by
+            // the discriminator test below).
+            name: "delegate_authority_with_spend_cap",
+            params: &[
+                (
+                    "delegate",
+                    "Pubkey",
+                    "instruction param; the operator's key — the zero key is rejected (a grant to nowhere)",
+                ),
+                (
+                    "scopes",
+                    "u32",
+                    "instruction param; the scope bitmap (fund = 1, release = 2, cancel = 4) — empty or with bits outside the mask is rejected",
+                ),
+                (
+                    "spend_cap",
+                    "u64",
+                    "instruction param; the cumulative gross-release volume bound — 0 is rejected (0 in storage always means 'never capped', so a capped grant is never ambiguous with an AV-104 grant)",
+                ),
+            ],
+            method: "Escrow::delegate_authority_with_spend_cap",
+            input_mapping: "delegate <- param (Pubkey -> [u8; 32] conversion); scopes <- param (u32); spend_cap <- param (u64); caller <- accounts.caller (signer) — the grant is a party power: only the initializer or the taker may grant, a stranger (or the operator themselves — no sub-delegation) is Unauthorized; a paused escrow fails fast (Paused); Uninitialized / Funded only (InvalidStateTransition otherwise); the zero operator key, an empty scope bitmap, scope bits outside the mask, or a zero spend cap are InvalidDelegation (code 160); the grant overwrites any previous grant (single slot) and writes the 53-byte delegation region in place, clearing any live expiry window (the AV-215 stale-expiry rule — a capped grant without an expiry is unbounded); re-granting the identical (operator, scopes, cap) triple with no live window is a no-op success with no event that keeps the live spent, while overwriting with a new grant resets spent to 0 (the counter belongs to the live grant, never to the operator key); the cap bounds the operator's cumulative gross release volume — a release that would push spent past the cap is SpendCapExceeded (code 318) and consumes nothing, and the cap never auto-revokes the grant; emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the granting party) — a capped re-grant that clears a live window is a change too, so the handler compares the grant and its window together before deciding to emit; no new event kind, no new error code, no layout change (the cap and spent counters are the AV-208 delegation-region fields)",
+        },
+        InstructionSpec {
             // AV-104: revoke the live operator grant. IDL:
             // sha256("global:revoke_delegation")[..8] — the Anchor
             // instruction discriminator for the revoke_delegation
@@ -56038,6 +56071,9 @@ pub(crate) mod anchor_idl_tests {
             // AV-526: the time-bounded delegation (AV-215 pure logic,
             // program-wired here).
             "Escrow::delegate_authority_with_expiry",
+            // AV-625: the spend-capped delegation (AV-208 pure
+            // logic, program-wired here).
+            "Escrow::delegate_authority_with_spend_cap",
             "Escrow::revoke_delegation",
             // AV-105: atomic swap pairs — link two mirrored escrows
             // pre-fund, then release / cancel / expire-cancel both
@@ -56903,6 +56939,9 @@ pub(crate) mod anchor_idl_tests {
                 // AV-526: the grant params (operator key + scope bitmap)
                 // plus the expiry timestamp.
                 &"delegate_authority_with_expiry",
+                // AV-625: the grant params (operator key + scope bitmap)
+                // plus the spend cap.
+                &"delegate_authority_with_spend_cap",
                 // AV-105: the swap-pair params (leg ids + asserted leg
                 // amounts; the settlement legs are consumed at call
                 // time).
@@ -64663,7 +64702,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64741,7 +64780,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64820,7 +64859,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64880,7 +64919,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64935,7 +64974,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65005,7 +65044,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 292, "AV-624 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -76495,6 +76534,295 @@ pub(crate) mod anchor_idl_tests {
         assert_eq!(live.delegate(), OPERATOR2);
         assert_eq!(live.spent(), 0, "a new grant starts fresh");
         assert_eq!(indexed.inner().delegation_expires_at(), Some(window));
+    }
+
+    #[test]
+    fn delegate_authority_with_spend_cap_instruction_spec_pinned() {
+        // AV-625: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-208 pure-logic spend-capped grant —
+        // the operator key, the scope bitmap and the cap as discrete
+        // params, the party-only authority mapping, the no-op /
+        // spent rules and the cap gate.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "delegate_authority_with_spend_cap")
+            .expect("INSTRUCTIONS carries delegate_authority_with_spend_cap");
+        assert_eq!(spec.method, "Escrow::delegate_authority_with_spend_cap");
+        assert_eq!(spec.params.len(), 3);
+        assert_eq!(spec.params[0].0, "delegate");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        assert_eq!(spec.params[1].0, "scopes");
+        assert_eq!(spec.params[1].1, "u32");
+        assert_eq!(spec.params[2].0, "spend_cap");
+        assert_eq!(spec.params[2].1, "u64");
+        for phrase in [
+            "InvalidDelegation",
+            "160",
+            "SpendCapExceeded",
+            "318",
+            "DelegationGranted",
+            "no-op",
+            "spent",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // All three params map into the delegation region — the cap
+        // is a further param source for the field, no new field.
+        for param in ["delegate", "scopes", "spend_cap"] {
+            assert!(
+                PARAM_FIELD_MAP.contains(&(
+                    "delegate_authority_with_spend_cap",
+                    param,
+                    "delegation"
+                )),
+                "PARAM_FIELD_MAP carries the {param} mapping"
+            );
+        }
+    }
+
+    #[test]
+    fn delegate_authority_with_spend_cap_checked_in_idl_carries_instruction() {
+        // AV-625: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the three args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"delegate_authority_with_spend_cap\""),
+            "checked-in IDL carries delegate_authority_with_spend_cap"
+        );
+        assert!(
+            idl.contains("[56, 9, 168, 152, 231, 88, 48, 175]"),
+            "checked-in IDL pins the AV-625 discriminator"
+        );
+        for arg in [
+            r#"{"name": "delegate", "type": "publicKey"}"#,
+            r#"{"name": "scopes", "type": "u32"}"#,
+            r#"{"name": "spend_cap", "type": "u64"}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries the {arg} arg");
+        }
+    }
+
+    #[test]
+    fn delegate_authority_with_spend_cap_handler_grants_and_emits() {
+        // AV-625: the program handler mirrors
+        // `IndexedEscrow::delegate_authority_with_spend_cap` — either
+        // party may grant, the cap lands on the grant with a fresh
+        // spent counter and no expiry window, and a real change emits
+        // `DelegationGranted` (no new event kind).
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const NOW: u64 = 1_700_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        indexed
+            .delegate_authority_with_spend_cap(ALICE, OPERATOR, full_scopes(), 500_000, NOW)
+            .unwrap();
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::DelegationGranted);
+        assert_eq!(
+            (ev.from, ev.to),
+            (EscrowState::Uninitialized, EscrowState::Uninitialized)
+        );
+        assert_eq!(ev.amounts.payout, 0);
+        assert_eq!(ev.at, NOW);
+        let grant = indexed.inner().delegation().expect("grant live");
+        assert_eq!(grant.delegate(), OPERATOR);
+        assert_eq!(grant.scopes(), full_scopes());
+        assert_eq!(grant.spend_cap(), 500_000);
+        assert_eq!(grant.spent(), 0);
+        assert_eq!(indexed.inner().delegation_expires_at(), None);
+        assert_eq!(indexed.inner().state(), EscrowState::Uninitialized);
+    }
+
+    #[test]
+    fn delegate_authority_with_spend_cap_handler_refuses_stranger_and_bad_config() {
+        // AV-625: the grant is a party power — a stranger is
+        // Unauthorized — and the config gate is fail-closed: a zero
+        // operator key, an empty or out-of-mask bitmap, or a zero cap
+        // are all InvalidDelegation (code 160). A refused grant writes
+        // nothing and emits nothing; a Released escrow refuses
+        // outright (Uninitialized / Funded only).
+        use crate::events::IndexedEscrow;
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const NOW: u64 = 1_700_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        assert_eq!(EscrowError::InvalidDelegation.code(), 160);
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        assert_eq!(
+            indexed.delegate_authority_with_spend_cap(
+                MALLORY,
+                OPERATOR,
+                full_scopes(),
+                500_000,
+                NOW
+            ),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            indexed.delegate_authority_with_spend_cap(
+                ALICE,
+                [0u8; 32],
+                full_scopes(),
+                500_000,
+                NOW
+            ),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed
+                .delegate_authority_with_spend_cap(ALICE, OPERATOR, 0, 500_000, NOW),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed.delegate_authority_with_spend_cap(
+                ALICE,
+                OPERATOR,
+                DELEGATION_SCOPE_MASK + 1,
+                500_000,
+                NOW
+            ),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed.delegate_authority_with_spend_cap(
+                ALICE,
+                OPERATOR,
+                full_scopes(),
+                0,
+                NOW
+            ),
+            Err(EscrowError::InvalidDelegation)
+        );
+        assert_eq!(
+            indexed.event_count(),
+            before,
+            "refused grants emit nothing"
+        );
+        assert_eq!(indexed.inner().delegation(), None);
+        indexed.fund(ALICE, NOW).unwrap();
+        indexed.release(ALICE, 1_000_000, None, BOB, NOW).unwrap();
+        assert_eq!(indexed.inner().state(), EscrowState::Released);
+        assert_eq!(
+            indexed.delegate_authority_with_spend_cap(
+                ALICE,
+                OPERATOR,
+                full_scopes(),
+                500_000,
+                NOW
+            ),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+    }
+
+    fn delegation_spend_cap_escrow_with_spent() -> crate::events::IndexedEscrow {
+        // AV-625: a funded escrow whose capped operator grant carries
+        // 100_000 of settled volume under a 500_000 cap, built
+        // through the IndexedEscrow mirror so the program path is
+        // exercised end to end.
+        use crate::events::IndexedEscrow;
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const T0: u64 = 1_700_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        indexed
+            .delegate_authority_with_spend_cap(ALICE, OPERATOR, full_scopes(), 500_000, T0)
+            .unwrap();
+        indexed.fund(OPERATOR, T0).unwrap();
+        let (payout, fee) = indexed.release(OPERATOR, 100_000, None, BOB, T0).unwrap();
+        assert_eq!((payout, fee), (100_000, 0));
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "operator volume accumulates as spent"
+        );
+        indexed
+    }
+
+    #[test]
+    fn delegate_authority_with_spend_cap_noop_regrant_keeps_spent_and_emits_nothing() {
+        // AV-625: re-granting the identical (operator, scopes, cap)
+        // triple with no live window is a no-op success — it keeps
+        // the live spent and emits nothing (the AV-208 precedent).
+        const NOW: u64 = 1_700_000_000;
+        let mut indexed = delegation_spend_cap_escrow_with_spent();
+        let grant = indexed.inner().delegation().unwrap();
+        let (operator, scopes, cap) = (grant.delegate(), grant.scopes(), grant.spend_cap());
+        let before = indexed.event_count();
+        indexed
+            .delegate_authority_with_spend_cap(ALICE, operator, scopes, cap, NOW)
+            .unwrap();
+        assert_eq!(
+            indexed.event_count(),
+            before,
+            "identical re-grant emits nothing"
+        );
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "spent survives the no-op"
+        );
+        assert_eq!(indexed.inner().delegation_expires_at(), None);
+    }
+
+    #[test]
+    fn delegate_authority_with_spend_cap_regrant_clearing_window_emits_and_resets_spent() {
+        // AV-625: the identical triple re-granted over a live expiry
+        // window is not the no-op — the AV-215 stale-expiry rule
+        // clears the window and the overwrite resets spent, so the
+        // handler's grant+window comparison sees a real change and
+        // emits `DelegationGranted`.
+        use crate::events::{EscrowEventKind, IndexedEscrow};
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const T0: u64 = 1_700_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        let mut e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        e.delegate_authority_with_spend_cap(ALICE, OPERATOR, full_scopes(), 500_000)
+            .unwrap();
+        e.fund(ALICE, T0).unwrap();
+        e.release(OPERATOR, T0, 100_000, None, BOB).unwrap();
+        e.renew_delegation(ALICE, EXPIRES_AT + 1_000).unwrap();
+        assert_eq!(e.delegation().unwrap().spent(), 100_000);
+        assert_eq!(e.delegation_expires_at(), Some(EXPIRES_AT + 1_000));
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        let before = indexed.event_count();
+        indexed
+            .delegate_authority_with_spend_cap(ALICE, OPERATOR, full_scopes(), 500_000, T0)
+            .unwrap();
+        assert_eq!(indexed.event_count(), before + 1);
+        assert_eq!(
+            indexed.events().last().unwrap().kind,
+            EscrowEventKind::DelegationGranted
+        );
+        assert_eq!(indexed.inner().delegation_expires_at(), None);
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            0,
+            "the overwrite resets spent"
+        );
+        assert_eq!(indexed.inner().delegation().unwrap().spend_cap(), 500_000);
     }
 
     #[test]
@@ -101272,7 +101600,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 292, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 293, "no new IDL instruction");
     }
 
     #[test]
@@ -110712,6 +111040,18 @@ pub(crate) mod anchor_idl_tests {
             "delegate_authority_with_expiry",
             "expires_at",
             "delegation_expires_at",
+        ),
+        // AV-625: the spend-capped grant params populate the same
+        // delegation region — delegate, scopes and the cap all land
+        // in `delegation` (further param sources for the field, like
+        // `delegate_authority` above); no new field, so nothing
+        // retires from FIELD_SOURCES.
+        ("delegate_authority_with_spend_cap", "delegate", "delegation"),
+        ("delegate_authority_with_spend_cap", "scopes", "delegation"),
+        (
+            "delegate_authority_with_spend_cap",
+            "spend_cap",
+            "delegation",
         ),
         // AV-105: `link_swap` writes the counterparty's id into each
         // leg's swap_link region — the params name the *other* leg's
@@ -146801,8 +147141,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            292,
-            "AV-624 adds one instruction"
+            293,
+            "AV-625 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

@@ -21391,6 +21391,76 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Grant a spend-capped slice of the caller's authority to an
+    /// operator (AV-625; mirrors
+    /// `Escrow::delegate_authority_with_spend_cap` — the AV-208
+    /// pure-logic hot-wallet blast-radius bound wired to the chain;
+    /// until now the chain could only grant uncapped and then amend
+    /// the cap, leaving an uncapped window between the two
+    /// transactions). Only the initializer or the taker may grant: a
+    /// stranger is `Unauthorized`, and the operator cannot
+    /// sub-delegate (the grant is a party power). `Uninitialized` /
+    /// `Funded` only (`InvalidStateTransition` otherwise); the zero
+    /// operator key, an empty scope bitmap, scope bits outside
+    /// `escrow_state::DELEGATION_SCOPE_MASK`, or a zero spend cap are
+    /// `InvalidDelegation` (code 160). The grant overwrites any
+    /// previous grant (single slot), writes the 53-byte delegation
+    /// region in place and clears any live expiry window (the AV-215
+    /// stale-expiry rule) — no realloc in the real build. Emits
+    /// `DelegationGranted` (from == to == the current state) on an
+    /// actual change — a capped re-grant that clears a live window
+    /// is a change too, so the handler compares the grant and its
+    /// window together; an identical (operator, scopes, cap)
+    /// re-grant with no live window is a no-op success that emits
+    /// nothing and keeps the live `spent` (the handler re-reads the
+    /// vault after the transition and skips the emit when the grant
+    /// and window are unchanged, mirroring
+    /// `delegate_authority_with_expiry`). The cap bounds the
+    /// operator's cumulative gross release volume: a release that
+    /// would push `spent` past the cap is `SpendCapExceeded` (code
+    /// 318) and consumes nothing, and the cap never auto-revokes the
+    /// grant.
+    pub fn delegate_authority_with_spend_cap(
+        ctx: Context<DelegateAuthorityWithSpendCap>,
+        delegate: Pubkey,
+        scopes: u32,
+        spend_cap: u64,
+    ) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let before = (escrow.delegation(), escrow.delegation_expires_at());
+        escrow
+            .delegate_authority_with_spend_cap(
+                ctx.accounts.caller.key().to_bytes(),
+                delegate.to_bytes(),
+                scopes,
+                spend_cap,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // Writes `vault.delegation` (53 bytes) in place in the real
+        // build (the region is always reserved, zeroed when `None`)
+        // and clears `vault.delegation_expires_at`.
+        if (escrow.delegation(), escrow.delegation_expires_at()) != before {
+            emit_transition(
+                &ctx.accounts.vault,
+                escrow_state::EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                0,
+                0,
+                0,
+                Clock::get()?.unix_timestamp as u64,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        Ok(())
+    }
+
     /// Revoke the live operator grant (AV-104; mirrors
     /// `Escrow::revoke_delegation`). Either party may revoke — the
     /// initializer can cut off a taker-appointed operator and vice
@@ -24703,6 +24773,20 @@ pub struct DelegateAuthority<'info> {
 /// operator (mirrors `Escrow::delegate_authority_with_expiry`).
 #[derive(Accounts)]
 pub struct DelegateAuthorityWithExpiry<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Either the initializer or the taker; the state machine enforces
+    /// the party-only rule (a stranger — or the operator themselves —
+    /// is `Unauthorized`, so grants never sub-delegate). A constraint
+    /// in the real build additionally asserts `caller.key() ==
+    /// vault.initializer || caller.key() == vault.taker`.
+    pub caller: Signer<'info>,
+}
+
+/// AV-625: grant a spend-capped slice of the caller's authority to
+/// an operator (mirrors `Escrow::delegate_authority_with_spend_cap`).
+#[derive(Accounts)]
+pub struct DelegateAuthorityWithSpendCap<'info> {
     #[account(mut)]
     pub vault: Account<'info, Vault>,
     /// Either the initializer or the taker; the state machine enforces

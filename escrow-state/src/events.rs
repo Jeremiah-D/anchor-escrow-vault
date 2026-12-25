@@ -23930,6 +23930,51 @@ impl IndexedEscrow {
         Ok(())
     }
 
+    /// Grant an operator a spend-capped slice of the caller's
+    /// authority (AV-625; mirrors
+    /// [`Escrow::delegate_authority_with_spend_cap`]). Emits
+    /// [`EscrowEventKind::DelegationGranted`] (`from == to ==` the
+    /// current state, amounts zero, actor = the granting party) on an
+    /// actual change — the before/after comparison covers the grant
+    /// and its expiry window together, so a capped re-grant that
+    /// clears a live window (the AV-215 stale-expiry rule) is a
+    /// change too; the identical (operator, scopes, cap) re-grant
+    /// with no live window is an idempotent no-op that emits nothing
+    /// and keeps the live `spent` (the inner machine's AV-208 no-op
+    /// rule). On failure the state machine rolls back and nothing is
+    /// emitted, like every other failed transition. `at` is the
+    /// caller-supplied event timestamp.
+    ///
+    /// [`Escrow::delegate_authority_with_spend_cap`]: super::Escrow::delegate_authority_with_spend_cap
+    pub fn delegate_authority_with_spend_cap(
+        &mut self,
+        caller: [u8; 32],
+        delegate: [u8; 32],
+        scopes: u32,
+        spend_cap: u64,
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        let before = (self.inner.delegation(), self.inner.delegation_expires_at());
+        self.inner
+            .delegate_authority_with_spend_cap(caller, delegate, scopes, spend_cap)?;
+        if (self.inner.delegation(), self.inner.delegation_expires_at()) != before {
+            let state = self.inner.state();
+            self.push_event(
+                EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                EventAmounts::none(),
+                at,
+                None,
+                None,
+                None,
+                None,
+                Some(caller),
+            );
+        }
+        Ok(())
+    }
+
     /// Revoke the live operator grant (AV-104; mirrors
     /// [`Escrow::revoke_delegation`]). Emits
     /// [`EscrowEventKind::DelegationRevoked`] (`from == to ==` the
