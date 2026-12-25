@@ -9699,6 +9699,40 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt into the credential gate (AV-628; mirrors
+    /// `Escrow::with_credential_gate`, the AV-212 pure-logic
+    /// builder). The initializer binds the issuer key while the
+    /// escrow is `Uninitialized` — the qualification rule is fixed
+    /// before any funds move, like the other `initialize_*`
+    /// opt-ins. A zero `issuer` key is `InvalidCredentialIssuer`
+    /// (code 333); re-configuring a live escrow is
+    /// `InvalidStateTransition` (no post-funding installation —
+    /// `rotate_credential_issuer` stays fail-closed on a
+    /// never-bound escrow); a paused escrow fails fast (`Paused`).
+    /// Once bound, plain `release` refuses with
+    /// `CredentialGateRequired` (code 334) and payouts leave only
+    /// via `release_with_credential` with a valid issuer
+    /// credential. Until AV-628 the gate could never be installed
+    /// on chain, so `release_with_credential`,
+    /// `rotate_credential_issuer` and `disable_credential_gate`
+    /// were dead surface.
+    pub fn initialize_credential_gate(
+        ctx: Context<InitializeCredentialGate>,
+        issuer: Pubkey,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_credential_gate(issuer.to_bytes())
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 32-byte
+        // credential-issuer region (zeroed when no gate is bound),
+        // so the issuer key is written in place — no realloc
+        // needed in the real build. No indexer event: pre-fund
+        // configuration, like the other `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Opt into the delivery-confirmation gate (AV-203; mirrors
     /// `Escrow::with_delivery_confirmation`). The initializer arms
     /// the gate while the escrow is `Uninitialized` — the payout
@@ -25141,6 +25175,19 @@ pub struct InitializeDualControl<'info> {
     pub vault: Account<'info, Vault>,
     /// Only the initializer opts into dual control; the state machine
     /// rejects re-configuration once the escrow is funded.
+    pub initializer: Signer<'info>,
+}
+
+/// AV-628: accounts for `initialize_credential_gate` — the
+/// initializer binds the credential issuer key while the escrow
+/// is `Uninitialized`. The issuer itself does not sign.
+#[derive(Accounts)]
+pub struct InitializeCredentialGate<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer opts into the credential gate; the
+    /// state machine rejects re-configuration once the escrow is
+    /// funded.
     pub initializer: Signer<'info>,
 }
 

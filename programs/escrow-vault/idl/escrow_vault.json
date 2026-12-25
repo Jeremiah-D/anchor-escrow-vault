@@ -1495,6 +1495,14 @@
       ]
     },
     {
+      "name": "initialize_credential_gate",
+      "discriminator": [62, 174, 159, 187, 186, 111, 242, 74],
+      "accounts": [],
+      "args": [
+        {"name": "issuer", "type": "publicKey"}
+      ]
+    },
+    {
       "name": "rotate_credential_issuer",
       "discriminator": [152, 182, 49, 47, 186, 171, 167, 38],
       "accounts": [],
