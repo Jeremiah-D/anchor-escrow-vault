@@ -1255,6 +1255,14 @@
       ]
     },
     {
+      "name": "renew_delegation",
+      "discriminator": [190, 218, 94, 126, 252, 17, 68, 110],
+      "accounts": [],
+      "args": [
+        {"name": "expires_at", "type": "u64"}
+      ]
+    },
+    {
       "name": "revoke_delegation",
       "discriminator": [188, 92, 135, 67, 160, 181, 54, 62],
       "accounts": [],

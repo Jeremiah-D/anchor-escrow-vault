@@ -53059,6 +53059,25 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "delegate <- param (Pubkey -> [u8; 32] conversion); scopes <- param (u32); spend_cap <- param (u64); caller <- accounts.caller (signer) — the grant is a party power: only the initializer or the taker may grant, a stranger (or the operator themselves — no sub-delegation) is Unauthorized; a paused escrow fails fast (Paused); Uninitialized / Funded only (InvalidStateTransition otherwise); the zero operator key, an empty scope bitmap, scope bits outside the mask, or a zero spend cap are InvalidDelegation (code 160); the grant overwrites any previous grant (single slot) and writes the 53-byte delegation region in place, clearing any live expiry window (the AV-215 stale-expiry rule — a capped grant without an expiry is unbounded); re-granting the identical (operator, scopes, cap) triple with no live window is a no-op success with no event that keeps the live spent, while overwriting with a new grant resets spent to 0 (the counter belongs to the live grant, never to the operator key); the cap bounds the operator's cumulative gross release volume — a release that would push spent past the cap is SpendCapExceeded (code 318) and consumes nothing, and the cap never auto-revokes the grant; emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the granting party) — a capped re-grant that clears a live window is a change too, so the handler compares the grant and its window together before deciding to emit; no new event kind, no new error code, no layout change (the cap and spent counters are the AV-208 delegation-region fields)",
         },
         InstructionSpec {
+            // AV-626: renew the live operator grant's expiry window
+            // (the AV-215 pure-logic `renew_delegation` wired to the
+            // chain — until now an expired grant could only be
+            // revoked and re-delegated on chain, losing its spent
+            // and scopes). IDL: discriminator =
+            // sha256("global:renew_delegation")[..8]
+            // = [190, 218, 94, 126, 252, 17, 68, 110] — the Anchor
+            // instruction discriminator for the renew_delegation
+            // handler (pinned by the discriminator test below).
+            name: "renew_delegation",
+            params: &[(
+                "expires_at",
+                "u64",
+                "instruction param; the new expiry timestamp for the live grant — 0 is rejected (0 in storage always means 'never expires', so a renewed window is never ambiguous with an unbounded grant)",
+            )],
+            method: "Escrow::renew_delegation",
+            input_mapping: "expires_at <- param (u64); caller <- accounts.caller (signer) — renewal is a party power: only the initializer or the taker may renew, a stranger (or the operator themselves — no self-renewal) is Unauthorized; check order mirrors the pure logic (pause -> authority -> state): a paused escrow fails fast (Paused); Uninitialized / Funded only (InvalidStateTransition otherwise); no live grant to renew or a zero expiry is InvalidDelegation (code 160); renewal reactivates an already-expired grant (expiry deactivates, it never clears) and writes only the 9-byte delegation_expires_at tail field in place — the grant, its scopes, cap and spent are untouched, so the cap keeps binding the grant's cumulative volume; renewing to the identical expiry is a no-op success with no event that keeps the live spent; emits the DelegationGranted indexer event on an actual window change (from == to == the current state, actor = the renewing party) — the handler compares the window before deciding to emit; no new event kind, no new error code, no layout change (delegation_expires_at is the AV-215 tail field); no auto-renewal — the window moves only when a party calls",
+        },
+        InstructionSpec {
             // AV-104: revoke the live operator grant. IDL:
             // sha256("global:revoke_delegation")[..8] — the Anchor
             // instruction discriminator for the revoke_delegation
@@ -56074,6 +56093,9 @@ pub(crate) mod anchor_idl_tests {
             // AV-625: the spend-capped delegation (AV-208 pure
             // logic, program-wired here).
             "Escrow::delegate_authority_with_spend_cap",
+            // AV-626: the delegation renewal (AV-215 pure logic,
+            // program-wired here).
+            "Escrow::renew_delegation",
             "Escrow::revoke_delegation",
             // AV-105: atomic swap pairs — link two mirrored escrows
             // pre-fund, then release / cancel / expire-cancel both
@@ -56942,6 +56964,9 @@ pub(crate) mod anchor_idl_tests {
                 // AV-625: the grant params (operator key + scope bitmap)
                 // plus the spend cap.
                 &"delegate_authority_with_spend_cap",
+                // AV-626: the renewal param (the new expiry
+                // timestamp).
+                &"renew_delegation",
                 // AV-105: the swap-pair params (leg ids + asserted leg
                 // amounts; the settlement legs are consumed at call
                 // time).
@@ -64702,7 +64727,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64780,7 +64805,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64859,7 +64884,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64919,7 +64944,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64974,7 +64999,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65044,7 +65069,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 293, "AV-625 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -76823,6 +76848,198 @@ pub(crate) mod anchor_idl_tests {
             "the overwrite resets spent"
         );
         assert_eq!(indexed.inner().delegation().unwrap().spend_cap(), 500_000);
+    }
+
+    #[test]
+    fn renew_delegation_instruction_spec_pinned() {
+        // AV-626: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-215 pure-logic renewal — the new
+        // expiry as a discrete param, the party-only authority
+        // mapping, the no-op / spent rules and the config gate.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "renew_delegation")
+            .expect("INSTRUCTIONS carries renew_delegation");
+        assert_eq!(spec.method, "Escrow::renew_delegation");
+        assert_eq!(spec.params.len(), 1);
+        assert_eq!(spec.params[0].0, "expires_at");
+        assert_eq!(spec.params[0].1, "u64");
+        for phrase in [
+            "InvalidDelegation",
+            "160",
+            "DelegationGranted",
+            "no-op",
+            "spent",
+            "no auto-renewal",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        // The param maps into the expiry tail field — a second
+        // param source for the field, no new field.
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "renew_delegation",
+                "expires_at",
+                "delegation_expires_at"
+            )),
+            "PARAM_FIELD_MAP carries the expires_at mapping"
+        );
+    }
+
+    #[test]
+    fn renew_delegation_checked_in_idl_carries_instruction() {
+        // AV-626: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the single arg (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"renew_delegation\""),
+            "checked-in IDL carries renew_delegation"
+        );
+        assert!(
+            idl.contains("[190, 218, 94, 126, 252, 17, 68, 110]"),
+            "checked-in IDL pins the AV-626 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "expires_at", "type": "u64"}"#),
+            "checked-in IDL carries the expires_at arg"
+        );
+    }
+
+    fn delegation_renewal_escrow_with_spent() -> crate::events::IndexedEscrow {
+        // AV-626: a funded escrow whose time-bounded operator grant
+        // carries 100_000 of settled volume under a window ending at
+        // EXPIRES_AT, built through the IndexedEscrow mirror so the
+        // program path is exercised end to end.
+        use crate::events::IndexedEscrow;
+        const OPERATOR: [u8; 32] = [0x0D; 32];
+        const T0: u64 = 1_700_000_000;
+        fn full_scopes() -> u32 {
+            DELEGATION_SCOPE_FUND | DELEGATION_SCOPE_RELEASE | DELEGATION_SCOPE_CANCEL
+        }
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        indexed
+            .delegate_authority_with_expiry(ALICE, OPERATOR, full_scopes(), EXPIRES_AT, T0)
+            .unwrap();
+        indexed.fund(OPERATOR, T0).unwrap();
+        let (payout, fee) = indexed.release(OPERATOR, 100_000, None, BOB, T0).unwrap();
+        assert_eq!((payout, fee), (100_000, 0));
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "operator volume accumulates as spent"
+        );
+        indexed
+    }
+
+    #[test]
+    fn renew_delegation_handler_renews_and_emits_keeping_spent() {
+        // AV-626: the program handler mirrors
+        // `IndexedEscrow::renew_delegation` — either party may
+        // renew, only the window moves (grant, scopes and the live
+        // spent are untouched, so a lapsed grant reactivates with
+        // its history intact), and an actual change emits
+        // `DelegationGranted` (no new event kind).
+        use crate::events::EscrowEventKind;
+        const NOW: u64 = 1_700_000_000;
+        let mut indexed = delegation_renewal_escrow_with_spent();
+        let grant_before = indexed.inner().delegation().unwrap();
+        let before = indexed.event_count();
+        indexed
+            .renew_delegation(BOB, EXPIRES_AT + 1_000, NOW)
+            .unwrap();
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::DelegationGranted);
+        assert_eq!(
+            (ev.from, ev.to),
+            (EscrowState::Funded, EscrowState::Funded)
+        );
+        assert_eq!(ev.amounts.payout, 0);
+        assert_eq!(ev.at, NOW);
+        assert_eq!(
+            indexed.inner().delegation_expires_at(),
+            Some(EXPIRES_AT + 1_000)
+        );
+        assert_eq!(indexed.inner().delegation(), Some(grant_before));
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "spent survives the renewal"
+        );
+    }
+
+    #[test]
+    fn renew_delegation_same_expiry_noop_emits_nothing() {
+        // AV-626: renewing to the identical expiry is a no-op
+        // success — it keeps the live spent and emits nothing.
+        const NOW: u64 = 1_700_000_000;
+        let mut indexed = delegation_renewal_escrow_with_spent();
+        let before = indexed.event_count();
+        indexed.renew_delegation(ALICE, EXPIRES_AT, NOW).unwrap();
+        assert_eq!(
+            indexed.event_count(),
+            before,
+            "identical-expiry renewal emits nothing"
+        );
+        assert_eq!(indexed.inner().delegation_expires_at(), Some(EXPIRES_AT));
+        assert_eq!(
+            indexed.inner().delegation().unwrap().spent(),
+            100_000,
+            "spent survives the no-op"
+        );
+    }
+
+    #[test]
+    fn renew_delegation_handler_refuses_no_grant_zero_and_stranger() {
+        // AV-626: renewal is a party power — a stranger is
+        // Unauthorized — and the config gate is fail-closed: no
+        // live grant or a zero expiry are InvalidDelegation (code
+        // 160). A refused renewal writes nothing and emits nothing;
+        // a Released escrow refuses outright (Uninitialized /
+        // Funded only).
+        use crate::events::IndexedEscrow;
+        const NOW: u64 = 1_700_000_000;
+        assert_eq!(EscrowError::InvalidDelegation.code(), 160);
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        assert_eq!(
+            indexed.renew_delegation(ALICE, EXPIRES_AT + 1_000, NOW),
+            Err(EscrowError::InvalidDelegation),
+            "no grant to renew"
+        );
+        let mut indexed = delegation_renewal_escrow_with_spent();
+        let before = indexed.event_count();
+        assert_eq!(
+            indexed.renew_delegation(ALICE, 0, NOW),
+            Err(EscrowError::InvalidDelegation),
+            "zero expiry is the no-expiry sentinel, never a window"
+        );
+        assert_eq!(
+            indexed.renew_delegation(MALLORY, EXPIRES_AT + 1_000, NOW),
+            Err(EscrowError::Unauthorized)
+        );
+        assert_eq!(
+            indexed.event_count(),
+            before,
+            "refused renewals emit nothing"
+        );
+        assert_eq!(indexed.inner().delegation_expires_at(), Some(EXPIRES_AT));
+        indexed.release(ALICE, 900_000, None, BOB, NOW).unwrap();
+        assert_eq!(indexed.inner().state(), EscrowState::Released);
+        assert_eq!(
+            indexed.renew_delegation(ALICE, EXPIRES_AT + 1_000, NOW),
+            Err(EscrowError::InvalidStateTransition)
+        );
+        assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
     }
 
     #[test]
@@ -101600,7 +101817,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 293, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 294, "no new IDL instruction");
     }
 
     #[test]
@@ -111053,6 +111270,12 @@ pub(crate) mod anchor_idl_tests {
             "spend_cap",
             "delegation",
         ),
+        // AV-626: the renewal param rewrites the expiry tail field
+        // in place — a second param source for
+        // `delegation_expires_at`, like the AV-526 grant's expiry
+        // param above; no new field, so nothing retires from
+        // FIELD_SOURCES.
+        ("renew_delegation", "expires_at", "delegation_expires_at"),
         // AV-105: `link_swap` writes the counterparty's id into each
         // leg's swap_link region — the params name the *other* leg's
         // id, so (link_swap, escrow_id_b) populates this vault's
@@ -147141,8 +147364,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            293,
-            "AV-625 adds one instruction"
+            294,
+            "AV-626 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

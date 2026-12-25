@@ -21461,6 +21461,60 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Renew the live operator grant's expiry window (AV-626;
+    /// mirrors `Escrow::renew_delegation` — the AV-215 pure-logic
+    /// renewal wired to the chain; until now an expired grant could
+    /// only be revoked and re-delegated on chain, losing its
+    /// `spent` and scopes). Only the initializer or the taker may
+    /// renew: a stranger is `Unauthorized`, and the operator cannot
+    /// renew its own grant (renewal is a party power). Check order
+    /// mirrors the pure logic: pause -> authority -> state, then
+    /// `InvalidDelegation` (code 160) when there is no grant to
+    /// renew or the new expiry is `0` (the "no expiry" sentinel,
+    /// never a window). `Uninitialized` / `Funded` only
+    /// (`InvalidStateTransition` otherwise). Renewal reactivates an
+    /// already-expired grant — expiry deactivates, it never clears
+    /// — and only the 9-byte `delegation_expires_at` tail field
+    /// moves in place: the grant, its scopes, cap and `spent` are
+    /// untouched, so the cap keeps binding the grant's cumulative
+    /// volume. Renewing to the identical expiry is a no-op success.
+    /// Emits `DelegationGranted` (from == to == the current state)
+    /// on an actual window change, mirroring
+    /// `IndexedEscrow::renew_delegation`; the identical-expiry
+    /// no-op emits nothing (the handler re-reads the vault after
+    /// the transition and skips the emit when the window is
+    /// unchanged, mirroring `delegate_authority_with_expiry`).
+    pub fn renew_delegation(ctx: Context<RenewDelegation>, expires_at: u64) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let before = escrow.delegation_expires_at();
+        escrow
+            .renew_delegation(ctx.accounts.caller.key().to_bytes(), expires_at)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // Writes `vault.delegation_expires_at` (9 bytes) in place in
+        // the real build (the tail field is always reserved, zeroed
+        // when `None`); the delegation region is untouched.
+        if escrow.delegation_expires_at() != before {
+            emit_transition(
+                &ctx.accounts.vault,
+                escrow_state::EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                0,
+                0,
+                0,
+                Clock::get()?.unix_timestamp as u64,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        Ok(())
+    }
+
     /// Revoke the live operator grant (AV-104; mirrors
     /// `Escrow::revoke_delegation`). Either party may revoke — the
     /// initializer can cut off a taker-appointed operator and vice
@@ -24794,6 +24848,21 @@ pub struct DelegateAuthorityWithSpendCap<'info> {
     /// is `Unauthorized`, so grants never sub-delegate). A constraint
     /// in the real build additionally asserts `caller.key() ==
     /// vault.initializer || caller.key() == vault.taker`.
+    pub caller: Signer<'info>,
+}
+
+/// AV-626: renew the live operator grant's expiry window (mirrors
+/// `Escrow::renew_delegation`).
+#[derive(Accounts)]
+pub struct RenewDelegation<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Either the initializer or the taker; the state machine enforces
+    /// the party-only rule (a stranger — or the operator themselves —
+    /// is `Unauthorized`, so an operator never renews its own grant).
+    /// A constraint in the real build additionally asserts
+    /// `caller.key() == vault.initializer || caller.key() ==
+    /// vault.taker`.
     pub caller: Signer<'info>,
 }
 

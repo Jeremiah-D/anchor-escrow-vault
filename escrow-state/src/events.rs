@@ -23975,6 +23975,47 @@ impl IndexedEscrow {
         Ok(())
     }
 
+    /// Renew the live operator grant's expiry window (AV-626;
+    /// mirrors [`Escrow::renew_delegation`]). Emits
+    /// [`EscrowEventKind::DelegationGranted`] (`from == to ==` the
+    /// current state, amounts zero, actor = the renewing party) on
+    /// an actual window change — the pure-logic doc's rule, so an
+    /// indexer sees the reactivated grant; renewing to the
+    /// identical expiry is an idempotent no-op that emits nothing
+    /// and keeps the live `spent`. Renewal reactivates an
+    /// already-expired grant with its grant and `spent` untouched
+    /// (expiry deactivates, it never clears). On failure the state
+    /// machine rolls back and nothing is emitted, like every other
+    /// failed transition. `at` is the caller-supplied event
+    /// timestamp.
+    ///
+    /// [`Escrow::renew_delegation`]: super::Escrow::renew_delegation
+    pub fn renew_delegation(
+        &mut self,
+        caller: [u8; 32],
+        expires_at: u64,
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        let before = self.inner.delegation_expires_at();
+        self.inner.renew_delegation(caller, expires_at)?;
+        if self.inner.delegation_expires_at() != before {
+            let state = self.inner.state();
+            self.push_event(
+                EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                EventAmounts::none(),
+                at,
+                None,
+                None,
+                None,
+                None,
+                Some(caller),
+            );
+        }
+        Ok(())
+    }
+
     /// Revoke the live operator grant (AV-104; mirrors
     /// [`Escrow::revoke_delegation`]). Emits
     /// [`EscrowEventKind::DelegationRevoked`] (`from == to ==` the
