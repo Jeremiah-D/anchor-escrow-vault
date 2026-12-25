@@ -1487,6 +1487,14 @@
       ]
     },
     {
+      "name": "initialize_milestone_verifier",
+      "discriminator": [118, 165, 223, 214, 193, 177, 226, 192],
+      "accounts": [],
+      "args": [
+        {"name": "verifier", "type": "publicKey"}
+      ]
+    },
+    {
       "name": "rotate_milestone_verifier",
       "discriminator": [76, 214, 59, 2, 205, 82, 88, 187],
       "accounts": [],

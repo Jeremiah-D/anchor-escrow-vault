@@ -9699,6 +9699,42 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt into the milestone verifier gate (AV-629; mirrors
+    /// `Escrow::with_milestone_verifier`, the AV-210 pure-logic
+    /// builder). The initializer binds the verifier key while the
+    /// escrow is `Uninitialized` — the delivery-fact rule is fixed
+    /// before any funds move, like the other `initialize_*`
+    /// opt-ins. A zero `verifier` key is
+    /// `InvalidMilestoneVerifier` (code 323); re-configuring a
+    /// live escrow is `InvalidStateTransition` (no post-funding
+    /// installation — `rotate_milestone_verifier` stays
+    /// fail-closed on a never-bound escrow); a paused escrow fails
+    /// fast (`Paused`). Once bound, plain `release_milestone`
+    /// refuses with `MilestoneVerifierRequired` (code 324) and
+    /// tranches leave only via `release_milestone_verified` with
+    /// a valid verifier attestation. Until AV-629 the gate could
+    /// never be installed on chain, so
+    /// `release_milestone_verified`,
+    /// `rotate_milestone_verifier` and
+    /// `disable_milestone_verifier` were dead surface.
+    pub fn initialize_milestone_verifier(
+        ctx: Context<InitializeMilestoneVerifier>,
+        verifier: Pubkey,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_milestone_verifier(verifier.to_bytes())
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 32-byte
+        // milestone-verifier region (zeroed when no gate is
+        // bound), so the verifier key is written in place — no
+        // realloc needed in the real build. No indexer event:
+        // pre-fund configuration, like the other `initialize_*`
+        // opt-ins.
+        Ok(())
+    }
+
     /// Opt into the credential gate (AV-628; mirrors
     /// `Escrow::with_credential_gate`, the AV-212 pure-logic
     /// builder). The initializer binds the issuer key while the
@@ -25175,6 +25211,19 @@ pub struct InitializeDualControl<'info> {
     pub vault: Account<'info, Vault>,
     /// Only the initializer opts into dual control; the state machine
     /// rejects re-configuration once the escrow is funded.
+    pub initializer: Signer<'info>,
+}
+
+/// AV-629: accounts for `initialize_milestone_verifier` — the
+/// initializer binds the milestone verifier key while the escrow
+/// is `Uninitialized`. The verifier itself does not sign.
+#[derive(Accounts)]
+pub struct InitializeMilestoneVerifier<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer opts into the milestone verifier
+    /// gate; the state machine rejects re-configuration once the
+    /// escrow is funded.
     pub initializer: Signer<'info>,
 }
 

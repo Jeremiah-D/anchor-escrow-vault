@@ -53665,6 +53665,28 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "initializer <- accounts.initializer (signer) AND taker <- accounts.taker (signer) — both parties must sign, one alone (or a stranger pair) is Unauthorized; the heir itself does not sign (a lost heir key must not block its own replacement, the rotate_arbiter reasoning); new_heir <- param (Pubkey -> [u8; 32] conversion); Funded only (InvalidStateTransition otherwise — Uninitialized, terminal states and Disputed); only an escrow whose dead-man's switch is already configured may rotate (InvalidDeadmanConfig, code 168, fail-closed — post-funding installation would add a recovery path the taker never funded under); the zero address is InvalidDeadmanConfig (code 168); a paused escrow fails fast (Paused); rotating to the current heir is an idempotent no-op; emits the DeadmanHeirRotated indexer event only on an actual change (from == to == the current state); only deadman_heir changes — deadman_inactivity_secs and deadman_last_activity are untouched (the rotation takes no clock parameter and never resets the inactivity timer); no clock/sysvar input to the method; the 33-byte heir region is rewritten in place — no layout / rent change",
         },
         InstructionSpec {
+            // AV-629: the milestone-verifier initial binding — the
+            // program-level entry point for the AV-210 pure-logic
+            // builder (until now the gate could never be installed
+            // on chain, so release_milestone_verified,
+            // rotate_milestone_verifier and
+            // disable_milestone_verifier were dead surface). IDL:
+            // discriminator =
+            // sha256("global:initialize_milestone_verifier")[..8] =
+            // [118, 165, 223, 214, 193, 177, 226, 192] — the Anchor
+            // instruction discriminator for the
+            // initialize_milestone_verifier handler (pinned by the
+            // discriminator test below).
+            name: "initialize_milestone_verifier",
+            params: &[(
+                "verifier",
+                "Pubkey",
+                "instruction param; the milestone verifier key — must be non-zero (InvalidMilestoneVerifier, code 323, otherwise)",
+            )],
+            method: "Escrow::with_milestone_verifier",
+            input_mapping: "verifier <- param (Pubkey -> [u8; 32] conversion); authority <- accounts.initializer (signer) — the initializer owns the delivery-fact rule; the verifier itself does not sign; Uninitialized only (InvalidStateTransition once funded — the verifier's identity is fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation path, rotate_milestone_verifier stays fail-closed on a never-bound escrow); the zero address is InvalidMilestoneVerifier (code 323); a paused escrow fails fast (Paused); writes the 32-byte milestone_verifier region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once bound, plain release_milestone refuses with MilestoneVerifierRequired (code 324) and tranches leave only via release_milestone_verified with a valid verifier attestation; attestation verification semantics are unchanged",
+        },
+        InstructionSpec {
             // AV-381: the milestone verifier rotation — the
             // program-level entry point for the AV-234 pure-logic
             // rotation. IDL: discriminator =
@@ -56222,6 +56244,9 @@ pub(crate) mod anchor_idl_tests {
             // AV-380: the program-level heir rotation (the AV-271
             // pure-logic rotation wired to the chain).
             "Escrow::rotate_deadman_heir",
+            // AV-629: the milestone-verifier initial binding
+            // (the AV-210 pure-logic builder wired to the chain).
+            "Escrow::with_milestone_verifier",
             // AV-381: the program-level milestone verifier rotation
             // (the AV-234 pure-logic rotation wired to the chain).
             "Escrow::rotate_milestone_verifier",
@@ -56693,7 +56718,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-549 adds
         // `crank_release_period_with_settlement_rate_oracle`
         // with no params at all, so it does not join this list;
-        // AV-628 adds `initialize_credential_gate`.)
+        // AV-628 adds `initialize_credential_gate`;
+        // AV-629 adds `initialize_milestone_verifier`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57101,6 +57127,9 @@ pub(crate) mod anchor_idl_tests {
                 // AV-380: the heir-rotation target (Pubkey) — the
                 // replacement dead-man's switch heir.
                 &"rotate_deadman_heir",
+                // AV-629: the milestone verifier key (Pubkey) — the
+                // initial gate binding.
+                &"initialize_milestone_verifier",
                 // AV-381: the verifier-rotation target (Pubkey) — the
                 // replacement milestone verifier.
                 &"rotate_milestone_verifier",
@@ -64776,7 +64805,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 296, "AV-628 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64854,7 +64883,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 296, "AV-628 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64933,7 +64962,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 296, "AV-628 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64993,7 +65022,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 296, "AV-628 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65048,7 +65077,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 296, "AV-628 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65118,7 +65147,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 296, "AV-628 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77280,6 +77309,70 @@ pub(crate) mod anchor_idl_tests {
         assert!(!indexed.inner().is_paused());
         assert_eq!(indexed.inner().auto_unpause_at(), None);
         assert_eq!(indexed.event_count(), before, "second crank emits nothing");
+    }
+
+    #[test]
+    fn initialize_milestone_verifier_instruction_spec_pinned() {
+        // AV-629: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-210 pure-logic milestone-verifier
+        // builder — one Pubkey param, the initializer-signer
+        // mapping and the Uninitialized-only / zero-verifier rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_milestone_verifier")
+            .expect("INSTRUCTIONS carries initialize_milestone_verifier");
+        assert_eq!(spec.method, "Escrow::with_milestone_verifier");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "verifier");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidMilestoneVerifier",
+            "MilestoneVerifierRequired",
+            "no indexer event",
+            "no post-funding installation",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_milestone_verifier",
+                "verifier",
+                "milestone_verifier"
+            )),
+            "PARAM_FIELD_MAP carries the verifier mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("initialize_milestone_verifier"),
+            [118, 165, 223, 214, 193, 177, 226, 192],
+            "sha256(\"global:initialize_milestone_verifier\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_milestone_verifier_checked_in_idl_carries_instruction() {
+        // AV-629: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the verifier arg (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_milestone_verifier\""),
+            "checked-in IDL carries initialize_milestone_verifier"
+        );
+        assert!(
+            idl.contains("[118, 165, 223, 214, 193, 177, 226, 192]"),
+            "checked-in IDL pins the AV-629 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "verifier", "type": "publicKey"}"#),
+            "checked-in IDL carries the verifier arg"
+        );
     }
 
     #[test]
@@ -102121,7 +102214,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 296, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 297, "no new IDL instruction");
     }
 
     #[test]
@@ -111661,11 +111754,14 @@ pub(crate) mod anchor_idl_tests {
         // value comes from the `initialize_deadman_switch` heir param
         // (Uninitialized only); this entry documents the rotation source.
         ("rotate_deadman_heir", "new_heir", "deadman_heir"),
+        // AV-629: the milestone-verifier opt-in writes the 32-byte
+        // `milestone_verifier` region in place (Uninitialized only).
+        ("initialize_milestone_verifier", "verifier", "milestone_verifier"),
         // AV-381: the rotation param rewrites the same field in place —
-        // the param source for `milestone_verifier`. The field's initial
-        // value comes from the `with_milestone_verifier` builder
-        // (Uninitialized only, a state-machine method — not an instruction
-        // param); this entry documents the rotation source.
+        // a second param source for `milestone_verifier`, like
+        // `rotate_deadman_heir`'s new_heir. The field's initial value
+        // comes from the `initialize_milestone_verifier` verifier param
+        // (Uninitialized only); this entry documents the rotation source.
         ("rotate_milestone_verifier", "new_verifier", "milestone_verifier"),
         // AV-628: the credential-gate opt-in writes the 32-byte
         // `credential_issuer` region in place (Uninitialized only).
@@ -147671,8 +147767,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            296,
-            "AV-628 adds one instruction"
+            297,
+            "AV-629 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
