@@ -13598,6 +13598,47 @@ impl IndexedEscrow {
         Ok(())
     }
 
+    /// Permissionless scheduled-auto-recovery crank (AV-627;
+    /// mirrors [`Escrow::try_auto_unpause`]). Any caller may fire
+    /// a due schedule: when the escrow is paused with an
+    /// `auto_unpause_at` schedule and `at >= auto_unpause_at`, the
+    /// pause lifts with no pause-authority signature, the schedule
+    /// is consumed, and exactly one `Unpaused` event is emitted
+    /// (`from == to ==` the current state, amounts zero, caller =
+    /// the cranker, `auto_unpause` flag set — the same event shape
+    /// as the authority [`IndexedEscrow::unpause`] path, told apart
+    /// by the AV-133 flag). Returns `true` when the recovery
+    /// fired. Keeper-friendly idempotent no-op otherwise: not
+    /// paused, paused with no schedule (a manual pause only
+    /// [`IndexedEscrow::unpause`] releases), or a schedule not yet
+    /// due all return `false`, change nothing and emit nothing —
+    /// so a keeper may crank on a timer without racing the lazy
+    /// consumption inside clock-bearing transitions (whichever
+    /// fires first consumes the schedule; the other sees the
+    /// no-op). `at` is the caller-supplied event timestamp
+    /// (on-chain: the clock sysvar, which is also the `now` the
+    /// schedule is judged against).
+    pub fn try_auto_unpause(&mut self, caller: [u8; 32], at: u64) -> bool {
+        let state = self.inner.state();
+        let fired = self.inner.try_auto_unpause(at);
+        if fired {
+            self.push_event(
+                EscrowEventKind::Unpaused,
+                state,
+                state,
+                EventAmounts::none(),
+                at,
+                None,
+                None,
+                None,
+                Some(caller),
+                Some(caller),
+            );
+            self.mark_last_event_auto_unpause();
+        }
+        fired
+    }
+
     /// Revise the scheduled auto-recovery timestamp (mirrors
     /// [`Escrow::amend_auto_unpause_at`], AV-287).
     ///

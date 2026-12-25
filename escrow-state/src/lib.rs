@@ -51421,6 +51421,24 @@ pub(crate) mod anchor_idl_tests {
                             current state)",
         },
         InstructionSpec {
+            // AV-627: permissionless scheduled-auto-recovery crank
+            // (the AV-133 pure-logic `try_auto_unpause` wired to
+            // the chain — until now a due schedule could only be
+            // consumed lazily by the next clock-bearing transition,
+            // so no keeper could lift an expired pause on its own
+            // or surface the Unpaused event at the recovery
+            // moment). IDL: discriminator =
+            // sha256("global:try_auto_unpause")[..8]
+            // = [231, 100, 186, 166, 49, 186, 23, 214] — the
+            // Anchor instruction discriminator for the
+            // try_auto_unpause handler (pinned by the
+            // discriminator test below).
+            name: "try_auto_unpause",
+            params: &[],
+            method: "Escrow::try_auto_unpause",
+            input_mapping: "no params; cranker <- accounts.cranker (signer) — permissionless: any signer may crank, no pause-authority signature and no party membership, because the caller authorizes nothing (the schedule the pause authority armed at pause time is the authorization, mirroring crank_expired); now <- clock sysvar on the Anchor layer (never an instruction param — read once, both for the schedule-due rule and the event timestamp); when the escrow is paused with a due schedule (now >= auto_unpause_at) the pause lifts and the schedule is consumed exactly once (paused clears, auto_unpause_at becomes None); otherwise the call is a keeper-friendly idempotent no-op success that writes nothing observable and emits nothing — not paused, a manual pause with no schedule (only the bound authority's unpause releases it), and a schedule not yet due all no-op, so a keeper may crank on a timer without racing the lazy consumption inside clock-bearing transitions (whichever fires first consumes the schedule, the other sees the no-op); pause / unpause authority semantics and the lazy-consumption paths are unchanged; emits the Unpaused indexer event only when the recovery fires (from == to == the current state, amounts zero, caller = the cranker, auto_unpause flag set — the same event shape as the authority unpause path, told apart by the AV-133 flag); no new event kind, no new error code, no layout change (paused and the 9-byte auto_unpause_at region are rewritten in place)",
+        },
+        InstructionSpec {
             // AV-47: rotate the emergency-pause authority by owner
             // governance.
             name: "rotate_pause_authority",
@@ -55963,6 +55981,9 @@ pub(crate) mod anchor_idl_tests {
             "Escrow::with_pause_authority",
             "Escrow::pause",
             "Escrow::unpause",
+            // AV-627: the permissionless scheduled-auto-recovery
+            // crank (AV-133 pure logic, program-wired here).
+            "Escrow::try_auto_unpause",
             "Escrow::rotate_pause_authority",
             "Escrow::rotate_taker",
             "Escrow::rotate_initializer",
@@ -64727,7 +64748,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 295, "AV-627 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64805,7 +64826,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 295, "AV-627 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64884,7 +64905,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 295, "AV-627 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64944,7 +64965,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 295, "AV-627 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64999,7 +65020,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 295, "AV-627 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65069,7 +65090,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 294, "AV-626 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 295, "AV-627 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77040,6 +77061,197 @@ pub(crate) mod anchor_idl_tests {
             Err(EscrowError::InvalidStateTransition)
         );
         assert_eq!(EscrowError::InvalidStateTransition.code(), 101);
+    }
+
+    #[test]
+    fn try_auto_unpause_instruction_spec_pinned() {
+        // AV-627: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-133 pure-logic scheduled
+        // auto-recovery — no params (now rides the clock sysvar),
+        // the permissionless cranker mapping and the no-op rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "try_auto_unpause")
+            .expect("INSTRUCTIONS carries try_auto_unpause");
+        assert_eq!(spec.method, "Escrow::try_auto_unpause");
+        assert!(spec.params.is_empty(), "the crank takes no params");
+        for phrase in [
+            "permissionless",
+            "clock sysvar",
+            "no-op",
+            "Unpaused",
+            "auto_unpause",
+            "manual pause",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("try_auto_unpause"),
+            [231, 100, 186, 166, 49, 186, 23, 214],
+            "sha256(\"global:try_auto_unpause\")[..8]"
+        );
+    }
+
+    #[test]
+    fn try_auto_unpause_checked_in_idl_carries_instruction() {
+        // AV-627: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and no args (the generator
+        // in idl_json.rs derives them from the INSTRUCTIONS table
+        // above).
+        let idl = std::fs::read_to_string(
+            "../programs/escrow-vault/idl/escrow_vault.json",
+        )
+        .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"try_auto_unpause\""),
+            "checked-in IDL carries try_auto_unpause"
+        );
+        assert!(
+            idl.contains("[231, 100, 186, 166, 49, 186, 23, 214]"),
+            "checked-in IDL pins the AV-627 discriminator"
+        );
+    }
+
+    fn auto_unpause_indexed_escrow(
+        schedule: Option<u64>,
+    ) -> crate::events::IndexedEscrow {
+        // AV-627: a funded escrow paused by its bound authority,
+        // with `schedule` armed (or a manual pause when `None`),
+        // built through the IndexedEscrow mirror so the program
+        // path is exercised end to end.
+        use crate::events::IndexedEscrow;
+        const PAUSER: [u8; 32] = [0xDD; 32];
+        const T0: u64 = 1_700_000_000;
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT)
+            .unwrap()
+            .with_pause_authority(PAUSER)
+            .unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        indexed.fund(ALICE, T0).unwrap();
+        indexed.pause(PAUSER, schedule, T0).unwrap();
+        assert!(indexed.inner().is_paused(), "starts paused");
+        assert_eq!(indexed.inner().auto_unpause_at(), schedule);
+        indexed
+    }
+
+    #[test]
+    fn try_auto_unpause_handler_fires_and_emits_unpaused() {
+        // AV-627: a due schedule fires for any cranker — a stranger
+        // here, holding no pause key and no party seat — clearing
+        // the pause, consuming the schedule exactly once and
+        // emitting one `Unpaused` (from == to == Funded, amounts
+        // zero, caller = the cranker, auto_unpause flag set: the
+        // authority-unpause shape told apart by the AV-133 flag).
+        use crate::events::EscrowEventKind;
+        const RECOVER_AT: u64 = 1_760_000_000;
+        let mut indexed = auto_unpause_indexed_escrow(Some(RECOVER_AT));
+        let before = indexed.event_count();
+        assert!(
+            indexed.try_auto_unpause(MALLORY, RECOVER_AT),
+            "due schedule fires at the recovery instant"
+        );
+        assert!(!indexed.inner().is_paused(), "pause lifted");
+        assert_eq!(
+            indexed.inner().auto_unpause_at(),
+            None,
+            "schedule consumed"
+        );
+        assert_eq!(indexed.inner().state(), EscrowState::Funded);
+        assert_eq!(indexed.event_count(), before + 1);
+        let ev = indexed.events().last().unwrap();
+        assert_eq!(ev.kind, EscrowEventKind::Unpaused);
+        assert_eq!((ev.from, ev.to), (EscrowState::Funded, EscrowState::Funded));
+        assert_eq!(ev.amounts.payout, 0);
+        assert_eq!(ev.amounts.fee, 0);
+        assert_eq!(ev.amounts.refund, 0);
+        assert_eq!(ev.at, RECOVER_AT);
+        assert_eq!(ev.caller, Some(MALLORY), "the cranker is recorded");
+        assert!(ev.auto_unpause, "the AV-133 auto-recovery flag is set");
+    }
+
+    #[test]
+    fn try_auto_unpause_not_yet_due_is_noop() {
+        // AV-627: before the recovery instant the crank succeeds
+        // as a no-op — still paused, schedule intact, no event —
+        // so a keeper may crank early on a timer.
+        const RECOVER_AT: u64 = 1_760_000_000;
+        let mut indexed = auto_unpause_indexed_escrow(Some(RECOVER_AT));
+        let before = indexed.event_count();
+        assert!(
+            !indexed.try_auto_unpause(MALLORY, RECOVER_AT - 1),
+            "not yet due does not fire"
+        );
+        assert!(indexed.inner().is_paused(), "still paused");
+        assert_eq!(
+            indexed.inner().auto_unpause_at(),
+            Some(RECOVER_AT),
+            "schedule intact"
+        );
+        assert_eq!(indexed.event_count(), before, "no-op emits nothing");
+    }
+
+    #[test]
+    fn try_auto_unpause_not_paused_is_noop() {
+        // AV-627: an unpaused escrow has nothing to recover — the
+        // crank is a no-op success emitting nothing, never the
+        // authority `unpause` path's InvalidStateTransition.
+        use crate::events::IndexedEscrow;
+        const NOW: u64 = 1_700_000_000;
+        let e = Escrow::initialize(ALICE, BOB, 1_000_000, EXPIRES_AT).unwrap();
+        let mut indexed = IndexedEscrow::wrap(VAULT, e);
+        indexed.fund(ALICE, NOW).unwrap();
+        assert!(!indexed.inner().is_paused(), "never paused");
+        let before = indexed.event_count();
+        assert!(
+            !indexed.try_auto_unpause(MALLORY, NOW),
+            "not paused does not fire"
+        );
+        assert!(!indexed.inner().is_paused());
+        assert_eq!(indexed.inner().auto_unpause_at(), None);
+        assert_eq!(indexed.event_count(), before, "no-op emits nothing");
+    }
+
+    #[test]
+    fn try_auto_unpause_manual_pause_is_noop() {
+        // AV-627: a manual pause (no schedule) never auto-recovers,
+        // however late the crank — only the bound authority's
+        // `unpause` releases it, so the crank cannot bypass the
+        // authority semantics.
+        const PAUSER: [u8; 32] = [0xDD; 32];
+        const NOW: u64 = 1_700_000_000;
+        let mut indexed = auto_unpause_indexed_escrow(None);
+        let before = indexed.event_count();
+        assert!(
+            !indexed.try_auto_unpause(MALLORY, NOW + 100_000_000),
+            "no schedule to fire"
+        );
+        assert!(indexed.inner().is_paused(), "still paused");
+        assert_eq!(indexed.inner().auto_unpause_at(), None);
+        assert_eq!(indexed.event_count(), before, "no-op emits nothing");
+        indexed.unpause(PAUSER, NOW).unwrap();
+        assert!(!indexed.inner().is_paused(), "authority unpause still works");
+    }
+
+    #[test]
+    fn try_auto_unpause_second_call_after_firing_is_noop() {
+        // AV-627: the schedule is consumed on fire, so a second
+        // crank — the keeper racing the lazy consumption, or a
+        // duplicate timer tick — is a no-op emitting nothing; the
+        // recovery fires exactly once.
+        const RECOVER_AT: u64 = 1_760_000_000;
+        let mut indexed = auto_unpause_indexed_escrow(Some(RECOVER_AT));
+        assert!(indexed.try_auto_unpause(MALLORY, RECOVER_AT));
+        let before = indexed.event_count();
+        assert!(
+            !indexed.try_auto_unpause(MALLORY, RECOVER_AT + 1),
+            "second crank does not re-fire"
+        );
+        assert!(!indexed.inner().is_paused());
+        assert_eq!(indexed.inner().auto_unpause_at(), None);
+        assert_eq!(indexed.event_count(), before, "second crank emits nothing");
     }
 
     #[test]
@@ -101817,7 +102029,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 294, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 295, "no new IDL instruction");
     }
 
     #[test]
@@ -147364,8 +147576,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            294,
-            "AV-626 adds one instruction"
+            295,
+            "AV-627 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

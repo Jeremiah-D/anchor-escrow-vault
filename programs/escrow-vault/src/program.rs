@@ -18466,6 +18466,57 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Permissionless scheduled-auto-recovery crank (AV-627;
+    /// mirrors `Escrow::try_auto_unpause` — the AV-133 pure-logic
+    /// recovery wired to the chain; until now a due schedule could
+    /// only be consumed lazily by the next clock-bearing
+    /// transition, so no keeper could lift an expired pause on
+    /// its own or surface the `Unpaused` event at the recovery
+    /// moment). ANY signer may crank — no pause-authority
+    /// signature, no party membership — because the caller
+    /// authorizes nothing: the schedule the pause authority armed
+    /// at `pause` time is the authorization, and `now` comes from
+    /// the clock sysvar, never an instruction param. When the
+    /// escrow is paused with a due schedule (`now >=
+    /// auto_unpause_at`) the pause lifts, the schedule is consumed
+    /// exactly once, and `Unpaused` is emitted (from == to == the
+    /// current state, mirroring `unpause`, with the cranker as the
+    /// event caller). Otherwise — not paused, a manual pause with
+    /// no schedule, or a schedule not yet due — the call succeeds
+    /// as an idempotent no-op that writes nothing observable and
+    /// emits nothing, so a keeper may crank on a timer without
+    /// racing the lazy consumption inside clock-bearing
+    /// transitions. `pause` / `unpause` authority semantics are
+    /// unchanged: a manual pause still needs the bound authority.
+    pub fn try_auto_unpause(ctx: Context<TryAutoUnpause>) -> Result<()> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let fired = escrow.try_auto_unpause(now);
+        if fired {
+            write_escrow(&mut ctx.accounts.vault, &escrow);
+            // Flips `vault.paused` back and consumes the 9-byte
+            // `auto_unpause_at` schedule in place in the real
+            // build — no realloc, no rent change.
+            emit_transition(
+                &ctx.accounts.vault,
+                escrow_state::EscrowEventKind::Unpaused,
+                state,
+                state,
+                0,
+                0,
+                0,
+                now,
+                None,
+                None,
+                None,
+                None,
+                Some(ctx.accounts.cranker.key()),
+            );
+        }
+        Ok(())
+    }
+
     /// Engage the program-level circuit breaker (AV-163; mirrors
     /// `ProgramCircuitBreaker::pause`). While engaged, every
     /// state-changing instruction except `unpause_program` and
@@ -27578,6 +27629,24 @@ pub struct Unpause<'info> {
     pub vault: Account<'info, Vault>,
     /// The bound pause authority (same rules as `Pause`).
     pub pause_authority: Signer<'info>,
+}
+
+/// AV-627: accounts for `try_auto_unpause` — the permissionless
+/// scheduled-auto-recovery crank. Any signer may crank (the armed
+/// schedule is the authorization, mirroring `CrankExpired`); the
+/// pause authority does not sign.
+#[derive(Accounts)]
+pub struct TryAutoUnpause<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// AV-627: ANY key may sign — no party-membership or
+    /// pause-authority check. The state machine fires only a due
+    /// schedule and no-ops otherwise; the cranker receives
+    /// nothing (anti-MEV).
+    pub cranker: Signer<'info>,
+    /// CHECK: Solana clock sysvar, read for the schedule-due
+    /// comparison and the event timestamp.
+    pub clock: AccountInfo<'info>,
 }
 
 // --- AV-163: program-level circuit breaker accounts ---

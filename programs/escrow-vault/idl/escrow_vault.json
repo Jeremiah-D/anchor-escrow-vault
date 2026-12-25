@@ -749,6 +749,12 @@
       "args": []
     },
     {
+      "name": "try_auto_unpause",
+      "discriminator": [231, 100, 186, 166, 49, 186, 23, 214],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "rotate_pause_authority",
       "discriminator": [30, 65, 235, 29, 171, 205, 28, 136],
       "accounts": [],
