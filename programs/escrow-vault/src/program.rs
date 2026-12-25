@@ -3664,6 +3664,64 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt into the amount-tiered attestor quorum (AV-630;
+    /// mirrors `Escrow::with_tiered_quorum`, the AV-178
+    /// pure-logic builder). The initializer binds the attestor
+    /// registry and the tier table while the escrow is
+    /// `Uninitialized` — the release condition is fixed before
+    /// any funds move, like `initialize_quorum`. The wrapped
+    /// base `QuorumPolicy` threshold is pinned to 1: the tier
+    /// table governs, selecting the weight-sum threshold by
+    /// release amount. A malformed attestor set or tier table
+    /// (empty, over `MAX_TIERS` = 4, non-strictly-increasing
+    /// ceilings, a top tier that is not open-ended (`u64::MAX`),
+    /// non-decreasing-threshold violations, or a threshold of
+    /// 0 / above the total registered weight) is
+    /// `InvalidQuorum` (code 104), validated before any write,
+    /// so a rejected table leaves the escrow untouched; a
+    /// plain quorum already attached is `InvalidQuorum` too
+    /// (mutually exclusive — one escrow, one release gate);
+    /// re-configuring a live escrow is
+    /// `InvalidStateTransition` (no post-funding installation —
+    /// `update_tiered_quorum` stays fail-closed on a
+    /// never-configured escrow). Until AV-630 the tiered quorum
+    /// could never be installed on chain, so
+    /// `update_tiered_quorum` and `disable_tiered_quorum` were
+    /// dead surface.
+    pub fn initialize_tiered_quorum(
+        ctx: Context<InitializeTieredQuorum>,
+        attestors: Vec<Pubkey>,
+        weights: Vec<u64>,
+        tiers: Vec<TierArg>,
+    ) -> Result<()> {
+        let keys: Vec<[u8; 32]> = attestors.iter().map(|k| k.to_bytes()).collect();
+        // Base threshold pinned to 1 — the tier table governs
+        // the required weight sum per release amount.
+        let base =
+            escrow_state::QuorumPolicy::new(&keys, &weights, 1).map_err(|e| escrow_error(e))?;
+        let state_tiers: Vec<escrow_state::Tier> = tiers
+            .iter()
+            .map(|t| escrow_state::Tier {
+                max_amount: t.max_amount,
+                threshold: t.threshold,
+            })
+            .collect();
+        let tiered =
+            escrow_state::TieredQuorum::new(base, &state_tiers).map_err(|e| escrow_error(e))?;
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_tiered_quorum(tiered)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the full
+        // tiered-quorum region (`escrow_state::TIERED_QUORUM_LEN`,
+        // 403 bytes, zeroed when None), so the table is written
+        // in place — no realloc needed in the real build. No
+        // indexer event: pre-fund configuration, like the other
+        // `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Record an attestation from a registered attestor (mirrors
     /// `Escrow::attest`). Idempotent; callers outside the registered set
     /// get `Unauthorized`.
@@ -25200,6 +25258,20 @@ pub struct InitializeQuorum<'info> {
     pub vault: Account<'info, Vault>,
     /// Only the initializer configures the quorum; the state machine
     /// rejects re-configuration once the escrow is funded.
+    pub initializer: Signer<'info>,
+}
+
+/// AV-630: accounts for `initialize_tiered_quorum` — the
+/// initializer binds the attestor registry and tier table while
+/// the escrow is `Uninitialized`. The attestors themselves do
+/// not sign.
+#[derive(Accounts)]
+pub struct InitializeTieredQuorum<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer configures the tiered quorum; the
+    /// state machine rejects re-configuration once the escrow
+    /// is funded.
     pub initializer: Signer<'info>,
 }
 

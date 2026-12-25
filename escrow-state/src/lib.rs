@@ -49894,6 +49894,35 @@ pub(crate) mod anchor_idl_tests {
                             indexer event only fires on a real set change)",
         },
         InstructionSpec {
+            // AV-630: the tiered-quorum initial binding — the
+            // program-level entry point for the AV-178 pure-logic
+            // builder (until now the tiered quorum could never be
+            // installed on chain, so update_tiered_quorum and
+            // disable_tiered_quorum were dead surface). IDL:
+            // discriminator =
+            // sha256("global:initialize_tiered_quorum")[..8] =
+            // [234, 51, 72, 91, 211, 98, 149, 213] — the Anchor
+            // instruction discriminator for the
+            // initialize_tiered_quorum handler (pinned by the
+            // discriminator test below).
+            name: "initialize_tiered_quorum",
+            params: &[
+                ("attestors", "Vec<Pubkey>", "instruction param"),
+                (
+                    "weights",
+                    "Vec<u64>",
+                    "instruction param; per-attestor vote weight, parallel to attestors",
+                ),
+                (
+                    "tiers",
+                    "Vec<TierArg>",
+                    "instruction param; the amount-tier table (1-4 tiers, each a (max_amount, threshold) pair)",
+                ),
+            ],
+            method: "QuorumPolicy::new + TieredQuorum::new + Escrow::with_tiered_quorum",
+            input_mapping: "attestors/weights/tiers <- params (Pubkey -> [u8; 32] conversion, Vec<TierArg> -> Vec<Tier> conversion, TierArg { max_amount, threshold } mirroring escrow_state::Tier); the wrapped base QuorumPolicy threshold is pinned to 1 by the handler — the tier table governs the required weight sum per release amount; authority <- accounts.initializer (signer), enforced by the Anchor account constraint, not the state machine — the initializer owns the release condition; the attestors themselves do not sign; Uninitialized only (InvalidStateTransition once funded — the tier table is fixed before any funds move; builder-style like initialize_quorum; no post-funding installation path, update_tiered_quorum stays fail-closed on a never-configured escrow); a plain quorum already attached is InvalidQuorum (code 104, mutually exclusive — one escrow, one release gate); a malformed attestor set or tier table (empty, over MAX_TIERS = 4, non-strictly-increasing ceilings, a top tier that is not open-ended (u64::MAX), non-decreasing-threshold violations, or a threshold of 0 / above the total registered weight) is InvalidQuorum (code 104), validated before any write so a rejected table leaves the escrow untouched; writes the 403-byte tiered_quorum region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once bound, every taker payout path checks the tier threshold for its release amount (QuorumNotReached otherwise); tier threshold and attest semantics are unchanged",
+        },
+        InstructionSpec {
             // AV-397: revise the tiered quorum table after funding
             // — the program-level entry point for the AV-280
             // pure-logic revision. IDL: discriminator =
@@ -55919,6 +55948,9 @@ pub(crate) mod anchor_idl_tests {
             "QuorumPolicy::new + Escrow::with_quorum",
             "Escrow::update_quorum",
             "Escrow::update_attestors",
+            // AV-630: the tiered-quorum initial binding (the
+            // AV-178 pure-logic builder wired to the chain).
+            "QuorumPolicy::new + TieredQuorum::new + Escrow::with_tiered_quorum",
             // AV-397: the program-level tiered-quorum table revision
             // (the AV-280 pure-logic revision wired to the chain).
             "Escrow::update_tiered_quorum",
@@ -56719,7 +56751,8 @@ pub(crate) mod anchor_idl_tests {
         // `crank_release_period_with_settlement_rate_oracle`
         // with no params at all, so it does not join this list;
         // AV-628 adds `initialize_credential_gate`;
-        // AV-629 adds `initialize_milestone_verifier`.)
+        // AV-629 adds `initialize_milestone_verifier`;
+        // AV-630 adds `initialize_tiered_quorum`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -56858,6 +56891,10 @@ pub(crate) mod anchor_idl_tests {
                 &"initialize_quorum",
                 &"update_quorum",
                 &"update_attestors",
+                // AV-630: the attestor registry + weights + tier
+                // table ride as instruction params; authority <-
+                // accounts.initializer (signer).
+                &"initialize_tiered_quorum",
                 // AV-397: the tier table rides as the instruction
                 // param (Vec<TierArg>); authority <- accounts.initializer
                 // + accounts.taker (BOTH signers, unconditional).
@@ -64805,7 +64842,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64883,7 +64920,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64962,7 +64999,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65022,7 +65059,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65077,7 +65114,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65147,7 +65184,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 297, "AV-629 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77309,6 +77346,84 @@ pub(crate) mod anchor_idl_tests {
         assert!(!indexed.inner().is_paused());
         assert_eq!(indexed.inner().auto_unpause_at(), None);
         assert_eq!(indexed.event_count(), before, "second crank emits nothing");
+    }
+
+    #[test]
+    fn initialize_tiered_quorum_instruction_spec_pinned() {
+        // AV-630: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-178 pure-logic tiered-quorum
+        // builder — three params, the initializer-signer mapping
+        // and the Uninitialized-only / mutual-exclusion /
+        // base-threshold-pin rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_tiered_quorum")
+            .expect("INSTRUCTIONS carries initialize_tiered_quorum");
+        assert_eq!(
+            spec.method,
+            "QuorumPolicy::new + TieredQuorum::new + Escrow::with_tiered_quorum"
+        );
+        assert_eq!(spec.params.len(), 3, "the opt-in takes three params");
+        assert_eq!(spec.params[0].0, "attestors");
+        assert_eq!(spec.params[0].1, "Vec<Pubkey>");
+        assert_eq!(spec.params[1].0, "weights");
+        assert_eq!(spec.params[1].1, "Vec<u64>");
+        assert_eq!(spec.params[2].0, "tiers");
+        assert_eq!(spec.params[2].1, "Vec<TierArg>");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "pinned to 1",
+            "mutually exclusive",
+            "InvalidQuorum",
+            "no indexer event",
+            "no post-funding installation",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        for param in ["attestors", "weights", "tiers"] {
+            assert!(
+                PARAM_FIELD_MAP.contains(&(
+                    "initialize_tiered_quorum",
+                    param,
+                    "tiered_quorum"
+                )),
+                "PARAM_FIELD_MAP carries the {param} mapping"
+            );
+        }
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("initialize_tiered_quorum"),
+            [234, 51, 72, 91, 211, 98, 149, 213],
+            "sha256(\"global:initialize_tiered_quorum\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_tiered_quorum_checked_in_idl_carries_instruction() {
+        // AV-630: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the three args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_tiered_quorum\""),
+            "checked-in IDL carries initialize_tiered_quorum"
+        );
+        assert!(
+            idl.contains("[234, 51, 72, 91, 211, 98, 149, 213]"),
+            "checked-in IDL pins the AV-630 discriminator"
+        );
+        for arg in [
+            r#"{"name": "attestors", "type": {"vec": "publicKey"}}"#,
+            r#"{"name": "weights", "type": {"vec": "u64"}}"#,
+            r#"{"name": "tiers", "type": {"vec": {"defined": "TierArg"}}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries {arg}");
+        }
     }
 
     #[test]
@@ -102214,7 +102329,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 297, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 298, "no new IDL instruction");
     }
 
     #[test]
@@ -111139,9 +111254,20 @@ pub(crate) mod anchor_idl_tests {
         // param.
         ("update_attestors", "attestors", "quorum.attestors"),
         ("update_attestors", "weights", "quorum.weights"),
-        // AV-397: the tier-table param rewrites the tiered-quorum
-        // region in place — the table's param source, like
-        // `update_quorum`'s threshold.
+        // AV-630: the tiered-quorum opt-in writes the attestor
+        // registry, weights and tier table into the 403-byte
+        // `tiered_quorum` region in place (Uninitialized only;
+        // the base threshold is handler-pinned to 1, not a
+        // param).
+        ("initialize_tiered_quorum", "attestors", "tiered_quorum"),
+        ("initialize_tiered_quorum", "weights", "tiered_quorum"),
+        ("initialize_tiered_quorum", "tiers", "tiered_quorum"),
+        // AV-397: the tier-table param rewrites the same region
+        // in place — a second param source for `tiered_quorum`,
+        // like `update_quorum`'s threshold. The field's initial
+        // value comes from the `initialize_tiered_quorum` params
+        // (Uninitialized only); this entry documents the
+        // revision source.
         ("update_tiered_quorum", "tiers", "tiered_quorum"),
         // AV-154: the single-slot key rotation writes the selected
         // element of the quorum's attestor array; the slot index is
@@ -147767,8 +147893,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            297,
-            "AV-629 adds one instruction"
+            298,
+            "AV-630 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

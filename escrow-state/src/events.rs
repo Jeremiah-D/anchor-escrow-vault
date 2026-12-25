@@ -1280,7 +1280,7 @@
 
 use crate::{
     Escrow, EscrowError, EscrowState, MilestonePlan, PriceFeed, QuorumPolicy, ReleaseLeg,
-    SlotClock, SplitConfig, Tier, VestingCurve, VestingSchedule,
+    SlotClock, SplitConfig, Tier, TieredQuorum, VestingCurve, VestingSchedule,
 };
 use crate::{AppealOutcome, BasketSettlement, OverrideValue, TemplatePreset};
 use crate::cpi::CpiError;
@@ -5650,6 +5650,14 @@ impl IndexedEscrow {
         // `Escrow` is `Copy`, so this rebinds rather than moving out of
         // `self`.
         self.inner = self.inner.with_quorum(policy)?;
+        Ok(self)
+    }
+
+    /// Attach an amount-tiered attestor quorum (mirrors
+    /// [`Escrow::with_tiered_quorum`], AV-178; the wrapper itself
+    /// is AV-630). Configuration: emits no event.
+    pub fn with_tiered_quorum(mut self, tiered: TieredQuorum) -> Result<Self, EscrowError> {
+        self.inner = self.inner.with_tiered_quorum(tiered)?;
         Ok(self)
     }
 

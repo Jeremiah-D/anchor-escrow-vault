@@ -311,6 +311,16 @@
       ]
     },
     {
+      "name": "initialize_tiered_quorum",
+      "discriminator": [234, 51, 72, 91, 211, 98, 149, 213],
+      "accounts": [],
+      "args": [
+        {"name": "attestors", "type": {"vec": "publicKey"}},
+        {"name": "weights", "type": {"vec": "u64"}},
+        {"name": "tiers", "type": {"vec": {"defined": "TierArg"}}}
+      ]
+    },
+    {
       "name": "update_tiered_quorum",
       "discriminator": [110, 223, 233, 25, 24, 239, 156, 13],
       "accounts": [],
