@@ -9563,8 +9563,11 @@ pub mod escrow_vault {
         ctx: Context<InitializeReleaseCooling>,
         cooling_secs: u64,
     ) -> Result<()> {
-        let mut escrow = read_escrow(&ctx.accounts.vault);
-        escrow
+        let escrow = read_escrow(&ctx.accounts.vault);
+        // AV-636: `with_release_cooling` is a `mut self -> Result<Self>`
+        // builder on a `Copy` type — bind its result, or the cooling
+        // window is silently dropped and the unmodified copy written.
+        let escrow = escrow
             .with_release_cooling(cooling_secs)
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
@@ -9675,8 +9678,9 @@ pub mod escrow_vault {
                 ))
             }
         };
-        let mut escrow = read_escrow(&ctx.accounts.vault);
-        escrow
+        let escrow = read_escrow(&ctx.accounts.vault);
+        // AV-636: bind the builder result (see initialize_release_cooling).
+        let escrow = escrow
             .with_price_gate(escrow_state::PriceGate {
                 direction,
                 target,
@@ -9714,8 +9718,9 @@ pub mod escrow_vault {
                 ))
             }
         };
-        let mut escrow = read_escrow(&ctx.accounts.vault);
-        escrow
+        let escrow = read_escrow(&ctx.accounts.vault);
+        // AV-636: bind the builder result (see initialize_release_cooling).
+        let escrow = escrow
             .with_twap_gate_and_staleness(
                 window_slots,
                 target,
@@ -19590,8 +19595,9 @@ pub mod escrow_vault {
         ctx: Context<InitializeExtension>,
         max_extension_secs: u64,
     ) -> Result<()> {
-        let mut escrow = read_escrow(&ctx.accounts.vault);
-        escrow
+        let escrow = read_escrow(&ctx.accounts.vault);
+        // AV-636: bind the builder result (see initialize_release_cooling).
+        let escrow = escrow
             .with_max_extension_secs(max_extension_secs)
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
@@ -22393,12 +22399,12 @@ pub mod escrow_vault {
         ctx: Context<InitializeRentSweepGrace>,
         grace_secs: u64,
     ) -> Result<()> {
-        let mut escrow = read_escrow(&ctx.accounts.vault);
-        escrow
-            .with_rent_sweep_grace_secs(
-                ctx.accounts.initializer.key().to_bytes(),
-                grace_secs,
-            )
+        let escrow = read_escrow(&ctx.accounts.vault);
+        // AV-636: bind the builder result (see initialize_release_cooling)
+        // and drop the stray initializer argument the builder never took
+        // (authority is the InitializeRentSweepGrace initializer Signer).
+        let escrow = escrow
+            .with_rent_sweep_grace_secs(grace_secs)
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
         Ok(())
