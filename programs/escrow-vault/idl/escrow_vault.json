@@ -2088,6 +2088,14 @@
       ]
     },
     {
+      "name": "initialize_settlement_mint",
+      "discriminator": [112, 172, 90, 224, 132, 114, 86, 175],
+      "accounts": [],
+      "args": [
+        {"name": "settle_mint", "type": "publicKey"}
+      ]
+    },
+    {
       "name": "amend_settlement_mint",
       "discriminator": [126, 142, 67, 196, 194, 88, 37, 79],
       "accounts": [],

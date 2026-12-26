@@ -9827,6 +9827,40 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt into the settlement mint (AV-631; mirrors
+    /// `Escrow::with_settlement_mint`, the AV-217 pure-logic
+    /// builder). The initializer binds the payout denomination
+    /// while the escrow is `Uninitialized` — the denomination is
+    /// fixed before any funds move, like the other
+    /// `initialize_*` opt-ins. A zero `settle_mint` key is
+    /// `InvalidMint` (code 112); re-configuring a live escrow is
+    /// `InvalidStateTransition` (no post-funding installation —
+    /// `amend_settlement_mint` stays fail-closed on a
+    /// never-bound escrow, `SettlementMintNotBound`, code 346);
+    /// a paused escrow fails fast (`Paused`). The settlement-mint
+    /// allowlist deliberately does not gate the binding (the
+    /// release-time gate stays the single enforcement point,
+    /// AV-276) and plain `release` is unaffected. Until AV-631
+    /// the mint could never be bound on chain, so
+    /// `release_with_settlement_rate` and
+    /// `amend_settlement_mint` were dead surface.
+    pub fn initialize_settlement_mint(
+        ctx: Context<InitializeSettlementMint>,
+        settle_mint: Pubkey,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_settlement_mint(settle_mint.to_bytes())
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 32-byte
+        // settlement-mint region (zeroed when no mint is bound),
+        // so the mint key is written in place — no realloc
+        // needed in the real build. No indexer event: pre-fund
+        // configuration, like the other `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Opt into the delivery-confirmation gate (AV-203; mirrors
     /// `Escrow::with_delivery_confirmation`). The initializer arms
     /// the gate while the escrow is `Uninitialized` — the payout
@@ -25307,6 +25341,19 @@ pub struct InitializeCredentialGate<'info> {
     #[account(mut)]
     pub vault: Account<'info, Vault>,
     /// Only the initializer opts into the credential gate; the
+    /// state machine rejects re-configuration once the escrow is
+    /// funded.
+    pub initializer: Signer<'info>,
+}
+
+/// AV-631: accounts for `initialize_settlement_mint` — the
+/// initializer binds the settlement mint key while the escrow
+/// is `Uninitialized`. The mint itself does not sign.
+#[derive(Accounts)]
+pub struct InitializeSettlementMint<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer opts into the settlement mint; the
     /// state machine rejects re-configuration once the escrow is
     /// funded.
     pub initializer: Signer<'info>,

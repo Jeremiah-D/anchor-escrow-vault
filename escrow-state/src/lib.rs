@@ -55116,6 +55116,27 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "new_capacity <- param; initializer <- accounts.initializer (signer) AND taker <- accounts.taker (signer) — both current parties must authorize (a stranger pair or one party alone is Unauthorized; the degenerate initializer == taker self-escrow authorizes with one key passed twice); a paused escrow fails fast (Paused, before the authority gate); Funded only (InvalidStateTransition otherwise — Uninitialized, Activated, terminal states and Disputed; the builder owns the initial capacity via with_event_capacity); only a ring that has not wrapped may amend — once the ring is full (event_count == event_capacity) the head has started advancing modulo the old capacity, so a new capacity would re-interpret the head modulo a different modulus and scramble the window, and the amendment is InvalidStateTransition (fail-closed, and the refusal precedes even the no-op check, so a re-affirmation on a wrapped ring is refused rather than silently succeeding); the new capacity reuses the with_event_capacity gate (1..=MAX_EVENT_HISTORY, otherwise InvalidEventCapacity, code 132) and must also cover every retained entry (new_capacity >= event_count, otherwise InvalidEventCapacity) leaving the original capacity untouched; on a delay-opted-in escrow the direct call is refused (GovernanceActionNotProposed, code 219 — the capacity moves only through the propose/execute protocol, GovernanceAction kind 7, with no new proposal variant); re-affirming the current capacity on a filling ring is a no-op (succeeds, writes nothing, emits no event, paralleling update_quorum); only the capacity changes — the slots, the head, the count and the total are untouched, so the retained entries survive verbatim, and the new capacity governs from the next record_history call (record_history and event_history both read the live capacity at every call, so a ring amended while filling keeps filling under the new bound and wraps modulo the new capacity once it fills); emits the EventCapacityAmended indexer event only on an actual change (from == to == the current state); `now` <- clock sysvar on the Anchor layer (never an instruction param — here only for the event timestamp, since the pure logic takes no now); the 1-byte event_capacity field is rewritten in place - no layout / rent change",
         },
         InstructionSpec {
+            // AV-631: the settlement-mint initial binding — the
+            // program-level entry point for the AV-217 pure-logic
+            // builder (until now the mint could never be bound on
+            // chain, so release_with_settlement_rate and
+            // amend_settlement_mint were dead surface). IDL:
+            // discriminator =
+            // sha256("global:initialize_settlement_mint")[..8] =
+            // [112, 172, 90, 224, 132, 114, 86, 175] — the Anchor
+            // instruction discriminator for the
+            // initialize_settlement_mint handler (pinned by the
+            // discriminator test below).
+            name: "initialize_settlement_mint",
+            params: &[(
+                "settle_mint",
+                "Pubkey",
+                "instruction param; the settlement mint key — must be non-zero (InvalidMint, code 112, otherwise)",
+            )],
+            method: "Escrow::with_settlement_mint",
+            input_mapping: "settle_mint <- param (Pubkey -> [u8; 32] conversion); authority <- accounts.initializer (signer) — the initializer owns the payout denomination; the mint itself does not sign; Uninitialized only (InvalidStateTransition once funded — the denomination is fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation path, amend_settlement_mint stays fail-closed on a never-bound escrow with SettlementMintNotBound, code 346); the zero address is InvalidMint (code 112); a paused escrow fails fast (Paused); the settlement-mint allowlist does not gate the binding (the release-time gate stays the single enforcement point, AV-276) and plain release is unaffected; writes the 32-byte settlement_mint region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once bound, release_with_settlement_rate settles in this mint at a dual-signed rate and amend_settlement_mint can revise it under dual-signature governance; settlement-rate and allowlist semantics are unchanged",
+        },
+        InstructionSpec {
             // AV-480: revise the bound settlement mint after
             // funding — the program-level entry point for the
             // AV-317 pure-logic revision. IDL:
@@ -56562,6 +56583,9 @@ pub(crate) mod anchor_idl_tests {
             // capacity revision (the AV-282 pure-logic
             // revision wired to the chain).
             "Escrow::amend_event_capacity",
+            // AV-631: the settlement-mint initial binding
+            // (the AV-217 pure-logic builder wired to the chain).
+            "Escrow::with_settlement_mint",
             // AV-480: the program-level settlement-mint
             // revision (the AV-317 pure-logic
             // revision wired to the chain).
@@ -56752,7 +56776,8 @@ pub(crate) mod anchor_idl_tests {
         // with no params at all, so it does not join this list;
         // AV-628 adds `initialize_credential_gate`;
         // AV-629 adds `initialize_milestone_verifier`;
-        // AV-630 adds `initialize_tiered_quorum`.)
+        // AV-630 adds `initialize_tiered_quorum`;
+        // AV-631 adds `initialize_settlement_mint`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57625,6 +57650,9 @@ pub(crate) mod anchor_idl_tests {
                 // re-affirming the current capacity on a
                 // filling ring is a no-op.
                 &"amend_event_capacity",
+                // AV-631: the settlement mint key (Pubkey) — the
+                // initial denomination binding.
+                &"initialize_settlement_mint",
                 // AV-480: the settlement-mint revision carries the
                 // replacement mint (Pubkey) — the mint alone; the
                 // new mint governs from the next
@@ -64842,7 +64870,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64920,7 +64948,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64999,7 +65027,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65059,7 +65087,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65114,7 +65142,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65184,7 +65212,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 298, "AV-630 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77346,6 +77374,70 @@ pub(crate) mod anchor_idl_tests {
         assert!(!indexed.inner().is_paused());
         assert_eq!(indexed.inner().auto_unpause_at(), None);
         assert_eq!(indexed.event_count(), before, "second crank emits nothing");
+    }
+
+    #[test]
+    fn initialize_settlement_mint_instruction_spec_pinned() {
+        // AV-631: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-217 pure-logic settlement-mint
+        // builder — one Pubkey param, the initializer-signer
+        // mapping and the Uninitialized-only / zero-mint rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_settlement_mint")
+            .expect("INSTRUCTIONS carries initialize_settlement_mint");
+        assert_eq!(spec.method, "Escrow::with_settlement_mint");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "settle_mint");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidMint",
+            "SettlementMintNotBound",
+            "no indexer event",
+            "no post-funding installation",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_settlement_mint",
+                "settle_mint",
+                "settlement_mint"
+            )),
+            "PARAM_FIELD_MAP carries the settle_mint mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("initialize_settlement_mint"),
+            [112, 172, 90, 224, 132, 114, 86, 175],
+            "sha256(\"global:initialize_settlement_mint\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_settlement_mint_checked_in_idl_carries_instruction() {
+        // AV-631: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the settle_mint arg
+        // (the generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_settlement_mint\""),
+            "checked-in IDL carries initialize_settlement_mint"
+        );
+        assert!(
+            idl.contains("[112, 172, 90, 224, 132, 114, 86, 175]"),
+            "checked-in IDL pins the AV-631 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "settle_mint", "type": "publicKey"}"#),
+            "checked-in IDL carries the settle_mint arg"
+        );
     }
 
     #[test]
@@ -102329,7 +102421,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 298, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 299, "no new IDL instruction");
     }
 
     #[test]
@@ -112848,13 +112940,20 @@ pub(crate) mod anchor_idl_tests {
             "new_capacity",
             "event_capacity",
         ),
+        // AV-631: the settlement-mint opt-in writes the 32-byte
+        // `settlement_mint` region in place (Uninitialized only).
+        (
+            "initialize_settlement_mint",
+            "settle_mint",
+            "settlement_mint",
+        ),
         // AV-480: the post-funding settlement-mint revision
         // rewrites the 32-byte `settlement_mint` tail field in
-        // place — the first param source for the field. The
-        // mint's *initial* value comes from the
-        // `with_settlement_mint` builder (a state-machine method,
-        // not an instruction param, so it cannot appear in the
-        // param table); the param entry documents the revision
+        // place — a second param source for `settlement_mint`,
+        // like `rotate_milestone_verifier`'s new_verifier. The
+        // field's initial value comes from the
+        // `initialize_settlement_mint` settle_mint param
+        // (Uninitialized only); this entry documents the revision
         // source. Only the mint moves — the funded mint, the
         // allowlist, any settled release already made, and the
         // funded-unit counters are untouched, so the next
@@ -147893,8 +147992,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            298,
-            "AV-630 adds one instruction"
+            299,
+            "AV-631 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
