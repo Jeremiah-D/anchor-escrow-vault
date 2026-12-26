@@ -55049,6 +55049,28 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "caller <- accounts.caller (signer) — either the initializer or the taker alone may revise (the operator being revised does not sign, so a compromised operator cannot block its own bound being tightened, the rotate_arbiter reasoning); new_cap <- param (u64); Uninitialized / Funded only (InvalidStateTransition otherwise — terminal states and Disputed); only an escrow with a live grant may revise (InvalidDelegation, code 160, when there is no grant to revise); the new cap must be 0 (uncapped, the AV-208 storage meaning) or at least the live spent — a cap below the volume already settled is InvalidDelegation (code 160, the fail-closed gate) leaving the original cap untouched, so a revision can never retroactively breach the grant; revising to the current cap is an idempotent no-op (succeeds, writes nothing, emits no event, paralleling rotate_arbiter); a paused escrow fails fast (Paused); no delay path covers this method — GovernanceAction has no AmendDelegationSpendCap variant, so the direct call is the only entry point and stays open on a delay-opted-in escrow (the AV-471 AmendTwapGate precedent); emits no event (the revision is an in-place cap rewrite of the same grant slot, like renew_delegation); only delegation.spend_cap changes — operator, scopes, spent and the expiry window are untouched, and spent is never cleared, so the cap keeps binding the grant's cumulative volume; the operator paths read the live cap on every release (record_operator_release checks new_spent > cap), so tightening binds the next release at once while loosening frees it at once, with no settled release ever re-judged; no clock/sysvar input to the method; the spend_cap field is rewritten in place — no layout / rent change",
         },
         InstructionSpec {
+            // AV-633: the milestone due-date table initial
+            // installation — the program-level entry point for the
+            // AV-206 pure-logic builder (the standalone pre-fund
+            // opt-in that completes the on-chain milestone setup:
+            // `initialize_milestones` installs the tranche plan,
+            // this attaches its deadline table, then `fund`).
+            // IDL: discriminator =
+            // sha256("global:initialize_milestone_due_dates")[..8]
+            // = [157, 47, 125, 214, 125, 85, 219, 239] — the Anchor
+            // instruction discriminator for the
+            // initialize_milestone_due_dates handler (pinned by
+            // the discriminator test below).
+            name: "initialize_milestone_due_dates",
+            params: &[(
+                "due_at",
+                "Vec<u64>",
+                "instruction param; the per-tranche deadline table in release order — must have exactly the plan's tranche count, be strictly increasing, and carry no zero deadline (0 is the never-attached sentinel); no plan attached, a length mismatch, a non-increasing table, or a zero deadline is InvalidMilestones (code 110)",
+            )],
+            method: "Escrow::with_milestone_due_dates",
+            input_mapping: "due_at <- param (Vec<u64>); authority <- accounts.initializer (signer) — the initializer owns the settlement calendar; Uninitialized only (InvalidStateTransition once funded — the deadline table is fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation path, amend_milestone_due_dates and amend_milestone_late_penalty_bps stay fail-closed on a table-less escrow with InvalidMilestones, code 110 — amendment never creates a table mid-flight); call order initialize_milestones -> initialize_milestone_due_dates -> fund (the plan must already be attached: no plan, a table length differing from the tranche count, a non-increasing table, or a zero deadline is InvalidMilestones, code 110, leaving the table unwritten); a paused escrow fails fast (Paused); re-installing while still Uninitialized overwrites the table (the builder's semantics, unchanged); only milestone_due_dates changes — the tranche amounts and the late-penalty rate are untouched, so late penalties price against the installed table from the first release_milestone; writes the 8-slot milestone_due_dates table in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once installed and funded, amend_milestone_due_dates can move the table under dual-signature governance and amend_milestone_late_penalty_bps can reprice the penalty rate; late-penalty pricing semantics are unchanged",
+        },
+        InstructionSpec {
             // AV-494: revise the milestone deadline table after
             // funding — the program-level entry point for the
             // AV-231 pure-logic revision. IDL: discriminator =
@@ -56592,6 +56614,10 @@ pub(crate) mod anchor_idl_tests {
             // revision (the AV-295 pure-logic
             // revision wired to the chain).
             "Escrow::amend_delegation_spend_cap",
+            // AV-633: the milestone due-date table initial
+            // installation (the AV-206 pure-logic builder wired
+            // to the chain).
+            "Escrow::with_milestone_due_dates",
             // AV-494: the program-level milestone-due-date-table
             // revision (the AV-231 pure-logic
             // revision wired to the chain).
@@ -56808,7 +56834,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-629 adds `initialize_milestone_verifier`;
         // AV-630 adds `initialize_tiered_quorum`;
         // AV-631 adds `initialize_settlement_mint`;
-        // AV-632 adds `initialize_keeper_bounty`.)
+        // AV-632 adds `initialize_keeper_bounty`;
+        // AV-633 adds `initialize_milestone_due_dates`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57640,6 +57667,12 @@ pub(crate) mod anchor_idl_tests {
                 // settled is never re-judged; re-affirming the
                 // current cap is a no-op.
                 &"amend_delegation_spend_cap",
+                // AV-633: the due-date initial installation
+                // carries the deadline table (Vec<u64>) — the
+                // table alone; installed after
+                // `initialize_milestones` and before `fund`, it is
+                // what unblocks the AV-494 revision below.
+                &"initialize_milestone_due_dates",
                 // AV-494: the due-date revision carries the
                 // replacement table (Vec<u64>) — the table alone;
                 // only unsettled tranches move, so the next
@@ -64904,7 +64937,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64982,7 +65015,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65061,7 +65094,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65121,7 +65154,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65176,7 +65209,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65246,7 +65279,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77411,6 +77444,72 @@ pub(crate) mod anchor_idl_tests {
     }
 
     #[test]
+    #[test]
+    fn initialize_milestone_due_dates_instruction_spec_pinned() {
+        // AV-633: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-206 pure-logic due-date builder —
+        // one Vec<u64> param, the initializer-signer mapping and
+        // the Uninitialized-only / plan-first rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_milestone_due_dates")
+            .expect("INSTRUCTIONS carries initialize_milestone_due_dates");
+        assert_eq!(spec.method, "Escrow::with_milestone_due_dates");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "due_at");
+        assert_eq!(spec.params[0].1, "Vec<u64>");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidMilestones",
+            "no indexer event",
+            "no post-funding installation",
+            "initialize_milestones -> initialize_milestone_due_dates -> fund",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_milestone_due_dates",
+                "due_at",
+                "milestone_due_dates"
+            )),
+            "PARAM_FIELD_MAP carries the due_at mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "initialize_milestone_due_dates"
+            ),
+            [157, 47, 125, 214, 125, 85, 219, 239],
+            "sha256(\"global:initialize_milestone_due_dates\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_milestone_due_dates_checked_in_idl_carries_instruction() {
+        // AV-633: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the Vec<u64> arg (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_milestone_due_dates\""),
+            "checked-in IDL carries initialize_milestone_due_dates"
+        );
+        assert!(
+            idl.contains("[157, 47, 125, 214, 125, 85, 219, 239]"),
+            "checked-in IDL pins the AV-633 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "due_at", "type": {"vec": "u64"}}"#),
+            "checked-in IDL carries the due_at arg"
+        );
+    }
+
     fn initialize_keeper_bounty_instruction_spec_pinned() {
         // AV-632: the INSTRUCTIONS table carries the program-level
         // entry point for the AV-124 pure-logic keeper-bounty
@@ -102533,7 +102632,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 300, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 301, "no new IDL instruction");
     }
 
     #[test]
@@ -112356,6 +112455,19 @@ pub(crate) mod anchor_idl_tests {
             "amend_milestone_claim_deadline",
             "deadline_secs",
             "milestone_claim_deadlines",
+        ),
+        // AV-633: the milestone due-date table initial
+        // installation writes the resident `milestone_due_dates`
+        // table in place — the standalone pre-fund opt-in source
+        // for the table (installed after `initialize_milestones`,
+        // before `fund`). Only the table is written — the tranche
+        // amounts and the late-penalty rate are untouched, and a
+        // plan-less escrow or a malformed table is refused
+        // (InvalidMilestones, code 110) leaving it unwritten.
+        (
+            "initialize_milestone_due_dates",
+            "due_at",
+            "milestone_due_dates",
         ),
         // AV-494: the post-funding milestone-deadline-table
         // revision rewrites the resident `milestone_due_dates`
@@ -148120,8 +148232,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            300,
-            "AV-632 adds one instruction"
+            301,
+            "AV-633 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

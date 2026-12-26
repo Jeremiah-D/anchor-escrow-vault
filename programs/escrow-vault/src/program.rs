@@ -17597,6 +17597,46 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Install the milestone due-date table before funding
+    /// (AV-633; mirrors `Escrow::with_milestone_due_dates`, the
+    /// AV-206 pure-logic builder). The initializer attaches the
+    /// per-tranche deadline table while the escrow is
+    /// `Uninitialized` — the standalone opt-in that completes the
+    /// on-chain milestone setup: `initialize_milestones` installs
+    /// the tranche plan, but until now no instruction could attach
+    /// the due-date table, so `amend_milestone_due_dates` and
+    /// `amend_milestone_late_penalty_bps` stayed fail-closed
+    /// (`InvalidMilestones`, code 110 — amendment never creates a
+    /// table mid-flight) for every on-chain escrow. Call order:
+    /// `initialize_milestones` -> `initialize_milestone_due_dates`
+    /// -> `fund`. No plan attached, a table whose length differs
+    /// from the plan's tranche count, a non-increasing table, or
+    /// a zero deadline is `InvalidMilestones` (code 110), leaving
+    /// the table unwritten. Re-configuring a live escrow is
+    /// `InvalidStateTransition` (no post-funding installation — a
+    /// settlement calendar the taker never funded under is never
+    /// added mid-deal); re-installing while still `Uninitialized`
+    /// overwrites the table (the builder's semantics, unchanged).
+    /// A paused escrow fails fast (`Paused`). Installing writes
+    /// the deadline table only — tranche amounts and the
+    /// late-penalty rate are untouched.
+    pub fn initialize_milestone_due_dates(
+        ctx: Context<InitializeMilestoneDueDates>,
+        due_at: Vec<u64>,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_milestone_due_dates(&due_at)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 8-slot
+        // milestone_due_dates table (zeroed when unconfigured), so
+        // the table is written in place — no realloc needed in the
+        // real build. No indexer event: pre-fund configuration,
+        // like the other `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Revise the milestone deadline table after funding (AV-494;
     /// mirrors `Escrow::amend_milestone_due_dates`, the AV-231
     /// pure-logic revision). Unconditional dual-signature governance:
@@ -29049,6 +29089,21 @@ pub struct AmendDelegationSpendCap<'info> {
     /// machine enforces the party-only rule); a stranger — or the
     /// operator themselves — is `Unauthorized`.
     pub caller: Signer<'info>,
+}
+
+/// AV-633: accounts for `initialize_milestone_due_dates` — the
+/// initializer installs the milestone due-date table while the
+/// escrow is `Uninitialized` (after `initialize_milestones`,
+/// before `fund`). The deadline table rides as an instruction
+/// param, not an account.
+#[derive(Accounts)]
+pub struct InitializeMilestoneDueDates<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer installs the due-date table; the state
+    /// machine rejects installation once the escrow is funded and
+    /// refuses a table with no milestone plan behind it.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-494: accounts for `amend_milestone_due_dates` — the

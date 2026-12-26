@@ -2057,6 +2057,14 @@
       ]
     },
     {
+      "name": "initialize_milestone_due_dates",
+      "discriminator": [157, 47, 125, 214, 125, 85, 219, 239],
+      "accounts": [],
+      "args": [
+        {"name": "due_at", "type": {"vec": "u64"}}
+      ]
+    },
+    {
       "name": "amend_milestone_due_dates",
       "discriminator": [203, 126, 234, 218, 113, 51, 111, 23],
       "accounts": [],
