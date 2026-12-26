@@ -54153,6 +54153,29 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "bps <- param; initializer <- accounts.initializer (signer) AND taker <- accounts.taker (signer) — both current parties must authorize (a stranger pair or one party alone is Unauthorized; the degenerate initializer == taker self-escrow authorizes with one key passed twice); a paused escrow fails fast (Paused, before the authority gate); Funded only (InvalidStateTransition otherwise — Uninitialized, Activated, terminal states and Disputed; the builder owns the initial rate terms); no delay path covers this method — GovernanceAction has no AmendLateDeliveryPenaltyBps variant, so the direct call is the only entry point and no delayed handler is staged; bps > 10_000 is InvalidPenalty (code 117, the AV-206 validator); 0 is a legal value meaning no late penalty from here on; re-affirming the current rate is a no-op (succeeds, writes nothing, emits no event); only late_delivery_penalty_bps changes — delivery_deadline_at and delivery_late are untouched, so a delivery already confirmed keeps its first-won stamp and amounts already released are never restated, while a late-stamped but not-yet-released delivery reprices at the amended rate (late_delivery_penalty reads the live field at settlement time, and release and release_milestone share that helper); emits the LateDeliveryPenaltyAmended indexer event only on an actual change (from == to == the current state); the late_delivery_penalty_bps tail field is rewritten in place - no layout / rent change",
         },
         InstructionSpec {
+            // AV-635: the milestone late-penalty rate's initial
+            // installation — the program-level entry point for the
+            // AV-206 pure-logic builder (the standalone pre-fund
+            // opt-in that completes the on-chain milestone setup:
+            // `initialize_milestones` installs the tranche plan,
+            // AV-633 attaches its due-date table, this fixes the
+            // lateness price priced against that table, then
+            // `fund`). IDL: discriminator =
+            // sha256("global:initialize_milestone_late_penalty_bps")[..8]
+            // = [202, 170, 149, 0, 46, 217, 31, 109] — the Anchor
+            // instruction discriminator for the
+            // initialize_milestone_late_penalty_bps handler (pinned
+            // by the discriminator test below).
+            name: "initialize_milestone_late_penalty_bps",
+            params: &[(
+                "bps",
+                "u16",
+                "instruction param; the milestone late-penalty rate in basis points — 0 is legal (no milestone late penalty, the builder's zero semantics); above 10_000 bps is rejected (InvalidPenalty, code 117)",
+            )],
+            method: "Escrow::with_late_penalty_bps",
+            input_mapping: "bps <- param (u16); authority <- accounts.initializer (signer) — the initializer owns the lateness price; Uninitialized only (InvalidStateTransition once funded — the rate is fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation path, amend_milestone_late_penalty_bps stays Funded-only dual-signature governance, fail-closed on a table-less escrow, and never creates the initial set); call order initialize_milestones -> initialize_milestone_due_dates -> initialize_milestone_late_penalty_bps -> fund (the rate and the due-date table are independent builders — neither implies the other, so installing the rate alone prices nothing until a table exists, and a table alone prices nothing until a rate exists; the builder itself requires no plan or table); bps > 10_000 is InvalidPenalty (code 117, the AV-206 validator), leaving the rate unwritten; 0 is a legal value meaning no milestone late penalty; a paused escrow fails fast (Paused); re-installing while still Uninitialized overwrites the rate, last-wins (the builder's semantics, unchanged); only milestone_late_penalty_bps changes — the milestone_due_dates table and penalty_paid are untouched, so an overdue release_milestone deducts late_penalty_for(gross, due_at, now, rate) from the first late tranche; writes the u16 milestone_late_penalty_bps region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once installed with a table and funded, amend_milestone_late_penalty_bps can reprice the rate under dual-signature governance; late-penalty pricing semantics are unchanged",
+        },
+        InstructionSpec {
             // AV-445: revise the milestone late-penalty rate after
             // funding — the program-level entry point for the AV-269
             // pure-logic revision. IDL: discriminator =
@@ -56474,6 +56497,10 @@ pub(crate) mod anchor_idl_tests {
             // revision (the AV-245 pure-logic revision wired to the
             // chain).
             "Escrow::amend_late_delivery_penalty_bps",
+            // AV-635: the milestone late-penalty rate's initial
+            // installation (the AV-206 pure-logic builder wired to
+            // the chain).
+            "Escrow::with_late_penalty_bps",
             // AV-445: the program-level milestone late-penalty-rate
             // revision (the AV-269 pure-logic revision wired to the
             // chain).
@@ -56869,7 +56896,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-631 adds `initialize_settlement_mint`;
         // AV-632 adds `initialize_keeper_bounty`;
         // AV-633 adds `initialize_milestone_due_dates`;
-        // AV-634 adds `initialize_milestone_claim_deadline`.)
+        // AV-634 adds `initialize_milestone_claim_deadline`;
+        // AV-635 adds `initialize_milestone_late_penalty_bps`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57334,6 +57362,17 @@ pub(crate) mod anchor_idl_tests {
                 // legal (no late penalty from here on), above 10_000
                 // is rejected (InvalidPenalty, code 117).
                 &"amend_late_delivery_penalty_bps",
+                // AV-635: the milestone late-penalty rate's initial
+                // installation carries the rate (u16) — installed
+                // after `initialize_milestones` and
+                // `initialize_milestone_due_dates`, before `fund`,
+                // it is what fixes the lateness price the AV-445
+                // revision below later moves; 0 is legal (no
+                // milestone late penalty), above 10_000 is rejected
+                // (InvalidPenalty, code 117), and the rate and the
+                // due-date table are independent builders — neither
+                // implies the other.
+                &"initialize_milestone_late_penalty_bps",
                 // AV-445: the milestone penalty-rate-revision value
                 // (u16) — the new milestone late-penalty rate in basis
                 // points; 0 is legal (no milestone late penalty from
@@ -64980,7 +65019,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65058,7 +65097,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65137,7 +65176,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65197,7 +65236,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65252,7 +65291,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65322,7 +65361,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77484,6 +77523,74 @@ pub(crate) mod anchor_idl_tests {
         assert!(!indexed.inner().is_paused());
         assert_eq!(indexed.inner().auto_unpause_at(), None);
         assert_eq!(indexed.event_count(), before, "second crank emits nothing");
+    }
+
+    #[test]
+    fn initialize_milestone_late_penalty_bps_instruction_spec_pinned() {
+        // AV-635: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-206 pure-logic late-penalty-rate
+        // builder — the single bps param, the initializer-signer
+        // mapping and the Uninitialized-only / independent-builder
+        // rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_milestone_late_penalty_bps")
+            .expect("INSTRUCTIONS carries initialize_milestone_late_penalty_bps");
+        assert_eq!(spec.method, "Escrow::with_late_penalty_bps");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "bps");
+        assert_eq!(spec.params[0].1, "u16");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidPenalty",
+            "no indexer event",
+            "no post-funding installation",
+            "initialize_milestones -> initialize_milestone_due_dates -> initialize_milestone_late_penalty_bps -> fund",
+            "independent builders",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_milestone_late_penalty_bps",
+                "bps",
+                "milestone_late_penalty_bps"
+            )),
+            "PARAM_FIELD_MAP carries the bps mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "initialize_milestone_late_penalty_bps"
+            ),
+            [202, 170, 149, 0, 46, 217, 31, 109],
+            "sha256(\"global:initialize_milestone_late_penalty_bps\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_milestone_late_penalty_bps_checked_in_idl_carries_instruction() {
+        // AV-635: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the bps arg (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_milestone_late_penalty_bps\""),
+            "checked-in IDL carries initialize_milestone_late_penalty_bps"
+        );
+        assert!(
+            idl.contains("[202, 170, 149, 0, 46, 217, 31, 109]"),
+            "checked-in IDL pins the AV-635 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "bps", "type": "u16"}"#),
+            "checked-in IDL carries the bps arg"
+        );
     }
 
     #[test]
@@ -102755,7 +102862,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 302, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 303, "no new IDL instruction");
     }
 
     #[test]
@@ -112441,6 +112548,23 @@ pub(crate) mod anchor_idl_tests {
             "amend_late_delivery_penalty_bps",
             "bps",
             "late_delivery_penalty_bps",
+        ),
+        // AV-635: the milestone late-penalty rate's initial
+        // installation writes the resident
+        // `milestone_late_penalty_bps` u16 region in place — the
+        // standalone pre-fund opt-in source for the rate
+        // (installed after `initialize_milestones` and
+        // `initialize_milestone_due_dates`, before `fund`). Only
+        // the rate is written — the due-date table and
+        // `penalty_paid` are untouched, the rate and the table are
+        // independent builders (neither implies the other), and a
+        // rate above 10_000 bps is refused (InvalidPenalty, code
+        // 117) leaving it unwritten; 0 is legal (no milestone late
+        // penalty).
+        (
+            "initialize_milestone_late_penalty_bps",
+            "bps",
+            "milestone_late_penalty_bps",
         ),
         // AV-445: the post-funding milestone penalty-rate revision
         // rewrites the same tail field in place — a second param
@@ -148376,8 +148500,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            302,
-            "AV-634 adds one instruction"
+            303,
+            "AV-635 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
@@ -196427,8 +196551,8 @@ mod amend_milestone_late_penalty_bps_tests {
     #[test]
     fn amend_indexed_emits_event_noop_and_failed_emit_nothing() {
         use crate::events::IndexedEscrow;
-        // No `with_late_penalty_bps` forward exists on
-        // `IndexedEscrow`, so this indexed escrow starts at the
+        // This indexed escrow does not call the AV-635
+        // `with_late_penalty_bps` forward, so it starts at the
         // default rate 0 with a deadline table attached — the
         // table gate, not the rate, is what qualifies it.
         let mut e = IndexedEscrow::initialize(ALICE, BOB, AMOUNT, EXPIRES_AT, [0xE0; 32], NOW)

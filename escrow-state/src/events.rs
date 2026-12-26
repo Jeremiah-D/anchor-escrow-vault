@@ -5855,6 +5855,14 @@ impl IndexedEscrow {
         Ok(self)
     }
 
+    /// Opt in to the milestone late-penalty rate (mirrors
+    /// [`Escrow::with_late_penalty_bps`], AV-206).
+    /// Configuration: emits no event.
+    pub fn with_late_penalty_bps(mut self, bps: u16) -> Result<Self, EscrowError> {
+        self.inner = self.inner.with_late_penalty_bps(bps)?;
+        Ok(self)
+    }
+
     /// Opt in to multi-taker share claiming (mirrors
     /// [`Escrow::with_claimants`](crate::Escrow::with_claimants),
     /// AV-149). Configuration: emits no event.

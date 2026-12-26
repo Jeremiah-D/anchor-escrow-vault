@@ -14620,6 +14620,56 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Install the milestone late-penalty rate before funding
+    /// (AV-635; mirrors `Escrow::with_late_penalty_bps`, the AV-206
+    /// pure-logic builder). The initializer fixes the lateness
+    /// price while the escrow is `Uninitialized` — the standalone
+    /// opt-in that completes the on-chain milestone setup:
+    /// `initialize_milestones` installs the tranche plan and
+    /// AV-633 attaches its due-date table, but until now no
+    /// instruction could attach the rate priced against that
+    /// table, so the rate could only be revised after funding
+    /// under dual-signature governance
+    /// (`amend_milestone_late_penalty_bps` is `Funded`-only,
+    /// fail-closed on a table-less escrow, and its doc says the
+    /// builder owns the initial set) — the taker funded with the
+    /// default rate 0 fixed. Call order: `initialize_milestones`
+    /// -> `initialize_milestone_due_dates` ->
+    /// `initialize_milestone_late_penalty_bps` -> `fund`; the rate
+    /// and the due-date table are independent builders, neither
+    /// implies the other (a rate without deadlines prices nothing,
+    /// deadlines without a rate price nothing), and the builder
+    /// itself requires no plan or table. A rate above 10_000 bps
+    /// is `InvalidPenalty` (code 117), leaving the rate unwritten;
+    /// `0` is legal (no milestone late penalty).
+    /// Re-configuring a live escrow is `InvalidStateTransition`
+    /// (no post-funding installation — a forfeiture term the taker
+    /// never funded under is never added mid-deal); re-installing
+    /// while still `Uninitialized` overwrites the rate, last-wins
+    /// (the builder's semantics, unchanged). A paused escrow fails
+    /// fast (`Paused`). Installing writes only
+    /// `milestone_late_penalty_bps` — the due-date table and
+    /// `penalty_paid` are untouched, so an overdue
+    /// `release_milestone` deducts the penalty from the first late
+    /// tranche.
+    pub fn initialize_milestone_late_penalty_bps(
+        ctx: Context<InitializeMilestoneLatePenaltyBps>,
+        bps: u16,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_late_penalty_bps(bps)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the u16
+        // milestone_late_penalty_bps region (zeroed when
+        // unconfigured), so the rate is written in place — no
+        // realloc needed in the real build. No indexer event:
+        // pre-fund configuration, like the other `initialize_*`
+        // opt-ins.
+        Ok(())
+    }
+
     /// Revise the milestone late-penalty rate after funding (AV-445;
     /// mirrors `Escrow::amend_milestone_late_penalty_bps`).
     /// Unconditional dual-signature governance: both initializer and
@@ -28441,6 +28491,21 @@ pub struct AmendLateDeliveryPenaltyBps<'info> {
     /// is `Unauthorized`).
     pub initializer: Signer<'info>,
     pub taker: Signer<'info>,
+}
+
+/// AV-635: accounts for `initialize_milestone_late_penalty_bps` —
+/// the initializer installs the milestone late-penalty rate while
+/// the escrow is `Uninitialized` (after `initialize_milestones`
+/// and `initialize_milestone_due_dates`, before `fund`). The rate
+/// rides as an instruction param, not an account.
+#[derive(Accounts)]
+pub struct InitializeMilestoneLatePenaltyBps<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer installs the late-penalty rate; the
+    /// state machine rejects installation once the escrow is
+    /// funded and refuses a rate above 10_000 bps.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-445: accounts for `amend_milestone_late_penalty_bps` — the

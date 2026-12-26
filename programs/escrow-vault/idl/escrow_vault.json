@@ -1694,6 +1694,14 @@
       ]
     },
     {
+      "name": "initialize_milestone_late_penalty_bps",
+      "discriminator": [202, 170, 149, 0, 46, 217, 31, 109],
+      "accounts": [],
+      "args": [
+        {"name": "bps", "type": "u16"}
+      ]
+    },
+    {
       "name": "amend_milestone_late_penalty_bps",
       "discriminator": [26, 106, 27, 75, 150, 13, 154, 215],
       "accounts": [],
