@@ -14751,6 +14751,45 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Install the keeper-bounty terms before funding (AV-632;
+    /// mirrors `Escrow::with_keeper_bounty`, the AV-124 pure-logic
+    /// builder). The initializer fixes the bounty pool counter and
+    /// the per-crank amount while the escrow is `Uninitialized` —
+    /// the standalone opt-in for an escrow created without bounty
+    /// terms (`initialize` also accepts the terms at creation,
+    /// AV-124; an escrow created `0` / `0`, or through a creation
+    /// path that takes no bounty terms, could until now never opt
+    /// in, so `amend_keeper_bounty_per_crank` and
+    /// `top_up_keeper_bounty` stayed fail-closed
+    /// (`InvalidKeeperBounty`, code 357) for its whole life).
+    /// Re-configuring a live escrow is `InvalidStateTransition`
+    /// (no post-funding installation — a bounty the taker never
+    /// funded under is never added mid-deal); re-installing while
+    /// still `Uninitialized` overwrites the terms (the builder's
+    /// semantics, unchanged). Installing writes the two counters
+    /// only — it transfers no lamports; the pool's real funding
+    /// still rides the vault balance / `top_up_keeper_bounty`
+    /// transfer path. A `0` per-crank amount installs the disabled
+    /// shape: amend and top-up stay fail-closed on it, exactly as
+    /// on a never-configured escrow.
+    pub fn initialize_keeper_bounty(
+        ctx: Context<InitializeKeeperBounty>,
+        pool_lamports: u64,
+        per_crank_lamports: u64,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_keeper_bounty(pool_lamports, per_crank_lamports)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the two 8-byte
+        // keeper-bounty counter fields (zeroed when unconfigured),
+        // so both are written in place — no realloc needed in the
+        // real build. No indexer event: pre-fund configuration,
+        // like the other `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Revise the keeper-bounty per-crank amount after funding (AV-447;
     /// mirrors `Escrow::amend_keeper_bounty_per_crank`). Unconditional
     /// dual-signature governance: both initializer and taker sign — one
@@ -28344,6 +28383,18 @@ pub struct AmendFundingPlanMaxTranches<'info> {
     /// is `Unauthorized`).
     pub initializer: Signer<'info>,
     pub taker: Signer<'info>,
+}
+
+/// AV-632: accounts for `initialize_keeper_bounty` — the
+/// initializer installs the keeper-bounty terms while the escrow
+/// is `Uninitialized`.
+#[derive(Accounts)]
+pub struct InitializeKeeperBounty<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer opts into the keeper bounty; the state
+    /// machine rejects installation once the escrow is funded.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-447: accounts for `amend_keeper_bounty_per_crank` — the

@@ -54189,6 +54189,33 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "max_tranches <- param; initializer <- accounts.initializer (signer) AND taker <- accounts.taker (signer) — both current parties must authorize (a stranger pair or one party alone is Unauthorized; the degenerate initializer == taker self-escrow authorizes with one key passed twice); a paused escrow fails fast (Paused, before the authority gate); Funded only (InvalidStateTransition otherwise — Uninitialized, Activated, terminal states and Disputed; the builder owns the initial plan terms); no delay path covers this method — GovernanceAction has no AmendFundingPlanMaxTranches variant, so the direct call is the only entry point and no delayed handler is staged; only an escrow that already carries a funding plan may revise — an escrow with no plan is InvalidFundingPlan (code 173, fail-closed: post-funding installation would add a staged-deposit schedule the taker never funded under, so a tranched plan can never be installed after funding); the new budget reuses the FundingPlan::new gate, unchanged — 0 is InvalidFundingPlan and a budget below tranches_used is refused with the same error (shrinking below the consumed count would un-consume a funded tranche), leaving the original plan untouched; re-affirming the current budget is a no-op (succeeds, writes nothing, emits no event); only max_tranches changes — total_amount stays pinned to the escrow's amount and funded_total and tranches_used are untouched (the plan is rebuilt with FundingPlan::from_parts preserving the consumed count), so a funded tranche keeps the budget it funded under; the tranche path reads the live budget at each fund_tranche call, so raising it opens further tranches and shrinking it to tranches_used exhausts the plan exactly like natural exhaustion (the next tranche is FundingTranchesExhausted, code 172); emits the FundingPlanMaxTranchesAmended indexer event only on an actual change (from == to == the current state); the funding plan's max_tranches tail field is rewritten in place - no layout / rent change",
         },
         InstructionSpec {
+            // AV-632: the keeper-bounty initial installation — the
+            // program-level entry point for the AV-124 pure-logic
+            // builder (the standalone pre-fund opt-in for an escrow
+            // created without bounty terms; `initialize` also
+            // accepts the terms at creation). IDL: discriminator =
+            // sha256("global:initialize_keeper_bounty")[..8] =
+            // [217, 85, 199, 179, 24, 9, 159, 100] — the Anchor
+            // instruction discriminator for the
+            // initialize_keeper_bounty handler (pinned by the
+            // discriminator test below).
+            name: "initialize_keeper_bounty",
+            params: &[
+                (
+                    "pool_lamports",
+                    "u64",
+                    "instruction param; the keeper-bounty pool counter in lamports — written as bookkeeping only, the install transfers no lamports (the pool's real funding rides the vault balance / top_up_keeper_bounty transfer path)",
+                ),
+                (
+                    "per_crank_lamports",
+                    "u64",
+                    "instruction param; the fixed per-crank keeper bounty in lamports — 0 installs the disabled shape (amend_keeper_bounty_per_crank and top_up_keeper_bounty stay fail-closed on it, InvalidKeeperBounty, code 357, exactly as on a never-configured escrow)",
+                ),
+            ],
+            method: "Escrow::with_keeper_bounty",
+            input_mapping: "pool_lamports <- param; per_crank_lamports <- param; authority <- accounts.initializer (signer) — the initializer owns the keeper incentive terms; Uninitialized only (InvalidStateTransition once funded — the bounty terms are fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation path, amend_keeper_bounty_per_crank and top_up_keeper_bounty stay fail-closed on a never-configured or zero-per-crank escrow with InvalidKeeperBounty, code 357); re-installing while still Uninitialized overwrites both counters (the builder's semantics, unchanged); the install writes the two counters only and transfers no lamports — the pool is principal-external bookkeeping outside amount/released conservation, and its real funding rides the vault balance / top_up_keeper_bounty transfer path; writes the keeper_bounty_pool and keeper_bounty_per_crank tail fields in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once installed with a non-zero per-crank amount, amend_keeper_bounty_per_crank can revise the amount under dual-signature governance and top_up_keeper_bounty can refill the pool permissionlessly; crank_expired pays min(per_crank, pool) at payment time, unchanged",
+        },
+        InstructionSpec {
             // AV-447: revise the keeper-bounty per-crank amount after
             // funding — the program-level entry point for the AV-266
             // pure-logic revision. IDL: discriminator =
@@ -56404,6 +56431,9 @@ pub(crate) mod anchor_idl_tests {
             // revision (the AV-270 pure-logic revision wired to the
             // chain).
             "Escrow::amend_funding_plan_max_tranches",
+            // AV-632: the keeper-bounty initial installation
+            // (the AV-124 pure-logic builder wired to the chain).
+            "Escrow::with_keeper_bounty",
             // AV-447: the program-level keeper-bounty per-crank
             // revision (the AV-266 pure-logic revision wired to the
             // chain).
@@ -56777,7 +56807,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-628 adds `initialize_credential_gate`;
         // AV-629 adds `initialize_milestone_verifier`;
         // AV-630 adds `initialize_tiered_quorum`;
-        // AV-631 adds `initialize_settlement_mint`.)
+        // AV-631 adds `initialize_settlement_mint`;
+        // AV-632 adds `initialize_keeper_bounty`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57256,6 +57287,9 @@ pub(crate) mod anchor_idl_tests {
                 // with the same error, while a plan-less escrow is
                 // refused outright (InvalidFundingPlan, code 173).
                 &"amend_funding_plan_max_tranches",
+                // AV-632: the keeper-bounty pool / per-crank
+                // counters (u64, u64) — the initial installation.
+                &"initialize_keeper_bounty",
                 &"amend_keeper_bounty_per_crank",
                 // AV-448: the deadline-revision value (u64) — the new
                 // flat slash deadline as a unix timestamp; 0 is legal
@@ -64870,7 +64904,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -64948,7 +64982,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65027,7 +65061,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65087,7 +65121,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65142,7 +65176,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65212,7 +65246,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 299, "AV-631 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 300, "AV-632 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77374,6 +77408,84 @@ pub(crate) mod anchor_idl_tests {
         assert!(!indexed.inner().is_paused());
         assert_eq!(indexed.inner().auto_unpause_at(), None);
         assert_eq!(indexed.event_count(), before, "second crank emits nothing");
+    }
+
+    #[test]
+    fn initialize_keeper_bounty_instruction_spec_pinned() {
+        // AV-632: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-124 pure-logic keeper-bounty
+        // builder — two u64 params, the initializer-signer mapping
+        // and the Uninitialized-only / zero-per-crank rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_keeper_bounty")
+            .expect("INSTRUCTIONS carries initialize_keeper_bounty");
+        assert_eq!(spec.method, "Escrow::with_keeper_bounty");
+        assert_eq!(spec.params.len(), 2, "the opt-in takes two params");
+        assert_eq!(spec.params[0].0, "pool_lamports");
+        assert_eq!(spec.params[0].1, "u64");
+        assert_eq!(spec.params[1].0, "per_crank_lamports");
+        assert_eq!(spec.params[1].1, "u64");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidKeeperBounty",
+            "no indexer event",
+            "no post-funding installation",
+            "transfers no lamports",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_keeper_bounty",
+                "pool_lamports",
+                "keeper_bounty_pool"
+            )),
+            "PARAM_FIELD_MAP carries the pool_lamports mapping"
+        );
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_keeper_bounty",
+                "per_crank_lamports",
+                "keeper_bounty_per_crank"
+            )),
+            "PARAM_FIELD_MAP carries the per_crank_lamports mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("initialize_keeper_bounty"),
+            [217, 85, 199, 179, 24, 9, 159, 100],
+            "sha256(\"global:initialize_keeper_bounty\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_keeper_bounty_checked_in_idl_carries_instruction() {
+        // AV-632: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and both u64 args (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_keeper_bounty\""),
+            "checked-in IDL carries initialize_keeper_bounty"
+        );
+        assert!(
+            idl.contains("[217, 85, 199, 179, 24, 9, 159, 100]"),
+            "checked-in IDL pins the AV-632 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "pool_lamports", "type": "u64"}"#),
+            "checked-in IDL carries the pool_lamports arg"
+        );
+        assert!(
+            idl.contains(r#"{"name": "per_crank_lamports", "type": "u64"}"#),
+            "checked-in IDL carries the per_crank_lamports arg"
+        );
     }
 
     #[test]
@@ -102421,7 +102533,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 299, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 300, "no new IDL instruction");
     }
 
     #[test]
@@ -112141,6 +112253,22 @@ pub(crate) mod anchor_idl_tests {
             "amend_funding_plan_max_tranches",
             "max_tranches",
             "funding_plan",
+        ),
+        // AV-632: the keeper-bounty initial installation writes
+        // both counter tail fields in place — the standalone
+        // pre-fund opt-in source for `keeper_bounty_pool` /
+        // `keeper_bounty_per_crank` (the `initialize` creation
+        // params are the other source). Counters only: the install
+        // transfers no lamports.
+        (
+            "initialize_keeper_bounty",
+            "pool_lamports",
+            "keeper_bounty_pool",
+        ),
+        (
+            "initialize_keeper_bounty",
+            "per_crank_lamports",
+            "keeper_bounty_per_crank",
         ),
         // AV-447: the post-funding keeper-bounty per-crank revision
         // rewrites the `keeper_bounty_per_crank` tail field in place
@@ -147992,8 +148120,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            299,
-            "AV-631 adds one instruction"
+            300,
+            "AV-632 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

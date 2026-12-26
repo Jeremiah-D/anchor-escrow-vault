@@ -1710,6 +1710,15 @@
       ]
     },
     {
+      "name": "initialize_keeper_bounty",
+      "discriminator": [217, 85, 199, 179, 24, 9, 159, 100],
+      "accounts": [],
+      "args": [
+        {"name": "pool_lamports", "type": "u64"},
+        {"name": "per_crank_lamports", "type": "u64"}
+      ]
+    },
+    {
       "name": "amend_keeper_bounty_per_crank",
       "discriminator": [251, 75, 110, 129, 13, 53, 197, 26],
       "accounts": [],
