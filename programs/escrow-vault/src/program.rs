@@ -15041,6 +15041,54 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Install one milestone tranche's claim deadline before funding
+    /// (AV-634; mirrors `Escrow::with_milestone_claim_deadline`, the
+    /// AV-225 pure-logic builder). The initializer fixes a tranche's
+    /// claim window while the escrow is `Uninitialized` — the
+    /// standalone opt-in that completes the on-chain milestone
+    /// setup: `initialize_milestones` installs the tranche plan and
+    /// AV-633 attaches its due-date table, but until now no
+    /// instruction could attach a claim deadline, so the windows
+    /// could only be added after funding under dual-signature
+    /// governance (`amend_milestone_claim_deadline` is `Funded`-only
+    /// and its doc says the builder owns the initial set) — the
+    /// taker funded with no claim window fixed, against the
+    /// builder's "claim windows are fixed before any funds move"
+    /// semantics. Call order: `initialize_milestones` ->
+    /// `initialize_milestone_claim_deadline` (once per tranche) ->
+    /// `fund`. No plan attached, a tranche at or past the plan's
+    /// count, or a zero deadline is `InvalidMilestones` (code 110 —
+    /// zero is the "never attached" sentinel), leaving the slot
+    /// unwritten. Re-configuring a live escrow is
+    /// `InvalidStateTransition` (no post-funding installation — a
+    /// claim window the taker never funded under is never added
+    /// mid-deal); re-installing the same tranche while still
+    /// `Uninitialized` overwrites it, last-wins (the builder's
+    /// semantics, unchanged). A paused escrow fails fast (`Paused`).
+    /// Installing writes only `milestone_claim_deadlines[tranche]` —
+    /// the plan amounts, the due dates, and the other tranches'
+    /// deadlines are untouched. A vested tranche claimed strictly
+    /// after its deadline is rejected with `MilestoneClaimExpired`
+    /// and its amount returns to the refundable remainder.
+    pub fn initialize_milestone_claim_deadline(
+        ctx: Context<InitializeMilestoneClaimDeadline>,
+        tranche: u8,
+        deadline_secs: u64,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_milestone_claim_deadline(tranche, deadline_secs)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 8-slot
+        // milestone_claim_deadlines table (zeroed when
+        // unconfigured), so the slot is written in place — no
+        // realloc needed in the real build. No indexer event:
+        // pre-fund configuration, like the other `initialize_*`
+        // opt-ins.
+        Ok(())
+    }
+
     /// Revise one milestone tranche's claim deadline after funding (AV-451;
     /// mirrors `Escrow::amend_milestone_claim_deadline`). Unconditional
     /// dual-signature governance: both initializer and taker sign — one
@@ -28495,6 +28543,21 @@ pub struct AmendReleaseCooling<'info> {
     /// is `Unauthorized`).
     pub initializer: Signer<'info>,
     pub taker: Signer<'info>,
+}
+
+/// AV-634: accounts for `initialize_milestone_claim_deadline` — the
+/// initializer installs one tranche's claim deadline while the
+/// escrow is `Uninitialized` (after `initialize_milestones`,
+/// before `fund`, once per tranche). The tranche selector and the
+/// deadline ride as instruction params, not accounts.
+#[derive(Accounts)]
+pub struct InitializeMilestoneClaimDeadline<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer installs the claim deadline; the state
+    /// machine rejects installation once the escrow is funded and
+    /// refuses a deadline with no milestone plan behind it.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-451: accounts for `amend_milestone_claim_deadline` — the

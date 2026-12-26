@@ -54288,6 +54288,35 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "cooling_secs <- param; initializer <- accounts.initializer (signer) AND taker <- accounts.taker (signer) — both current parties must authorize (a stranger pair or one party alone is Unauthorized; the degenerate initializer == taker self-escrow authorizes with one key passed twice); a paused escrow fails fast (Paused, before the authority gate); Funded only (InvalidStateTransition otherwise — Uninitialized, Activated, terminal states and Disputed; the builder owns the initial window terms); no delay path covers this method — GovernanceAction has no AmendReleaseCooling variant, so the direct call is the only entry point and no delayed handler is staged; no value rejection — any u64 is a legal window (the gate adds with saturating_add) and 0 is legal (cooling off, the builder's zero semantics); no configuration precondition — an unconfigured escrow gains a window on first amendment; re-affirming the current window is a no-op (succeeds, writes nothing, emits no event); only release_cooling_secs changes — release_intent_at is untouched, so a live announced intent is re-measured against the new window (is_release_cooling_eligible reads the live field) while a vetoed intent stays vetoed (veto clears the intent; this item writes the window only), so lengthening a window pushes an announced but not-yet-elapsed intent out, shortening it pulls it in, and amending to 0 opens release immediately, while amounts already released are never restated; emits the ReleaseCoolingAmended indexer event only on an actual change (from == to == the current state); the release_cooling_secs tail field is rewritten in place - no layout / rent change",
         },
         InstructionSpec {
+            // AV-634: one milestone tranche's claim-deadline initial
+            // installation — the program-level entry point for the
+            // AV-225 pure-logic builder (the standalone pre-fund
+            // opt-in that completes the on-chain milestone setup:
+            // `initialize_milestones` installs the tranche plan,
+            // this fixes each tranche's claim window one call at a
+            // time, then `fund`). IDL: discriminator =
+            // sha256("global:initialize_milestone_claim_deadline")[..8]
+            // = [40, 132, 10, 238, 3, 117, 45, 106] — the Anchor
+            // instruction discriminator for the
+            // initialize_milestone_claim_deadline handler (pinned by
+            // the discriminator test below).
+            name: "initialize_milestone_claim_deadline",
+            params: &[
+                (
+                    "tranche",
+                    "u8",
+                    "instruction param; the milestone tranche whose claim deadline is installed — a selector into the milestone_claim_deadlines table (see PARAM_FIELD_MAP); no plan attached, or a tranche at or past the plan's count, is InvalidMilestones (code 110)",
+                ),
+                (
+                    "deadline_secs",
+                    "u64",
+                    "instruction param; the absolute claim deadline as a unix timestamp in seconds — zero is InvalidMilestones (code 110, the \"never attached\" sentinel, unlike the post-funding amendment where 0 clears the window)",
+                ),
+            ],
+            method: "Escrow::with_milestone_claim_deadline",
+            input_mapping: "tranche <- param (u8); deadline_secs <- param (u64); authority <- accounts.initializer (signer) — the initializer owns the claim windows; Uninitialized only (InvalidStateTransition once funded — the claim windows are fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation path, amend_milestone_claim_deadline stays Funded-only dual-signature governance and never creates the initial set); call order initialize_milestones -> initialize_milestone_claim_deadline (once per tranche) -> fund (the plan must already be attached: no plan attached, a tranche at or past the plan's count, or a zero deadline is InvalidMilestones, code 110, leaving the slot unwritten); a paused escrow fails fast (Paused); re-installing the same tranche while still Uninitialized overwrites it, last-wins (the builder's semantics, unchanged), and each tranche is independent — installing one tranche's window leaves the others unset; only milestone_claim_deadlines[tranche] changes — the plan amounts, the due dates, and the other tranches' deadlines are untouched, so a vested tranche claimed strictly after its deadline is rejected with MilestoneClaimExpired and its amount returns to the refundable remainder (claiming exactly at the deadline is on time); writes the milestone_claim_deadlines[tranche] slot in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once installed and funded, amend_milestone_claim_deadline can move or clear the window under dual-signature governance; claim-expiry semantics are unchanged",
+        },
+        InstructionSpec {
             // AV-451: revise one milestone tranche's claim deadline
             // after funding — the program-level entry point for the
             // AV-247 pure-logic revision. IDL: discriminator =
@@ -56469,6 +56498,10 @@ pub(crate) mod anchor_idl_tests {
             // AV-450: the program-level release-cooling-window revision
             // (the AV-246 pure-logic revision wired to the chain).
             "Escrow::amend_release_cooling",
+            // AV-634: the milestone-tranche claim-deadline initial
+            // installation (the AV-225 pure-logic builder wired to
+            // the chain).
+            "Escrow::with_milestone_claim_deadline",
             // AV-451: the program-level milestone-tranche claim-deadline
             // revision (the AV-247 pure-logic revision wired to the
             // chain).
@@ -56835,7 +56868,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-630 adds `initialize_tiered_quorum`;
         // AV-631 adds `initialize_settlement_mint`;
         // AV-632 adds `initialize_keeper_bounty`;
-        // AV-633 adds `initialize_milestone_due_dates`.)
+        // AV-633 adds `initialize_milestone_due_dates`;
+        // AV-634 adds `initialize_milestone_claim_deadline`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57342,6 +57376,15 @@ pub(crate) mod anchor_idl_tests {
                 // announced intent is re-measured against the new
                 // window while a vetoed intent stays vetoed.
                 &"amend_release_cooling",
+                // AV-634: the claim-deadline initial installation
+                // carries the tranche selector (u8) + the absolute
+                // claim deadline (u64) — installed after
+                // `initialize_milestones`, once per tranche, and
+                // before `fund`, it is what fixes the claim window
+                // the AV-451 revision below later moves; zero is
+                // refused (InvalidMilestones, code 110), unlike the
+                // revision's clear-the-window zero.
+                &"initialize_milestone_claim_deadline",
                 // AV-451: the deadline-revision pair — the tranche
                 // selector (u8, which slot of the
                 // milestone_claim_deadlines table moves) + the new
@@ -64937,7 +64980,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65015,7 +65058,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65094,7 +65137,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65154,7 +65197,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65209,7 +65252,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65279,7 +65322,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 301, "AV-633 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 302, "AV-634 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77444,6 +77487,86 @@ pub(crate) mod anchor_idl_tests {
     }
 
     #[test]
+    fn initialize_milestone_claim_deadline_instruction_spec_pinned() {
+        // AV-634: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-225 pure-logic claim-deadline
+        // builder — the tranche/deadline param pair, the
+        // initializer-signer mapping and the Uninitialized-only /
+        // plan-first rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_milestone_claim_deadline")
+            .expect("INSTRUCTIONS carries initialize_milestone_claim_deadline");
+        assert_eq!(spec.method, "Escrow::with_milestone_claim_deadline");
+        assert_eq!(spec.params.len(), 2, "the opt-in takes two params");
+        assert_eq!(spec.params[0].0, "tranche");
+        assert_eq!(spec.params[0].1, "u8");
+        assert_eq!(spec.params[1].0, "deadline_secs");
+        assert_eq!(spec.params[1].1, "u64");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidMilestones",
+            "no indexer event",
+            "no post-funding installation",
+            "initialize_milestones -> initialize_milestone_claim_deadline (once per tranche) -> fund",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_milestone_claim_deadline",
+                "tranche",
+                "milestone_claim_deadlines"
+            )),
+            "PARAM_FIELD_MAP carries the tranche mapping"
+        );
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_milestone_claim_deadline",
+                "deadline_secs",
+                "milestone_claim_deadlines"
+            )),
+            "PARAM_FIELD_MAP carries the deadline_secs mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "initialize_milestone_claim_deadline"
+            ),
+            [40, 132, 10, 238, 3, 117, 45, 106],
+            "sha256(\"global:initialize_milestone_claim_deadline\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_milestone_claim_deadline_checked_in_idl_carries_instruction() {
+        // AV-634: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the tranche/deadline
+        // args (the generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_milestone_claim_deadline\""),
+            "checked-in IDL carries initialize_milestone_claim_deadline"
+        );
+        assert!(
+            idl.contains("[40, 132, 10, 238, 3, 117, 45, 106]"),
+            "checked-in IDL pins the AV-634 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "tranche", "type": "u8"}"#),
+            "checked-in IDL carries the tranche arg"
+        );
+        assert!(
+            idl.contains(r#"{"name": "deadline_secs", "type": "u64"}"#),
+            "checked-in IDL carries the deadline_secs arg"
+        );
+    }
+
     #[test]
     fn initialize_milestone_due_dates_instruction_spec_pinned() {
         // AV-633: the INSTRUCTIONS table carries the program-level
@@ -102632,7 +102755,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 301, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 302, "no new IDL instruction");
     }
 
     #[test]
@@ -112431,6 +112554,27 @@ pub(crate) mod anchor_idl_tests {
             "amend_release_cooling",
             "cooling_secs",
             "release_cooling_secs",
+        ),
+        // AV-634: the milestone-tranche claim-deadline initial
+        // installation writes the selected slot of the resident
+        // `milestone_claim_deadlines` table in place — the
+        // standalone pre-fund opt-in source for the table
+        // (installed after `initialize_milestones`, once per
+        // tranche, before `fund`). Only the selected slot is
+        // written — the plan amounts, the due dates and the other
+        // tranches' deadlines are untouched, and a plan-less
+        // escrow, an out-of-range tranche or a zero deadline is
+        // refused (InvalidMilestones, code 110) leaving it
+        // unwritten.
+        (
+            "initialize_milestone_claim_deadline",
+            "tranche",
+            "milestone_claim_deadlines",
+        ),
+        (
+            "initialize_milestone_claim_deadline",
+            "deadline_secs",
+            "milestone_claim_deadlines",
         ),
         // AV-451: the post-funding milestone-tranche claim-deadline
         // revision rewrites the selected slot of the resident
@@ -148232,8 +148376,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            301,
-            "AV-633 adds one instruction"
+            302,
+            "AV-634 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

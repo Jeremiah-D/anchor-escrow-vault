@@ -1751,6 +1751,15 @@
       ]
     },
     {
+      "name": "initialize_milestone_claim_deadline",
+      "discriminator": [40, 132, 10, 238, 3, 117, 45, 106],
+      "accounts": [],
+      "args": [
+        {"name": "tranche", "type": "u8"},
+        {"name": "deadline_secs", "type": "u64"}
+      ]
+    },
+    {
       "name": "amend_milestone_claim_deadline",
       "discriminator": [122, 160, 143, 218, 5, 208, 110, 110],
       "accounts": [],
