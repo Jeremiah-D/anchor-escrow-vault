@@ -4856,7 +4856,13 @@ with the conservation formula untouched.
   against the deadline — and a second confirmation never
   rewrites the first (first confirmation wins, in both
   directions). The indexed wrapper routes through the timed
-  path with its event timestamp as the confirmation time.
+  path with its event timestamp as the confirmation time, and
+  since AV-639 the on-chain `confirm_delivery()` handler does
+  the same: it reads the Clock once, confirms via
+  `confirm_delivery_at(taker, now)`, and reuses that `now` as
+  the `DeliveryConfirmed` event time — before that fix the
+  handler called the timeless path, so `delivery_late` was
+  never stamped on chain and the penalty never priced.
 - Fees slice the net, caps bind the gross: the protocol fee,
   the AV-191 referral share, and the AV-100 streaming fee all
   cut value the taker actually receives, while the AV-205
@@ -11752,7 +11758,11 @@ fee charging, so a refused payout moves nothing and charges nothing.
 Check order on every gated path is authority → state → … →
 delivery-confirmation, and `confirm_delivery` itself is taker-only
 (`Unauthorized` otherwise) in `Funded` or `Disputed` state; repeating
-it is an idempotent no-op.
+it is an idempotent no-op. The handler is timed (AV-639): it reads
+the Clock once and routes through `confirm_delivery_at`, so a first
+confirmation strictly after an attached delivery deadline stamps
+`delivery_late` and the AV-216 late-delivery penalty prices on
+release, with the same timestamp carried as the event time.
 
 Deliberately ungated, so a taker who refuses to confirm can never
 trap funds forever: initializer `cancel` / `cancel_expired` and

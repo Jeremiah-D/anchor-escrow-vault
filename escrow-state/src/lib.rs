@@ -55945,8 +55945,8 @@ pub(crate) mod anchor_idl_tests {
         InstructionSpec {
             name: "confirm_delivery",
             params: &[],
-            method: "Escrow::confirm_delivery",
-            input_mapping: "authority <- accounts.taker (signer); the taker confirms receipt of the goods / services; Funded or Disputed only (InvalidStateTransition otherwise); idempotent — a repeat confirmation is a no-op; the IndexedEscrow wrapper emits DeliveryConfirmed only on the first transition, like confirm_milestone. The unilateral exits (cancel, cancel_expired) and the arbiter's resolve are deliberately not gated, so a taker who refuses to confirm can never trap funds forever",
+            method: "Escrow::confirm_delivery_at",
+            input_mapping: "authority <- accounts.taker (signer); now <- Clock::get().unix_timestamp, read once by the handler and reused as the DeliveryConfirmed event time (AV-639 timed routing, mirroring IndexedEscrow::confirm_delivery); the taker confirms receipt of the goods / services; Funded or Disputed only (InvalidStateTransition otherwise); a first confirmation strictly after delivery_deadline_at stamps delivery_late so the late-delivery penalty prices on release / release_milestone (confirming exactly at the deadline is on time; no deadline stamps nothing); idempotent — a repeat confirmation is a no-op and never rewrites the first-won late stamp; emits DeliveryConfirmed only on the first transition, like confirm_milestone. The unilateral exits (cancel, cancel_expired) and the arbiter's resolve are deliberately not gated, so a taker who refuses to confirm can never trap funds forever",
         },
         InstructionSpec {
             // AV-621: the dual-signed waiver of the
@@ -56864,9 +56864,11 @@ pub(crate) mod anchor_idl_tests {
             // AV-203: the delivery-confirmation gate — the opt-in
             // builder (Uninitialized only) and the taker's receipt
             // confirmation that opens the release / claim /
-            // release_milestone payout paths.
+            // release_milestone payout paths. AV-639 routes the
+            // handler through the timed confirmation so the
+            // AV-216 late stamp lands on chain.
             "Escrow::with_delivery_confirmation",
-            "Escrow::confirm_delivery",
+            "Escrow::confirm_delivery_at",
             // AV-621: the dual-signed delivery-confirmation waiver
             // (AV-406 pure logic, program-wired here).
             "Escrow::waive_delivery_confirmation",

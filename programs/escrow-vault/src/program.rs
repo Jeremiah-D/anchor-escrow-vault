@@ -11661,18 +11661,25 @@ pub mod escrow_vault {
         Ok(())
     }
 
-    /// Confirm delivery (AV-203; mirrors `Escrow::confirm_delivery`).
-    /// Only the taker signs — the initializer cannot confirm their
-    /// own delivery (`Unauthorized` otherwise). `Funded` or
-    /// `Disputed` only; idempotent, so a repeat confirmation is a
-    /// no-op. Emits `DeliveryConfirmed` only on the first
-    /// confirmation (mirrors `IndexedEscrow::confirm_delivery` and
-    /// the `confirm_milestone` emission rule).
+    /// Confirm delivery (AV-203; mirrors
+    /// `Escrow::confirm_delivery_at`, AV-216). Only the taker
+    /// signs — the initializer cannot confirm their own delivery
+    /// (`Unauthorized` otherwise). `Funded` or `Disputed` only;
+    /// idempotent, so a repeat confirmation is a no-op. The
+    /// handler reads the Clock once and routes through the timed
+    /// confirmation (AV-639), so a first confirmation strictly
+    /// after `delivery_deadline_at` stamps `delivery_late` on
+    /// chain and the late-delivery penalty prices on release —
+    /// the same `now` is the `DeliveryConfirmed` event time,
+    /// mirroring `IndexedEscrow::confirm_delivery`. Emits
+    /// `DeliveryConfirmed` only on the first confirmation (the
+    /// `confirm_milestone` emission rule).
     pub fn confirm_delivery(ctx: Context<ConfirmDelivery>) -> Result<()> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let confirmed_before = escrow.delivery_confirmed();
+        let now = Clock::get()?.unix_timestamp as u64;
         escrow
-            .confirm_delivery(ctx.accounts.taker.key().to_bytes())
+            .confirm_delivery_at(ctx.accounts.taker.key().to_bytes(), now)
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
         if !confirmed_before && escrow.delivery_confirmed() {
@@ -11685,7 +11692,7 @@ pub mod escrow_vault {
             0,
             0,
             0,
-            Clock::get()?.unix_timestamp as u64,
+            now,
             None,
             None,
             None,
