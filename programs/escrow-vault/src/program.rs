@@ -3722,6 +3722,64 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt into governance-token-weighted voting (AV-637;
+    /// mirrors `Escrow::with_token_weighted_voting`, the AV-183
+    /// pure-logic builder). The initializer binds the attestor
+    /// registry with weights frozen from governance token
+    /// balances read at `snapshot_slot`, while the escrow is
+    /// `Uninitialized` — the release condition is fixed before
+    /// any funds move, like `initialize_quorum`. The release
+    /// threshold is derived, not hand-filled:
+    /// `ceil(threshold_bps / 10_000 * total_balance)` (6667 bps
+    /// is a two-thirds supermajority, 10_000 is unanimity), and
+    /// the derived policy lands in the quorum slot, so `attest`
+    /// and the release gate work unchanged — only the weight
+    /// source differs (frozen balances, never re-read from
+    /// token accounts, which is what makes flash-loan vote
+    /// inflation impossible). A malformed snapshot
+    /// (`threshold_bps` outside `1..=10_000`, an empty or
+    /// over-`MAX_ATTESTORS` attestor set, a length mismatch, a
+    /// duplicate or zero key, a zero balance, or a balance sum
+    /// overflowing the `u64` weight domain) is `InvalidQuorum`
+    /// (code 104), validated by `TokenWeightSnapshot::new`
+    /// before any write, so a rejected snapshot leaves the
+    /// escrow untouched; a plain or tiered quorum already
+    /// attached is `InvalidQuorum` too (mutually exclusive —
+    /// one escrow, one release gate); re-configuring a live
+    /// escrow is `InvalidStateTransition` (no post-funding
+    /// installation, and no snapshot replace/amend/rotate —
+    /// the frozen weights are the gate for the escrow's life).
+    /// Until AV-637 token-weighted voting could never be
+    /// installed on chain.
+    pub fn initialize_token_weighted_voting(
+        ctx: Context<InitializeTokenWeightedVoting>,
+        attestors: Vec<Pubkey>,
+        balances: Vec<u64>,
+        threshold_bps: u16,
+        snapshot_slot: u64,
+    ) -> Result<()> {
+        let keys: Vec<[u8; 32]> = attestors.iter().map(|k| k.to_bytes()).collect();
+        // Snapshot first: a malformed snapshot is
+        // `InvalidQuorum` before any write, so a rejected
+        // install leaves the escrow untouched.
+        let snapshot =
+            escrow_state::TokenWeightSnapshot::new(&keys, &balances, threshold_bps, snapshot_slot)
+                .map_err(|e| escrow_error(e))?;
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_token_weighted_voting(snapshot)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the full quorum
+        // region (`escrow_state::QUORUM_POLICY_LEN`), so the
+        // derived policy is written in place — no realloc
+        // needed in the real build. `snapshot_slot` is
+        // provenance for the off-chain audit trail and is not
+        // persisted in the vault. No indexer event: pre-fund
+        // configuration, like the other `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Record an attestation from a registered attestor (mirrors
     /// `Escrow::attest`). Idempotent; callers outside the registered set
     /// get `Unauthorized`.
@@ -25489,6 +25547,20 @@ pub struct InitializeTieredQuorum<'info> {
     /// Only the initializer configures the tiered quorum; the
     /// state machine rejects re-configuration once the escrow
     /// is funded.
+    pub initializer: Signer<'info>,
+}
+
+/// AV-637: accounts for `initialize_token_weighted_voting` —
+/// the initializer binds the frozen token-balance snapshot
+/// while the escrow is `Uninitialized`. The attestors
+/// themselves do not sign.
+#[derive(Accounts)]
+pub struct InitializeTokenWeightedVoting<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer configures token-weighted voting;
+    /// the state machine rejects re-configuration once the
+    /// escrow is funded.
     pub initializer: Signer<'info>,
 }
 

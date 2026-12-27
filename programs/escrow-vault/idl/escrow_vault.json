@@ -321,6 +321,17 @@
       ]
     },
     {
+      "name": "initialize_token_weighted_voting",
+      "discriminator": [90, 73, 133, 92, 21, 254, 126, 21],
+      "accounts": [],
+      "args": [
+        {"name": "attestors", "type": {"vec": "publicKey"}},
+        {"name": "balances", "type": {"vec": "u64"}},
+        {"name": "threshold_bps", "type": "u16"},
+        {"name": "snapshot_slot", "type": "u64"}
+      ]
+    },
+    {
       "name": "update_tiered_quorum",
       "discriminator": [110, 223, 233, 25, 24, 239, 156, 13],
       "accounts": [],

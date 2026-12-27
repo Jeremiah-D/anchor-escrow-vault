@@ -49923,6 +49923,39 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "attestors/weights/tiers <- params (Pubkey -> [u8; 32] conversion, Vec<TierArg> -> Vec<Tier> conversion, TierArg { max_amount, threshold } mirroring escrow_state::Tier); the wrapped base QuorumPolicy threshold is pinned to 1 by the handler — the tier table governs the required weight sum per release amount; authority <- accounts.initializer (signer), enforced by the Anchor account constraint, not the state machine — the initializer owns the release condition; the attestors themselves do not sign; Uninitialized only (InvalidStateTransition once funded — the tier table is fixed before any funds move; builder-style like initialize_quorum; no post-funding installation path, update_tiered_quorum stays fail-closed on a never-configured escrow); a plain quorum already attached is InvalidQuorum (code 104, mutually exclusive — one escrow, one release gate); a malformed attestor set or tier table (empty, over MAX_TIERS = 4, non-strictly-increasing ceilings, a top tier that is not open-ended (u64::MAX), non-decreasing-threshold violations, or a threshold of 0 / above the total registered weight) is InvalidQuorum (code 104), validated before any write so a rejected table leaves the escrow untouched; writes the 403-byte tiered_quorum region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once bound, every taker payout path checks the tier threshold for its release amount (QuorumNotReached otherwise); tier threshold and attest semantics are unchanged",
         },
         InstructionSpec {
+            // AV-637: the token-weighted-voting initial binding —
+            // the program-level entry point for the AV-183
+            // pure-logic builder (until now token-weighted voting
+            // could never be installed on chain). IDL:
+            // discriminator =
+            // sha256("global:initialize_token_weighted_voting")[..8]
+            // = [90, 73, 133, 92, 21, 254, 126, 21] — the Anchor
+            // instruction discriminator for the
+            // initialize_token_weighted_voting handler (pinned by
+            // the discriminator test below).
+            name: "initialize_token_weighted_voting",
+            params: &[
+                ("attestors", "Vec<Pubkey>", "instruction param"),
+                (
+                    "balances",
+                    "Vec<u64>",
+                    "instruction param; per-attestor frozen governance token balance, parallel to attestors — becomes the vote weight",
+                ),
+                (
+                    "threshold_bps",
+                    "u16",
+                    "instruction param; release threshold in basis points of the total frozen balance (1..=10_000; 6667 is a two-thirds supermajority, 10_000 is unanimity)",
+                ),
+                (
+                    "snapshot_slot",
+                    "u64",
+                    "instruction param; chain slot the balances were read at — provenance for the off-chain audit trail, never persisted in the vault (see TRANSIENT_PARAMS)",
+                ),
+            ],
+            method: "TokenWeightSnapshot::new + Escrow::with_token_weighted_voting",
+            input_mapping: "attestors/balances/threshold_bps/snapshot_slot <- params (Pubkey -> [u8; 32] conversion); the handler constructs the TokenWeightSnapshot first, so a malformed snapshot (threshold_bps outside 1..=10_000, an empty or over-MAX_ATTESTORS attestor set, a length mismatch, a duplicate or zero key, a zero balance, or a balance sum overflowing the u64 weight domain) is InvalidQuorum (code 104), validated before any write so a rejected snapshot leaves the escrow untouched; the release threshold is derived as ceil(threshold_bps / 10_000 * total_balance), not hand-filled, and the derived policy lands in the quorum slot (attestors -> quorum.attestors, balances -> quorum.weights, threshold_bps -> quorum.threshold via the derived ceiling; see PARAM_FIELD_MAP) while snapshot_slot is provenance only and never persisted; authority <- accounts.initializer (signer), enforced by the Anchor account constraint, not the state machine — the initializer owns the release condition; the attestors themselves do not sign; Uninitialized only (InvalidStateTransition once funded — the frozen weights are fixed before any funds move; builder-style like initialize_quorum; no post-funding installation path and no snapshot replace/amend/rotate); a plain or tiered quorum already attached is InvalidQuorum (code 104, mutually exclusive — one escrow, one release gate); writes the quorum region in place — no layout / rent change; no indexer event (pre-fund configuration). Once bound, every taker payout path checks the derived weight-sum threshold (QuorumNotReached otherwise); attest and release-gate semantics are unchanged — only the weight source differs (frozen balances, never re-read from token accounts)",
+        },
+        InstructionSpec {
             // AV-397: revise the tiered quorum table after funding
             // — the program-level entry point for the AV-280
             // pure-logic revision. IDL: discriminator =
@@ -56073,6 +56106,9 @@ pub(crate) mod anchor_idl_tests {
             // AV-630: the tiered-quorum initial binding (the
             // AV-178 pure-logic builder wired to the chain).
             "QuorumPolicy::new + TieredQuorum::new + Escrow::with_tiered_quorum",
+            // AV-637: the token-weighted-voting initial binding
+            // (the AV-183 pure-logic builder wired to the chain).
+            "TokenWeightSnapshot::new + Escrow::with_token_weighted_voting",
             // AV-397: the program-level tiered-quorum table revision
             // (the AV-280 pure-logic revision wired to the chain).
             "Escrow::update_tiered_quorum",
@@ -56897,7 +56933,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-632 adds `initialize_keeper_bounty`;
         // AV-633 adds `initialize_milestone_due_dates`;
         // AV-634 adds `initialize_milestone_claim_deadline`;
-        // AV-635 adds `initialize_milestone_late_penalty_bps`.)
+        // AV-635 adds `initialize_milestone_late_penalty_bps`;
+        // AV-637 adds `initialize_token_weighted_voting`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57040,6 +57077,11 @@ pub(crate) mod anchor_idl_tests {
                 // table ride as instruction params; authority <-
                 // accounts.initializer (signer).
                 &"initialize_tiered_quorum",
+                // AV-637: the attestor registry + frozen balances
+                // + threshold_bps + snapshot_slot ride as
+                // instruction params; authority <-
+                // accounts.initializer (signer).
+                &"initialize_token_weighted_voting",
                 // AV-397: the tier table rides as the instruction
                 // param (Vec<TierArg>); authority <- accounts.initializer
                 // + accounts.taker (BOTH signers, unconditional).
@@ -65019,7 +65061,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65097,7 +65139,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65176,7 +65218,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65236,7 +65278,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65291,7 +65333,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65361,7 +65403,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 303, "AV-635 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -77954,6 +77996,99 @@ pub(crate) mod anchor_idl_tests {
             r#"{"name": "attestors", "type": {"vec": "publicKey"}}"#,
             r#"{"name": "weights", "type": {"vec": "u64"}}"#,
             r#"{"name": "tiers", "type": {"vec": {"defined": "TierArg"}}}"#,
+        ] {
+            assert!(idl.contains(arg), "checked-in IDL carries {arg}");
+        }
+    }
+
+    #[test]
+    fn initialize_token_weighted_voting_instruction_spec_pinned() {
+        // AV-637: the INSTRUCTIONS table carries the
+        // program-level entry point for the AV-183 pure-logic
+        // token-weighted-voting builder — four params, the
+        // initializer-signer mapping and the Uninitialized-only
+        // / mutual-exclusion / derived-threshold rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_token_weighted_voting")
+            .expect("INSTRUCTIONS carries initialize_token_weighted_voting");
+        assert_eq!(
+            spec.method,
+            "TokenWeightSnapshot::new + Escrow::with_token_weighted_voting"
+        );
+        assert_eq!(spec.params.len(), 4, "the opt-in takes four params");
+        assert_eq!(spec.params[0].0, "attestors");
+        assert_eq!(spec.params[0].1, "Vec<Pubkey>");
+        assert_eq!(spec.params[1].0, "balances");
+        assert_eq!(spec.params[1].1, "Vec<u64>");
+        assert_eq!(spec.params[2].0, "threshold_bps");
+        assert_eq!(spec.params[2].1, "u16");
+        assert_eq!(spec.params[3].0, "snapshot_slot");
+        assert_eq!(spec.params[3].1, "u64");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "ceil(threshold_bps / 10_000 * total_balance)",
+            "mutually exclusive",
+            "InvalidQuorum",
+            "no indexer event",
+            "no post-funding installation",
+            "never persisted",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        for (param, field) in [
+            ("attestors", "quorum.attestors"),
+            ("balances", "quorum.weights"),
+            ("threshold_bps", "quorum.threshold"),
+        ] {
+            assert!(
+                PARAM_FIELD_MAP.contains(&(
+                    "initialize_token_weighted_voting",
+                    param,
+                    field
+                )),
+                "PARAM_FIELD_MAP carries the {param} mapping"
+            );
+        }
+        assert!(
+            TRANSIENT_PARAMS
+                .contains(&("initialize_token_weighted_voting", "snapshot_slot")),
+            "TRANSIENT_PARAMS carries the snapshot_slot param"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "initialize_token_weighted_voting"
+            ),
+            [90, 73, 133, 92, 21, 254, 126, 21],
+            "sha256(\"global:initialize_token_weighted_voting\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_token_weighted_voting_checked_in_idl_carries_instruction() {
+        // AV-637: the checked-in IDL JSON carries the
+        // instruction with the pinned discriminator and the
+        // four args (the generator in idl_json.rs derives them
+        // from the INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_token_weighted_voting\""),
+            "checked-in IDL carries initialize_token_weighted_voting"
+        );
+        assert!(
+            idl.contains("[90, 73, 133, 92, 21, 254, 126, 21]"),
+            "checked-in IDL pins the AV-637 discriminator"
+        );
+        for arg in [
+            r#"{"name": "attestors", "type": {"vec": "publicKey"}}"#,
+            r#"{"name": "balances", "type": {"vec": "u64"}}"#,
+            r#"{"name": "threshold_bps", "type": "u16"}"#,
+            r#"{"name": "snapshot_slot", "type": "u64"}"#,
         ] {
             assert!(idl.contains(arg), "checked-in IDL carries {arg}");
         }
@@ -102862,7 +102997,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 303, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 304, "no new IDL instruction");
     }
 
     #[test]
@@ -111656,6 +111791,12 @@ pub(crate) mod anchor_idl_tests {
         // itself persists, into `recovery` (see PARAM_FIELD_MAP).
         // The replace_attestor slot precedent.
         ("rotate_social_recovery_guardian", "old_guardian"),
+        // AV-637: the snapshot slot is consumed at call time
+        // (it stamps the snapshot's provenance for the
+        // off-chain audit trail) and never persisted — only
+        // the derived policy persists, into the quorum slot
+        // (see PARAM_FIELD_MAP).
+        ("initialize_token_weighted_voting", "snapshot_slot"),
     ];
     const PARAM_FIELD_MAP: &[(&str, &str, &str)] = &[
         ("initialize", "amount", "amount"),
@@ -111795,6 +111936,27 @@ pub(crate) mod anchor_idl_tests {
         ("initialize_tiered_quorum", "attestors", "tiered_quorum"),
         ("initialize_tiered_quorum", "weights", "tiered_quorum"),
         ("initialize_tiered_quorum", "tiers", "tiered_quorum"),
+        // AV-637: the token-weighted-voting opt-in writes the
+        // derived policy into the quorum slot in place
+        // (Uninitialized only): attestors and frozen balances
+        // land verbatim, threshold_bps lands as the derived
+        // ceil(bps / 10_000 * total) weight-sum threshold.
+        // snapshot_slot is provenance only (TRANSIENT_PARAMS).
+        (
+            "initialize_token_weighted_voting",
+            "attestors",
+            "quorum.attestors",
+        ),
+        (
+            "initialize_token_weighted_voting",
+            "balances",
+            "quorum.weights",
+        ),
+        (
+            "initialize_token_weighted_voting",
+            "threshold_bps",
+            "quorum.threshold",
+        ),
         // AV-397: the tier-table param rewrites the same region
         // in place — a second param source for `tiered_quorum`,
         // like `update_quorum`'s threshold. The field's initial
@@ -148500,8 +148662,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            303,
-            "AV-635 adds one instruction"
+            304,
+            "AV-637 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

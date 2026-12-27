@@ -192,6 +192,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `cancel_swap_expired(caller, escrow_id_a, escrow_id_b)` (AV-105) | `Funded` (both legs, cross-link matched, *both* expiry-eligible) | `Cancelled` (both legs) | either party (an AV-104 operator is `Unauthorized`); *both* legs must be expiry-eligible or the whole call refuses with `NotExpired` (no partial expiry); per-leg authority is the caller (AV-24 penalty keys per leg); emits `ExpiredCancelled` A→B |
 | `initialize_quorum(attestors, weights, threshold)` | `Uninitialized`| `Uninitialized` | initializer (once, before funding) |
 | `with_token_weighted_voting(snapshot)` (AV-183) | `Uninitialized`| `Uninitialized` | initializer (once, before funding); the snapshot's frozen token-balance weights land in the quorum slot — `release` needs a `threshold_bps`/10_000 weighted supermajority; mutually exclusive with plain/tiered quorum (`InvalidQuorum`); see "Token-weighted voting (AV-183)" |
+| `initialize_token_weighted_voting(attestors, balances, threshold_bps, snapshot_slot)` (AV-637) | `Uninitialized` | `Uninitialized` | initializer (once, before funding; binds the attestor registry with weights frozen from governance token balances read at `snapshot_slot` — the release threshold is derived as `ceil(threshold_bps / 10_000 * total_balance)`, not hand-filled, and the derived policy lands in the quorum slot so `attest` and the release gate work unchanged; a malformed snapshot (`threshold_bps` outside `1..=10_000`, an empty or over-`MAX_ATTESTORS` attestor set, a length mismatch, a duplicate or zero key, a zero balance, or a balance sum overflowing the `u64` weight domain) is `InvalidQuorum`, code 104, validated before any write so a rejected snapshot leaves the escrow untouched; a plain or tiered quorum already attached is `InvalidQuorum` too — mutually exclusive, one escrow one release gate; re-configuring a live escrow is `InvalidStateTransition` — no post-funding installation and no snapshot replace/amend/rotate, the frozen weights are the gate for the escrow's life); AV-637 adds the program-level `initialize_token_weighted_voting(attestors, balances, threshold_bps, snapshot_slot)` instruction (discriminator [90, 73, 133, 92, 21, 254, 126, 21]) — initializer signer, the attestors do not sign, `snapshot_slot` is provenance for the off-chain audit trail and is not persisted in the vault, no indexer event (pre-fund configuration), the quorum region written in place — no layout change; until AV-637 token-weighted voting could never be installed on chain |
 | `initialize_dual_sig()`                     | `Uninitialized`| `Uninitialized` | initializer (once, before funding) |
 | `disable_dual_sig(initializer, taker)` (AV-420) | `Funded` | — (no state change; clears `ACTIVATION_DUAL_SIG_REQUIRED_BIT` in place) | **both** parties must sign (dual-signature governance — one party alone dropping the requirement would strip the other party's revision review, so the removal itself needs both signatures; a stranger or a single party is `Unauthorized`); `Uninitialized`/`Activated`/terminal states and `Disputed` are `InvalidStateTransition`; a paused escrow fails fast (`Paused`); a plain escrow (never opted in, or already disabled) is a silent no-op success that writes nothing and emits nothing; one-way only — `with_dual_sig` stays `Uninitialized`-only, so the requirement can never be re-installed after funding; after the disable the five AV-276 conditional governance gates read the live bit and become initializer-only, while `update_quorum`/`update_attestors`/the `rotate_*` family (unconditional dual signature, never reading the bit) are unaffected, and `slash`'s dual-activation gate lifts with the bit (slash's own caller gate unchanged); a revision already settled keeps the governance it settled under; emits `DualSigDisabled` (discriminant 179), all amounts zero, except for the no-op AV-429 adds the program-level `disable_dual_sig()` instruction — the program's second disable_* instruction (after AV-428's `disable_social_recovery`) — unconditional dual-signature governance by initializer + taker (both signers required by the Anchor accounts), `Funded`-only, plain-escrow no-op that emits nothing, and the `DualSigDisabled` event only on an actual clear; the requirement bit flips in place — no layout change. |
 | `initialize_extension(max_extension_secs)` | `Uninitialized`| `Uninitialized` | initializer (once, before funding); zero bound is `InvalidExpiryExtension`; persists the extension budget (`max_extension_secs`, `extension_count` starts 0) AV-636 fixes the handler persistence for this and the other four `initialize_*` opt-ins whose handlers discarded the `mut self -> Result<Self>` builder result on the `Copy` escrow and wrote the unmodified copy back (`initialize_release_cooling`, `initialize_price_gate`, `initialize_twap_gate`, `initialize_extension`, `initialize_rent_sweep_grace` — the last also passed a stray initializer argument the builder never took): the configuration now actually installs on chain; semantics unchanged. |
@@ -10359,6 +10360,26 @@ weight `balances[i]`, the governance token balance read at
 - **No layout change**: the derived policy reuses the existing quorum
   account region, so `VAULT_FIELDS` / `VAULT_SPACE` / rent are
   untouched.
+
+AV-637 adds the program-level
+`initialize_token_weighted_voting(attestors, balances,
+threshold_bps, snapshot_slot)` instruction (discriminator
+[90, 73, 133, 92, 21, 254, 126, 21]) — the chain entry point
+for the initial binding: the initializer signs while the
+escrow is `Uninitialized`, the attestors do not sign, the
+snapshot is constructed and validated before any write (a
+malformed snapshot is `InvalidQuorum`, code 104, and leaves
+the escrow untouched), a plain or tiered quorum already
+attached is `InvalidQuorum` (mutually exclusive), installing
+after funding is `InvalidStateTransition` (no post-funding
+opt-in, and no snapshot replace/amend/rotate — the frozen
+weights are the gate for the escrow's life), `snapshot_slot`
+rides as provenance for the off-chain audit trail and is not
+persisted in the vault, and no indexer event is emitted
+(pre-fund configuration, like the other `initialize_*`
+opt-ins). Until AV-637 token-weighted voting could never be
+installed on chain. Attest and release-gate semantics are
+unchanged; no layout change.
 
 ## Token-2022 extension safety gate (AV-184)
 

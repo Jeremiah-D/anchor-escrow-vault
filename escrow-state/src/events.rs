@@ -1280,7 +1280,7 @@
 
 use crate::{
     Escrow, EscrowError, EscrowState, MilestonePlan, PriceFeed, QuorumPolicy, ReleaseLeg,
-    SlotClock, SplitConfig, Tier, TieredQuorum, VestingCurve, VestingSchedule,
+    SlotClock, SplitConfig, Tier, TieredQuorum, TokenWeightSnapshot, VestingCurve, VestingSchedule,
 };
 use crate::{AppealOutcome, BasketSettlement, OverrideValue, TemplatePreset};
 use crate::cpi::CpiError;
@@ -5658,6 +5658,18 @@ impl IndexedEscrow {
     /// is AV-630). Configuration: emits no event.
     pub fn with_tiered_quorum(mut self, tiered: TieredQuorum) -> Result<Self, EscrowError> {
         self.inner = self.inner.with_tiered_quorum(tiered)?;
+        Ok(self)
+    }
+
+    /// Attach governance-token-weighted voting (mirrors
+    /// [`Escrow::with_token_weighted_voting`], AV-183; the
+    /// wrapper itself is AV-637). Configuration: emits no
+    /// event.
+    pub fn with_token_weighted_voting(
+        mut self,
+        snapshot: TokenWeightSnapshot,
+    ) -> Result<Self, EscrowError> {
+        self.inner = self.inner.with_token_weighted_voting(snapshot)?;
         Ok(self)
     }
 
