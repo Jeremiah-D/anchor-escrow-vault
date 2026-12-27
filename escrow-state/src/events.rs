@@ -1279,8 +1279,9 @@
 //! field offset stays stable. The crate stays dependency-free.
 
 use crate::{
-    Escrow, EscrowError, EscrowState, MilestonePlan, PriceFeed, QuorumPolicy, ReleaseLeg,
-    SlotClock, SplitConfig, Tier, TieredQuorum, TokenWeightSnapshot, VestingCurve, VestingSchedule,
+    Escrow, EscrowError, EscrowState, MilestonePlan, MutualCancelAgreement, PriceFeed,
+    QuorumPolicy, ReleaseLeg, SlotClock, SplitConfig, Tier, TieredQuorum, TokenWeightSnapshot,
+    VestingCurve, VestingSchedule,
 };
 use crate::{AppealOutcome, BasketSettlement, OverrideValue, TemplatePreset};
 use crate::cpi::CpiError;
@@ -12607,6 +12608,51 @@ impl IndexedEscrow {
             Some(authority),
         );
         // AV-182: the memo note pins the total refunded amount.
+        self.stamp_memo(MemoTransition::Cancel, initializer_refund + taker_refund);
+        Ok((initializer_refund, taker_refund))
+    }
+
+    /// Cancel the escrow by mutual agreement (mirrors
+    /// [`Escrow::mutual_cancel`], AV-219; the wrapper itself is
+    /// AV-638). Emits `Cancelled` with the combined unwound
+    /// remainder in `amounts.refund`, like [`IndexedEscrow::cancel`]
+    /// — the agreed exit is the same terminal transition, reached
+    /// by both signatures instead of one. Takes no `refund_to`:
+    /// the initializer's leg is addressed to the AV-23 refund
+    /// policy destination ([`Escrow::refund_recipient`]) by
+    /// construction and the taker's leg returns to the taker, so
+    /// no caller can redirect the refund. Returns the
+    /// `(initializer_refund, taker_refund)` split (AV-148 bilateral
+    /// unwind, no AV-24 penalty — a cancel both parties signed is
+    /// not griefing). A missing party or a stranger key on either
+    /// side of `agreement` is `Unauthorized`, checked before the
+    /// state gate; an AV-104 operator satisfies neither side.
+    pub fn mutual_cancel(
+        &mut self,
+        agreement: MutualCancelAgreement,
+        mint: Option<[u8; 32]>,
+        at: u64,
+    ) -> Result<(u64, u64), EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        let result = self.inner.mutual_cancel(agreement, mint, at);
+        let (initializer_refund, taker_refund) = self.map_reentrant(result, at)?;
+        let to = self.inner.state();
+        self.push_event(
+            EscrowEventKind::Cancelled,
+            from,
+            to,
+            EventAmounts::refund(initializer_refund + taker_refund),
+            at,
+            None,
+            None,
+            None,
+            None,
+            agreement.initializer_signer,
+        );
+        // AV-182: the memo note pins the total refunded amount,
+        // the `cancel` shape.
         self.stamp_memo(MemoTransition::Cancel, initializer_refund + taker_refund);
         Ok((initializer_refund, taker_refund))
     }

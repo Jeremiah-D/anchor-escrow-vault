@@ -3375,6 +3375,80 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Cancel the escrow by mutual agreement (`Funded ->
+    /// Cancelled`, AV-638; mirrors `Escrow::mutual_cancel`, the
+    /// AV-219 pure-logic transition). Both parties sign: the
+    /// initializer and the taker are both `Signer`s in the
+    /// accounts, and the handler carries their keys as a
+    /// `MutualCancelAgreement::both` — a stranger key on either
+    /// side is `Unauthorized`, checked before the state gate, so
+    /// a stranger never learns whether an escrow is `Funded` from
+    /// the error alone. One party alone cannot reach this path
+    /// (the other signature is missing at the transaction level,
+    /// not defaulted to yes), and an AV-104 CANCEL-scoped
+    /// operator satisfies neither side — termination by agreement
+    /// is a personal act of both parties; a delegated initializer
+    /// who wants out unilaterally still has `cancel`.
+    /// AV-16: the vault token account's mint must equal the bound
+    /// `vault.mint` (`MintMismatch` otherwise); `None` on the
+    /// native-SOL path (no mint bound).
+    /// AV-23: unlike `cancel` there is no `refund_to` account —
+    /// the initializer's leg is addressed to the refund policy
+    /// destination by construction (`Escrow::refund_recipient`:
+    /// the whitelisted address when configured, otherwise the
+    /// initializer), so no caller can redirect the refund by
+    /// naming a destination; the taker's leg returns to the
+    /// taker. Settlement is the AV-148 bilateral unwind with no
+    /// AV-24 penalty — the penalty prices a taker-initiated
+    /// unilateral expiry exit, and a cancel both parties signed
+    /// is not griefing. `Disputed` escrows are refused with
+    /// `InvalidStateTransition` — a live dispute settles through
+    /// `resolve`, not through an agreed exit. Returns the
+    /// `(initializer_refund, taker_refund)` legs so the real
+    /// build can size the two refund transfers; the legs sum to
+    /// the pre-cancel remainder. Until AV-638 the agreed exit
+    /// existed only in pure logic — on chain the pair could only
+    /// use the initializer's unilateral `cancel` or wait for
+    /// expiry.
+    pub fn mutual_cancel(ctx: Context<MutualCancel>) -> Result<(u64, u64)> {
+        let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
+        let now = Clock::get()?.unix_timestamp as u64;
+        let (initializer_refund, taker_refund) = escrow
+            .mutual_cancel(
+                escrow_state::MutualCancelAgreement::both(
+                    ctx.accounts.initializer.key().to_bytes(),
+                    ctx.accounts.taker.key().to_bytes(),
+                ),
+                vault_token_mint(&ctx.accounts.vault_token_account),
+                now,
+            )
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-31: settle via `cpi_settle_refund` in the real build
+        // — `initializer_refund` to the AV-23 policy destination
+        // (`escrow.refund_recipient()`, read from the vault, never
+        // a caller-named account) and `taker_refund` back to the
+        // taker. The event's refund leg carries the combined
+        // unwind, mirroring `IndexedEscrow::mutual_cancel`.
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Cancelled,
+            from,
+            escrow.state() as u8,
+            0,
+            0,
+            initializer_refund + taker_refund,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok((initializer_refund, taker_refund))
+    }
+
     /// Cancel an expired escrow (`Funded -> Cancelled`). Either the
     /// initializer or the taker may call this once the clock (Solana
     /// clock sysvar in the real build) has passed `expires_at` plus the
@@ -25141,6 +25215,31 @@ pub struct Cancel<'info> {
     /// The real build transfers the refund to this account after the
     /// state machine's `RefundAddressMismatch` check passes.
     pub refund_to: AccountInfo<'info>,
+}
+
+/// AV-638: accounts for `mutual_cancel` — both parties sign the
+/// agreed exit. There is deliberately no `refund_to` account:
+/// the initializer's leg goes to the AV-23 refund policy
+/// destination read from the vault (`Escrow::refund_recipient`),
+/// and the taker's leg returns to the taker, so no caller can
+/// redirect either leg by swapping a destination account.
+#[derive(Accounts)]
+pub struct MutualCancel<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// The initializer, signing the agreement; the state machine
+    /// refuses a key that is not the bound initializer
+    /// (`Unauthorized`).
+    pub initializer: Signer<'info>,
+    /// The taker, signing the agreement; the state machine
+    /// refuses a key that is not the bound taker
+    /// (`Unauthorized`). An AV-104 operator cannot stand in for
+    /// either party.
+    pub taker: Signer<'info>,
+    /// CHECK: the vault's SPL token account (see `Release`). The real
+    /// build reads its `mint` for the state machine's `MintMismatch`
+    /// check; unused on the native-SOL path.
+    pub vault_token_account: AccountInfo<'info>,
 }
 
 #[derive(Accounts)]

@@ -49741,6 +49741,23 @@ pub(crate) mod anchor_idl_tests {
                             anti-phishing pin)",
         },
         InstructionSpec {
+            // AV-638: the agreed exit — the program-level entry
+            // point for the AV-219 pure-logic mutual cancel
+            // (until now both parties agreeing the deal was off
+            // had no chain path: only the initializer's
+            // unilateral `cancel` or waiting for expiry). IDL:
+            // discriminator =
+            // sha256("global:mutual_cancel")[..8]
+            // = [195, 16, 91, 169, 226, 250, 251, 154] — the
+            // Anchor instruction discriminator for the
+            // mutual_cancel handler (pinned by the discriminator
+            // test below).
+            name: "mutual_cancel",
+            params: &[],
+            method: "Escrow::mutual_cancel",
+            input_mapping: "agreement <- accounts.initializer (signer) + accounts.taker (signer), BOTH required at the transaction level and carried as MutualCancelAgreement::both(initializer, taker) — a stranger key on either side is Unauthorized, checked before the state gate so a stranger never learns whether an escrow is Funded from the error alone, and an AV-104 CANCEL-scoped operator satisfies neither side (termination by agreement is a personal act of both parties; the delegated initializer who wants out unilaterally still has cancel); now <- clock sysvar (NOT an instruction param — see module docs), doubling as the event's at; mint <- the vault token account's mint, pinned exactly like cancel (MintMismatch otherwise; None on the native-SOL path); NO refund_to account — the initializer's leg is addressed to the AV-23 refund policy destination by construction (Escrow::refund_recipient: the whitelisted address when configured, otherwise the initializer), so no caller can redirect the refund by naming a destination, and the taker's leg returns to the taker; Funded-only — Disputed and every other non-Funded state are InvalidStateTransition (a live dispute settles through resolve, not through an agreed exit), a paused escrow fails fast (Paused), and a live swap link refuses (SwapLinkActive); settlement is the AV-148 bilateral unwind with no AV-24 penalty (the penalty prices a taker-initiated unilateral expiry exit; a cancel both parties signed is not griefing) and the outstanding yield claim is voided like cancel; returns (initializer_refund, taker_refund) — the two legs sum to the pre-cancel remainder so the real build can size both refund transfers; emits the Cancelled indexer event with amounts.refund carrying the combined unwind, the cancel shape — no new event kind, no new error code, no layout / rent change (the agreement is a call-time fact, never persisted)",
+        },
+        InstructionSpec {
             name: "cancel_expired",
             params: &[],
             method: "Escrow::cancel_expired",
@@ -56095,6 +56112,9 @@ pub(crate) mod anchor_idl_tests {
             "Escrow::release_split_with_settlement_rate_oracle",
             "Escrow::release_via_cpi",
             "Escrow::cancel",
+            // AV-638: the agreed exit (the AV-219 pure-logic
+            // mutual cancel wired to the chain).
+            "Escrow::mutual_cancel",
             "Escrow::cancel_expired",
             "Escrow::cancel_partial",
             // AV-127: the audited partial-refund path.
@@ -65061,7 +65081,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65139,7 +65159,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65218,7 +65238,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65278,7 +65298,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65333,7 +65353,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65403,7 +65423,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 304, "AV-637 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -78092,6 +78112,64 @@ pub(crate) mod anchor_idl_tests {
         ] {
             assert!(idl.contains(arg), "checked-in IDL carries {arg}");
         }
+    }
+
+    #[test]
+    fn mutual_cancel_instruction_spec_pinned() {
+        // AV-638: the INSTRUCTIONS table carries the
+        // program-level entry point for the AV-219 pure-logic
+        // mutual cancel — no params, the dual-signer agreement
+        // mapping, no refund_to account, and the Funded-only /
+        // no-penalty / bilateral-unwind rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "mutual_cancel")
+            .expect("INSTRUCTIONS carries mutual_cancel");
+        assert_eq!(spec.method, "Escrow::mutual_cancel");
+        assert!(spec.params.is_empty(), "the agreed exit takes no params");
+        for phrase in [
+            "accounts.initializer (signer) + accounts.taker (signer)",
+            "MutualCancelAgreement::both(initializer, taker)",
+            "Unauthorized",
+            "AV-104 CANCEL-scoped operator satisfies neither side",
+            "NO refund_to account",
+            "Escrow::refund_recipient",
+            "Funded-only",
+            "InvalidStateTransition",
+            "no AV-24 penalty",
+            "AV-148 bilateral unwind",
+            "returns (initializer_refund, taker_refund)",
+            "Cancelled indexer event",
+            "no new event kind",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("mutual_cancel"),
+            [195, 16, 91, 169, 226, 250, 251, 154],
+            "sha256(\"global:mutual_cancel\")[..8]"
+        );
+    }
+
+    #[test]
+    fn mutual_cancel_checked_in_idl_carries_instruction() {
+        // AV-638: the checked-in IDL JSON carries the
+        // instruction with the pinned discriminator and no args
+        // (the generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"mutual_cancel\""),
+            "checked-in IDL carries mutual_cancel"
+        );
+        assert!(
+            idl.contains("[195, 16, 91, 169, 226, 250, 251, 154]"),
+            "checked-in IDL pins the AV-638 discriminator"
+        );
     }
 
     #[test]
@@ -102997,7 +103075,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 304, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 305, "no new IDL instruction");
     }
 
     #[test]
@@ -148662,8 +148740,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            304,
-            "AV-637 adds one instruction"
+            305,
+            "AV-638 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

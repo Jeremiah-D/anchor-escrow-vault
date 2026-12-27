@@ -256,6 +256,12 @@
       "args": []
     },
     {
+      "name": "mutual_cancel",
+      "discriminator": [195, 16, 91, 169, 226, 250, 251, 154],
+      "accounts": [],
+      "args": []
+    },
+    {
       "name": "cancel_expired",
       "discriminator": [248, 138, 112, 93, 177, 89, 249, 246],
       "accounts": [],

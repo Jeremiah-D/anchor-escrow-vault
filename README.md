@@ -246,6 +246,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `waive_delivery_confirmation(initializer, taker)` (AV-406) | `Funded` / `Disputed` | `Funded` / `Disputed` (no state change) | **both** parties must sign (dual-signature governance — the gate protects the initializer, the confirmation fact is the taker's to assert, so one party alone waiving it is `Unauthorized`); check order — pause → dual-signature (`Unauthorized`, code 100) → `Funded`/`Disputed`-only (`InvalidStateTransition`, code 101); **treated as confirmed, gate config untouched** — only the `delivery_confirmed` fact flips, the `delivery_confirmation` gate flag never moves, so `release` / `claim` / `release_milestone_partial` settle without `confirm_delivery` while the escrow still reads as a gated deal; an already-confirmed escrow is a silent no-op success that writes nothing and emits nothing; milestones, subscriptions, amounts, and state are untouched; emits `DeliveryConfirmationWaived` (discriminant 171), distinct from `DeliveryConfirmed` (86), except on the no-op; AV-621 adds the program-level `waive_delivery_confirmation()` instruction (discriminator [48, 116, 122, 142, 102, 157, 39, 53]) — both the initializer and the taker sign in the same call, no instruction params, the handler reads `delivery_confirmed()` before the call and emits `DeliveryConfirmationWaived` with all amounts zero only on the first transition (the `confirm_delivery` before/after rule), a refused waiver writes no state, and the gate configuration is never flipped — no single-party waiver path and no new pure logic, error code, layout or event kind |
 | `initialize_decimals(decimals)`             | `Uninitialized`| `Uninitialized` | initializer (once, before funding; `decimals` is the SPL mint's decimal places — SPL mints declare at most 9, `> 18` is rejected; `0` = no decimal metadata; display-only, never gates a transition or moves funds) |
 | `cancel(authority, refund_to)`               | `Funded`       | `Cancelled` | initializer; AV-104: a live CANCEL-scoped operator may call for the initializer instead (the `refund_to` pin is unchanged — delegation never reroutes funds); `refund_to` must equal the whitelisted address (or the initializer with no whitelist) — `RefundAddressMismatch` otherwise |
+| `mutual_cancel()` (AV-638) | `Funded` | `Cancelled` | **both** parties must sign (initializer + taker, dual-signature agreed exit — a stranger key on either side is `Unauthorized`, checked before the state gate; an AV-104 CANCEL-scoped operator satisfies neither side, termination by agreement is a personal act of both parties); `Disputed` and every other non-`Funded` state are `InvalidStateTransition` (a live dispute settles through `resolve`), a paused escrow fails fast (`Paused`), the vault token account's mint is pinned like `cancel` (`MintMismatch`); no `refund_to` account — the initializer's leg goes to the AV-23 refund policy destination (`refund_recipient()`: the whitelisted address when configured, otherwise the initializer) and the taker's leg returns to the taker, the AV-148 bilateral unwind with no AV-24 penalty (a cancel both parties signed is not griefing); returns `(initializer_refund, taker_refund)`, the legs summing to the pre-cancel remainder; emits `Cancelled` with `amounts.refund` carrying the combined unwind, the `cancel` shape; AV-638 adds the program-level `mutual_cancel()` instruction (discriminator [195, 16, 91, 169, 226, 250, 251, 154]) — the chain entry point for the AV-219 pure-logic agreed exit, which until AV-638 could not be reached on chain (the pair could only use the initializer's unilateral `cancel` or wait for expiry); no layout change |
 | `cancel_expired(authority, now, refund_to)`  | `Funded`       | `Cancelled` | initializer **or** taker, only when `now >= expires_at + grace_period` (opt-in via `with_grace_period`, `0` by default); AV-104: a live CANCEL-scoped operator may also call (either party's grant — the refund routing is unchanged); the refund still goes to the whitelisted address even when the taker calls; returns `(refund, penalty)` — a taker-initiated cancel with `penalty_bps > 0` slices an anti-griefing penalty for the initializer (see below) |
 | `cancel_partial(authority, amount, refund_to)` (AV-60) | `Funded` | `Funded` (no state change) | initializer; Funded-only; the initializer's counterpart to AV-11's partial release — reclaims a tranche of the lockup instead of streaming it to the taker; `amount == 0` is `AmountMismatch`, `amount` above the still-locked remainder is `ReleaseExceedsLocked`; the `released` counter is untouched and the locked total shrinks; `refund_to` must equal the whitelisted address (or the initializer with no whitelist) — `RefundAddressMismatch` otherwise; quorum / timelock / vesting do **not** gate it (same as `cancel`); emits `PartiallyCancelled`; returns the refunded amount |
 | `partial_refund(authority, amount, refund_to)` (AV-127) | `Funded` | `Funded` (no state change) | initializer-only (no delegation scope); Funded-only; the audited counterpart to AV-60's `cancel_partial` — reclaims a tranche of the lockup and accumulates it in the persisted `refunded` counter (`refunded_amount()`), so the refund audit trail survives serialization; `amount == 0` is `AmountMismatch`, `amount` above the still-locked remainder is the dedicated `PartialRefundExceedsLocked` (code 185); the `released` counter is untouched and the locked total shrinks; `refund_to` must equal the whitelisted address (or the initializer with no whitelist) — `RefundAddressMismatch` otherwise; quorum / timelock / vesting do **not** gate it (same as `cancel`); emits `PartialRefunded`; returns the refunded amount |
@@ -4530,9 +4531,28 @@ initializer through the AV-23 destination.
   is simply the taker whose agreement counts).
 
 No vault layout change (the agreement is a call-time fact,
-not stored state), no new error code, no IDL change, and
-no Anchor instruction is claimed for this path. (Solana:
-mutual termination.)
+not stored state) and no new error code. (Solana: mutual
+termination.)
+
+AV-638 adds the program-level `mutual_cancel()` instruction
+(discriminator [195, 16, 91, 169, 226, 250, 251, 154]) — the
+chain entry point for the agreed exit: the initializer and
+the taker both sign (both are `Signer`s in the accounts, and
+the handler carries their keys as
+`MutualCancelAgreement::both`), there is no `refund_to`
+account (the initializer's leg is addressed to the AV-23
+refund policy destination read from the vault, the taker's
+leg returns to the taker), the vault token account's mint is
+pinned like `cancel`, `now` comes from the clock sysvar, and
+the handler returns `(initializer_refund, taker_refund)` so
+the real build can size both refund transfers. It emits the
+`Cancelled` indexer event with `amounts.refund` carrying the
+combined unwind — the `cancel` shape, no new event kind —
+and AV-638 adds the matching `IndexedEscrow::mutual_cancel`
+wrapper. Until AV-638 the agreed exit existed only in pure
+logic: on chain the pair could only use the initializer's
+unilateral `cancel` (the taker's leg and the agreement
+semantics unreachable) or wait for expiry.
 
 ## Partial funding in installments (AV-220)
 
