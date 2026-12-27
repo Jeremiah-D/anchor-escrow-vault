@@ -42972,7 +42972,12 @@ let fee = self.charge_protocol_fee(net_tranche)?;
     /// Returns [`EscrowError::InvalidEventCapacity`] for `0` or a
     /// capacity above [`MAX_EVENT_HISTORY`], and
     /// [`EscrowError::InvalidStateTransition`] past `Uninitialized`.
+    /// A paused escrow fails fast ([`EscrowError::Paused`], AV-46 —
+    /// the pause can engage while still `Uninitialized` once a pause
+    /// authority is bound, so the gate is checked first like every
+    /// other builder; AV-640).
     pub fn with_event_capacity(mut self, capacity: u8) -> Result<Self, EscrowError> {
+        self.require_not_paused()?;
         match self.state {
             EscrowState::Uninitialized => {}
             _ => return Err(EscrowError::InvalidStateTransition),
@@ -55248,6 +55253,31 @@ pub(crate) mod anchor_idl_tests {
         },
 
         InstructionSpec {
+            // AV-640: the event-history ring capacity's initial
+            // installation — the program-level entry point for the
+            // AV-57 pure-logic builder. Until now the chain could
+            // only start at the default full capacity (64) and
+            // narrow the audit window after funding under
+            // dual-signature governance (`amend_event_capacity` is
+            // `Funded`-only and its handler doc says the builder
+            // owns the initial capacity), and once the ring filled
+            // the capacity froze fail-closed forever. IDL:
+            // discriminator =
+            // sha256("global:initialize_event_capacity")[..8]
+            // = [159, 192, 147, 44, 125, 94, 92, 168] — the Anchor
+            // instruction discriminator for the
+            // initialize_event_capacity handler (pinned by the
+            // discriminator test below).
+            name: "initialize_event_capacity",
+            params: &[(
+                "capacity",
+                "u8",
+                "instruction param; the initial event-history ring capacity — 1 <= K <= MAX_EVENT_HISTORY (64), 0 or above 64 is InvalidEventCapacity (code 132); the default without this instruction is the full 64",
+            )],
+            method: "Escrow::with_event_capacity",
+            input_mapping: "capacity <- param (u8); authority <- accounts.initializer (signer) — the initializer owns the audit window; Uninitialized only (InvalidStateTransition once funded — the capacity is fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation path, amend_event_capacity stays Funded-only dual-signature governance and never creates the initial set); capacity 0 or above MAX_EVENT_HISTORY (64) is InvalidEventCapacity (code 132, the AV-57 builder gate), leaving the capacity unwritten; a paused escrow fails fast (Paused); re-installing while still Uninitialized overwrites the capacity, last-wins (the builder's semantics, unchanged); only event_capacity changes — the slots, the head, the count and the total are untouched, so record_history wraps modulo the installed capacity from the first record and event_total stays monotonic; writes the 1-byte event_capacity region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once installed and funded, amend_event_capacity can resize the ring under dual-signature governance while it has not wrapped; wrapped-ring fail-closed, dual-signature and governance-delay routing semantics are unchanged",
+        },
+        InstructionSpec {
             // AV-479: revise the event-history ring capacity
             // after funding — the program-level entry point for
             // the AV-282 pure-logic revision. IDL:
@@ -56751,6 +56781,10 @@ pub(crate) mod anchor_idl_tests {
             // revision wired to the chain).
             "Escrow::amend_jury_panel_size",
 
+            // AV-640: the event-history ring capacity's initial
+            // installation (the AV-57 pure-logic builder wired to
+            // the chain).
+            "Escrow::with_event_capacity",
             // AV-479: the program-level event-history ring
             // capacity revision (the AV-282 pure-logic
             // revision wired to the chain).
@@ -56956,7 +56990,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-633 adds `initialize_milestone_due_dates`;
         // AV-634 adds `initialize_milestone_claim_deadline`;
         // AV-635 adds `initialize_milestone_late_penalty_bps`;
-        // AV-637 adds `initialize_token_weighted_voting`.)
+        // AV-637 adds `initialize_token_weighted_voting`;
+        // AV-640 adds `initialize_event_capacity`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57853,6 +57888,13 @@ pub(crate) mod anchor_idl_tests {
                 // the current size is a no-op.
                 &"amend_jury_panel_size",
 
+                // AV-640: the capacity installation carries the
+                // initial capacity (u8) — the capacity alone,
+                // fixed while Uninitialized before funding; 0 or
+                // above 64 is InvalidEventCapacity (code 132),
+                // and without it the ring starts at the default
+                // full 64.
+                &"initialize_event_capacity",
                 // AV-479: the capacity revision carries the
                 // replacement capacity (u8) — the capacity
                 // alone; the new capacity governs from the next
@@ -65083,7 +65125,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65161,7 +65203,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65240,7 +65282,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65300,7 +65342,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65355,7 +65397,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65425,7 +65467,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 305, "AV-638 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -103077,7 +103119,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 305, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 306, "no new IDL instruction");
     }
 
     #[test]
@@ -105947,6 +105989,72 @@ pub(crate) mod anchor_idl_tests {
         );
     }
 
+
+    #[test]
+    fn initialize_event_capacity_instruction_spec_pinned() {
+        // AV-640: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-57 pure-logic capacity builder —
+        // the single capacity param, the initializer-signer
+        // mapping and the Uninitialized-only / no-event rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_event_capacity")
+            .expect("INSTRUCTIONS carries initialize_event_capacity");
+        assert_eq!(spec.method, "Escrow::with_event_capacity");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "capacity");
+        assert_eq!(spec.params[0].1, "u8");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidEventCapacity",
+            "no indexer event",
+            "no post-funding installation",
+            "amend_event_capacity stays Funded-only",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_event_capacity",
+                "capacity",
+                "event_capacity"
+            )),
+            "PARAM_FIELD_MAP carries the capacity mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "initialize_event_capacity"
+            ),
+            [159, 192, 147, 44, 125, 94, 92, 168],
+            "sha256(\"global:initialize_event_capacity\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_event_capacity_checked_in_idl_carries_instruction() {
+        // AV-640: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the capacity arg (the
+        // generator in idl_json.rs derives them from the
+        // INSTRUCTIONS table above).
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_event_capacity\""),
+            "checked-in IDL carries initialize_event_capacity"
+        );
+        assert!(
+            idl.contains("[159, 192, 147, 44, 125, 94, 92, 168]"),
+            "checked-in IDL pins the AV-640 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "capacity", "type": "u8"}"#),
+            "checked-in IDL carries the capacity arg"
+        );
+    }
 
     #[test]
     fn amend_event_capacity_maps_params_to_event_capacity_field() {
@@ -113673,18 +113781,34 @@ pub(crate) mod anchor_idl_tests {
             "jury_panel_size",
         ),
 
+        // AV-640: the event-history ring capacity's initial
+        // installation writes the resident 1-byte
+        // `event_capacity` region in place — the standalone
+        // pre-fund opt-in source for the capacity (installed
+        // while Uninitialized, before `fund`; without it the
+        // ring starts at the default full 64). Only the capacity
+        // is written — the slots, the head, the count and the
+        // total are untouched, and a capacity of 0 or above 64
+        // is refused (InvalidEventCapacity, code 132) leaving it
+        // unwritten.
+        (
+            "initialize_event_capacity",
+            "capacity",
+            "event_capacity",
+        ),
         // AV-479: the post-funding event-history ring-capacity
         // revision rewrites the 1-byte `event_capacity` tail
-        // field in place — the first param source for the field.
-        // The capacity's *initial* value comes from the
-        // `with_event_capacity` builder (a state-machine method,
-        // not an instruction param, so it cannot appear in the
-        // param table); the param entry documents the revision
-        // source. Only the capacity moves — the slots, the head,
-        // the count and the total are untouched, so the retained
-        // entries survive verbatim, and the new capacity governs
-        // from the next `record_history` call while a wrapped
-        // ring never revises at all.
+        // field in place — a second param source for the field,
+        // like `amend_milestone_late_penalty_bps`'s bps. The
+        // capacity's *initial* value comes from the
+        // `initialize_event_capacity` capacity param
+        // (Uninitialized only, AV-640) or the default full 64;
+        // this entry documents the revision source. Only the
+        // capacity moves — the slots, the head, the count and
+        // the total are untouched, so the retained entries
+        // survive verbatim, and the new capacity governs from
+        // the next `record_history` call while a wrapped ring
+        // never revises at all.
         (
             "amend_event_capacity",
             "new_capacity",
@@ -148742,8 +148866,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            305,
-            "AV-638 adds one instruction"
+            306,
+            "AV-640 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

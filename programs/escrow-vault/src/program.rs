@@ -18255,6 +18255,45 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Install the event-history ring capacity before funding
+    /// (AV-640; mirrors `Escrow::with_event_capacity`, the AV-57
+    /// pure-logic builder). The initializer fixes the audit
+    /// window while the escrow is `Uninitialized` — until now the
+    /// chain could only start at the default full capacity (64)
+    /// and narrow the window after funding under dual-signature
+    /// governance (`amend_event_capacity` is `Funded`-only, and
+    /// its doc says the builder owns the initial capacity), and
+    /// once the ring filled (`event_count == event_capacity`)
+    /// the capacity froze fail-closed forever, so a narrower
+    /// pre-set window was unreachable on chain. A capacity of 0
+    /// or above `MAX_EVENT_HISTORY` (64) is
+    /// `InvalidEventCapacity` (code 132), leaving the capacity
+    /// unwritten. Re-configuring a live escrow is
+    /// `InvalidStateTransition` (no post-funding installation);
+    /// re-installing while still `Uninitialized` overwrites the
+    /// capacity, last-wins (the builder's semantics, unchanged).
+    /// A paused escrow fails fast (`Paused`). Installing writes
+    /// only `event_capacity` — the slots, the head, the count
+    /// and the total are untouched, so `record_history` wraps
+    /// modulo the installed capacity from the first record.
+    pub fn initialize_event_capacity(
+        ctx: Context<InitializeEventCapacity>,
+        capacity: u8,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_event_capacity(capacity)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 1-byte
+        // event_capacity region (the default full 64 when
+        // unconfigured), so the capacity is written in place —
+        // no realloc needed in the real build. No indexer event:
+        // pre-fund configuration, like the other `initialize_*`
+        // opt-ins.
+        Ok(())
+    }
+
     /// Revise the event-history ring capacity after funding (AV-479;
     /// mirrors `Escrow::amend_event_capacity`, the AV-282
     /// pure-logic revision). Unconditional dual-signature governance:
@@ -29498,6 +29537,20 @@ pub struct AmendJuryPanelSize<'info> {
     /// is `Unauthorized`).
     pub initializer: Signer<'info>,
     pub taker: Signer<'info>,
+}
+
+/// AV-640: accounts for `initialize_event_capacity` — the
+/// initializer installs the event-history ring capacity while the
+/// escrow is `Uninitialized` (before `fund`). The capacity rides
+/// as an instruction param, not an account.
+#[derive(Accounts)]
+pub struct InitializeEventCapacity<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer installs the ring capacity; the state
+    /// machine rejects installation once the escrow is funded and
+    /// refuses a capacity of 0 or above 64.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-479: accounts for `amend_event_capacity` — the
