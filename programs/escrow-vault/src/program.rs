@@ -19192,16 +19192,25 @@ pub mod escrow_vault {
             .withdraw_protocol_fees(ctx.accounts.authority.key().to_bytes(), amount)
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
-        // The FeeWithdrawn event carries the withdrawn amount as the
-        // fee leg and the remaining withdrawable as the refund leg.
+        // AV-642: the FeeWithdrawn event carries the withdrawn amount
+        // as the fee leg and the remaining withdrawable as the refund
+        // leg, in the full 13-argument `emit_transition` form
+        // (payout 0, caller = the withdrawing authority), mirroring
+        // `IndexedEscrow::withdraw_protocol_fees`.
         emit_transition(
             &ctx.accounts.vault,
             escrow_state::EscrowEventKind::FeeWithdrawn,
             from,
             escrow.state() as u8,
-            ctx.accounts.authority.key().to_bytes(),
+            0,
             withdrawal.amount,
             withdrawal.withdrawable,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            Some(ctx.accounts.authority.key()),
         );
         Ok(())
     }
@@ -22667,6 +22676,11 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
         let now = Clock::get()?.unix_timestamp as u64;
+        // AV-642: the swept rent moves only via the `close`
+        // constraint (and the state machine's return value); it does
+        // not enter the event's payout/fee/refund legs — all three
+        // stay zero, the `close_vault` convention — so `_rent` is
+        // bound for its semantics and deliberately unused here.
         let _rent = escrow
             .sweep_unclaimed_rent(ctx.accounts.caller.key().to_bytes(), now)
             .map_err(|e| escrow_error(e))?;
@@ -22678,9 +22692,13 @@ pub mod escrow_vault {
             escrow.state() as u8,
             0,
             0,
-            _rent,
+            0,
             now,
             None,
+            None,
+            None,
+            None,
+            Some(ctx.accounts.caller.key()),
         );
         Ok(())
     }
