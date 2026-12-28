@@ -5750,6 +5750,18 @@ pub mod escrow_vault {
     /// first, then twap > price > plain), and with no slot
     /// lock configured the wiring is byte-identical. No new
     /// instruction or event kind.
+    /// AV-641: the AV-121 claim cooldown gates the harvest on
+    /// the same clock sysvar slot, after the slot timelock and
+    /// before the TWAP/price routing — `is_claim_cooldown_eligible`
+    /// (never a param), mirroring the oracle-rated leg. A harvest
+    /// inside the window is `InvalidClaimCooldown` (code 179),
+    /// settles and takes no accrued interest, and does not
+    /// re-anchor; a successful harvest anchors the window via
+    /// `record_claim_slot(slot)` before `write_escrow`, so the
+    /// next principal claim or harvest in any denomination waits
+    /// out the same window. Cooldown 0 (the default) and the
+    /// first harvest are unaffected. No new instruction or
+    /// event kind.
     pub fn claim_interest(ctx: Context<ClaimInterest>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
@@ -5759,8 +5771,23 @@ pub mod escrow_vault {
         // TWAP/price routing, so the gates compose and the
         // taker cannot harvest the yield before the unlock
         // slot; a no-op when no slot lock is configured.
-        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
             return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-641: the AV-121 per-taker claim cooldown gates the
+        // harvest on the same clock sysvar slot — never an
+        // instruction param, same rule as the AV-116 slot lock and
+        // the oracle-rated leg. Evaluated after the slot-timelock
+        // gate and before the TWAP/price routing, so
+        // switching denomination cannot bypass the window; a
+        // harvest inside the window fails with
+        // `InvalidClaimCooldown` (code 179), settles and takes no
+        // accrued interest, and does not re-anchor the
+        // window. A no-op when no cooldown is configured, and the
+        // taker's first harvest is always eligible.
+        if !escrow.is_claim_cooldown_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::InvalidClaimCooldown));
         }
         // AV-592: route through the TWAP gate when one is
         // configured — the gate oracle account is the first
@@ -5805,6 +5832,13 @@ pub mod escrow_vault {
                 .claim_interest(ctx.accounts.taker.key().to_bytes(), now)
                 .map_err(|e| escrow_error(e))?
         };
+        // AV-641: anchor the cooldown window at this harvest's
+        // slot — the next claim (principal or harvest, any
+        // denomination) is eligible at `slot +
+        // claim_cooldown_slots`, exactly like the oracle-rated
+        // leg. Only a successful settlement reaches here, so a
+        // gate or settlement failure never anchors.
+        escrow.record_claim_slot(slot);
         write_escrow(&mut ctx.accounts.vault, &escrow);
         Ok(paid)
     }
@@ -5895,6 +5929,19 @@ pub mod escrow_vault {
     /// then twap > price > plain), and with no slot lock
     /// configured the wiring is byte-identical. No new
     /// instruction or event kind.
+    /// AV-641: the AV-121 claim cooldown gates the harvest on
+    /// the same clock sysvar slot, after the slot timelock,
+    /// before the TWAP/price routing and before the attestation
+    /// is assembled — `is_claim_cooldown_eligible` (never a
+    /// param), mirroring the oracle-rated leg. A harvest inside
+    /// the window is `InvalidClaimCooldown` (code 179), settles
+    /// and takes no accrued interest, does not consume the
+    /// attestation, and does not re-anchor; a successful harvest
+    /// anchors the window via `record_claim_slot(slot)` before
+    /// `write_escrow`, so switching denomination cannot bypass
+    /// or dodge the window. Cooldown 0 (the default) and the
+    /// first harvest are unaffected. No new instruction or
+    /// event kind.
     pub fn claim_interest_with_settlement_rate(
         ctx: Context<ClaimInterestWithSettlementRate>,
         settle_mint: Pubkey,
@@ -5916,8 +5963,24 @@ pub mod escrow_vault {
         // slot by switching denomination to this settlement
         // leg, and a gate failure does not consume the
         // attestation; a no-op when no slot lock is configured.
-        if !escrow.is_slot_unlock_eligible(Clock::get()?.slot) {
+        let slot = Clock::get()?.slot;
+        if !escrow.is_slot_unlock_eligible(slot) {
             return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-641: the AV-121 per-taker claim cooldown gates the
+        // harvest on the same clock sysvar slot — never an
+        // instruction param, same rule as the AV-116 slot lock and
+        // the oracle-rated leg. Evaluated after the slot-timelock
+        // gate and before the TWAP/price routing and before the
+        // attestation is even assembled, so switching
+        // denomination cannot bypass the window; a
+        // harvest inside the window fails with
+        // `InvalidClaimCooldown` (code 179), settles and takes no
+        // accrued interest, does not consume the attestation,
+        // and does not re-anchor the window. A no-op when no cooldown is configured, and the
+        // taker's first harvest is always eligible.
+        if !escrow.is_claim_cooldown_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::InvalidClaimCooldown));
         }
         // AV-531: the attestation's six fields ride as discrete
         // instruction params (the release_with_credential precedent:
@@ -5994,6 +6057,13 @@ pub mod escrow_vault {
                 )
                 .map_err(|e| escrow_error(e))?
         };
+        // AV-641: anchor the cooldown window at this harvest's
+        // slot — the next claim (principal or harvest, any
+        // denomination) is eligible at `slot +
+        // claim_cooldown_slots`, exactly like the oracle-rated
+        // leg. Only a successful settlement reaches here, so a
+        // gate or settlement failure never anchors.
+        escrow.record_claim_slot(slot);
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-18: `settled.payout` is the settle-unit interest payout
         // (`from == to == Funded` — a harvest never leaves `Funded`);
