@@ -1290,7 +1290,16 @@ pub mod escrow_vault {
         // leg. A gate failure consumes neither attestation nor
         // the tranche. Ungated escrows take the plain path
         // exactly as before.
-        let settled = if escrow.twap_gate().is_some() {
+        // AV-645: read the tranche's unclaimed remainder before the
+        // call — on expiry it is the refund leg of the
+        // MilestoneClaimExpired event (the pure logic moves exactly
+        // this amount to skipped; after the call the remainder
+        // read would still show it, but the pre-call read is the
+        // amount the expiry reroutes by construction).
+        let expired_refund = escrow
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let settled_result = if escrow.twap_gate().is_some() {
             let history = read_oracle_history(ctx.remaining_accounts)?;
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = TwapFeed { quote, history };
@@ -1307,7 +1316,6 @@ pub mod escrow_vault {
                     &rate_attestation,
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
@@ -1323,7 +1331,6 @@ pub mod escrow_vault {
                     &rate_attestation,
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else {
             escrow
                 .release_milestone_with_settlement_rate(
@@ -1336,7 +1343,30 @@ pub mod escrow_vault {
                     &milestone_attestation,
                     &rate_attestation,
                 )
-                .map_err(|e| escrow_error(e))?
+        };
+        // AV-645: a claim past the AV-225 deadline is not a plain
+        // error on chain — the pure logic already rerouted the
+        // unclaimed remainder to skipped before returning
+        // MilestoneClaimExpired, and an Anchor abort would roll
+        // that mutation back, wedging the walk on the expired
+        // tranche forever. Persist it, emit MilestoneClaimExpired,
+        // and return zeros so the transaction lands; every other
+        // error (gate failures included) still propagates and
+        // writes nothing.
+        let settled = match settled_result {
+            Ok(settled) => settled,
+            Err(escrow_state::EscrowError::MilestoneClaimExpired) => {
+                persist_milestone_claim_expired(
+                    &mut ctx.accounts.vault,
+                    &escrow,
+                    from,
+                    expired_refund,
+                    now,
+                    ctx.accounts.initializer.key(),
+                );
+                return Ok((0, 0, 0));
+            }
+            Err(e) => return Err(escrow_error(e)),
         };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::Release`) — see `release`.
@@ -1513,7 +1543,16 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = if let Some(feed) = &twap_feed {
+        // AV-645: read the tranche's unclaimed remainder before the
+        // call — on expiry it is the refund leg of the
+        // MilestoneClaimExpired event (the pure logic moves exactly
+        // this amount to skipped; after the call the remainder
+        // read would still show it, but the pre-call read is the
+        // amount the expiry reroutes by construction).
+        let expired_refund = escrow
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let settled_result = if let Some(feed) = &twap_feed {
             escrow
                 .release_milestone_with_settlement_rate_oracle_twap_gated(
                     ctx.accounts.initializer.key().to_bytes(),
@@ -1525,7 +1564,6 @@ pub mod escrow_vault {
                     rate,
                     feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else if let Some(feed) = &gate_feed {
             escrow
                 .release_milestone_with_settlement_rate_oracle_price_gated(
@@ -1537,7 +1575,6 @@ pub mod escrow_vault {
                     rate,
                     feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else {
             escrow
                 .release_milestone_with_settlement_rate_oracle(
@@ -1548,7 +1585,30 @@ pub mod escrow_vault {
                     ctx.accounts.payout_to.key().to_bytes(),
                     rate,
                 )
-                .map_err(|e| escrow_error(e))?
+        };
+        // AV-645: a claim past the AV-225 deadline is not a plain
+        // error on chain — the pure logic already rerouted the
+        // unclaimed remainder to skipped before returning
+        // MilestoneClaimExpired, and an Anchor abort would roll
+        // that mutation back, wedging the walk on the expired
+        // tranche forever. Persist it, emit MilestoneClaimExpired,
+        // and return zeros so the transaction lands; every other
+        // error (gate failures included) still propagates and
+        // writes nothing.
+        let settled = match settled_result {
+            Ok(settled) => settled,
+            Err(escrow_state::EscrowError::MilestoneClaimExpired) => {
+                persist_milestone_claim_expired(
+                    &mut ctx.accounts.vault,
+                    &escrow,
+                    from,
+                    expired_refund,
+                    now,
+                    ctx.accounts.initializer.key(),
+                );
+                return Ok((0, 0, 0));
+            }
+            Err(e) => return Err(escrow_error(e)),
         };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
@@ -1731,7 +1791,16 @@ pub mod escrow_vault {
         // closed (279/280/281) before any settlement runs, so a
         // dark, stale, or unreliable oracle settles nothing.
         let rate = read_oracle_settlement_rate(ctx.remaining_accounts, now)?;
-        let settled = if let Some(feed) = &twap_feed {
+        // AV-645: read the tranche's unclaimed remainder before the
+        // call — on expiry it is the refund leg of the
+        // MilestoneClaimExpired event (the pure logic moves exactly
+        // this amount to skipped; after the call the remainder
+        // read would still show it, but the pre-call read is the
+        // amount the expiry reroutes by construction).
+        let expired_refund = escrow
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let settled_result = if let Some(feed) = &twap_feed {
             escrow
                 .release_milestone_partial_with_settlement_rate_oracle_twap_gated(
                     ctx.accounts.initializer.key().to_bytes(),
@@ -1744,7 +1813,6 @@ pub mod escrow_vault {
                     rate,
                     feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else if let Some(feed) = &gate_feed {
             escrow
                 .release_milestone_partial_with_settlement_rate_oracle_price_gated(
@@ -1757,7 +1825,6 @@ pub mod escrow_vault {
                     rate,
                     feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else {
             escrow
                 .release_milestone_partial_with_settlement_rate_oracle(
@@ -1769,7 +1836,30 @@ pub mod escrow_vault {
                     ctx.accounts.payout_to.key().to_bytes(),
                     rate,
                 )
-                .map_err(|e| escrow_error(e))?
+        };
+        // AV-645: a claim past the AV-225 deadline is not a plain
+        // error on chain — the pure logic already rerouted the
+        // unclaimed remainder to skipped before returning
+        // MilestoneClaimExpired, and an Anchor abort would roll
+        // that mutation back, wedging the walk on the expired
+        // tranche forever. Persist it, emit MilestoneClaimExpired,
+        // and return zeros so the transaction lands; every other
+        // error (gate failures included) still propagates and
+        // writes nothing.
+        let settled = match settled_result {
+            Ok(settled) => settled,
+            Err(escrow_state::EscrowError::MilestoneClaimExpired) => {
+                persist_milestone_claim_expired(
+                    &mut ctx.accounts.vault,
+                    &escrow,
+                    from,
+                    expired_refund,
+                    now,
+                    ctx.accounts.initializer.key(),
+                );
+                return Ok((0, 0, 0));
+            }
+            Err(e) => return Err(escrow_error(e)),
         };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
@@ -1982,7 +2072,16 @@ pub mod escrow_vault {
         // settled partial milestone leg. A gate failure consumes
         // neither attestation nor the slice. Ungated escrows
         // take the plain path exactly as before.
-        let settled = if escrow.twap_gate().is_some() {
+        // AV-645: read the tranche's unclaimed remainder before the
+        // call — on expiry it is the refund leg of the
+        // MilestoneClaimExpired event (the pure logic moves exactly
+        // this amount to skipped; after the call the remainder
+        // read would still show it, but the pre-call read is the
+        // amount the expiry reroutes by construction).
+        let expired_refund = escrow
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let settled_result = if escrow.twap_gate().is_some() {
             let history = read_oracle_history(ctx.remaining_accounts)?;
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = TwapFeed { quote, history };
@@ -2000,7 +2099,6 @@ pub mod escrow_vault {
                     &rate_attestation,
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
@@ -2017,7 +2115,6 @@ pub mod escrow_vault {
                     &rate_attestation,
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else {
             escrow
                 .release_milestone_partial_with_settlement_rate(
@@ -2031,7 +2128,30 @@ pub mod escrow_vault {
                     &milestone_attestation,
                     &rate_attestation,
                 )
-                .map_err(|e| escrow_error(e))?
+        };
+        // AV-645: a claim past the AV-225 deadline is not a plain
+        // error on chain — the pure logic already rerouted the
+        // unclaimed remainder to skipped before returning
+        // MilestoneClaimExpired, and an Anchor abort would roll
+        // that mutation back, wedging the walk on the expired
+        // tranche forever. Persist it, emit MilestoneClaimExpired,
+        // and return zeros so the transaction lands; every other
+        // error (gate failures included) still propagates and
+        // writes nothing.
+        let settled = match settled_result {
+            Ok(settled) => settled,
+            Err(escrow_state::EscrowError::MilestoneClaimExpired) => {
+                persist_milestone_claim_expired(
+                    &mut ctx.accounts.vault,
+                    &escrow,
+                    from,
+                    expired_refund,
+                    now,
+                    ctx.accounts.initializer.key(),
+                );
+                return Ok((0, 0, 0));
+            }
+            Err(e) => return Err(escrow_error(e)),
         };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout` (`PayoutKind::MilestoneRelease`) — see `release_milestone`.
@@ -11907,7 +12027,16 @@ pub mod escrow_vault {
         // short oracle account fails closed in `read_oracle_quote`
         // before any settlement. Ungated escrows take the plain path
         // exactly as before.
-        let (payout, fee) = if escrow.twap_gate().is_some() {
+        // AV-645: read the tranche's unclaimed remainder before the
+        // call — on expiry it is the refund leg of the
+        // MilestoneClaimExpired event (the pure logic moves exactly
+        // this amount to skipped; after the call the remainder
+        // read would still show it, but the pre-call read is the
+        // amount the expiry reroutes by construction).
+        let expired_refund = escrow
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let payout_result = if escrow.twap_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let history = read_oracle_history(ctx.remaining_accounts)?;
             let feed = TwapFeed { quote, history };
@@ -11921,7 +12050,6 @@ pub mod escrow_vault {
                     ctx.accounts.payout_to.key().to_bytes(),
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
@@ -11934,7 +12062,6 @@ pub mod escrow_vault {
                     ctx.accounts.payout_to.key().to_bytes(),
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else {
             escrow
                 .release_milestone(
@@ -11944,7 +12071,30 @@ pub mod escrow_vault {
                     vault_token_mint(&ctx.accounts.vault_token_account),
                     ctx.accounts.payout_to.key().to_bytes(),
                 )
-                .map_err(|e| escrow_error(e))?
+        };
+        // AV-645: a claim past the AV-225 deadline is not a plain
+        // error on chain — the pure logic already rerouted the
+        // unclaimed remainder to skipped before returning
+        // MilestoneClaimExpired, and an Anchor abort would roll
+        // that mutation back, wedging the walk on the expired
+        // tranche forever. Persist it, emit MilestoneClaimExpired,
+        // and return zeros so the transaction lands; every other
+        // error (gate failures included) still propagates and
+        // writes nothing.
+        let (payout, fee) = match payout_result {
+            Ok(payout_fee) => payout_fee,
+            Err(escrow_state::EscrowError::MilestoneClaimExpired) => {
+                persist_milestone_claim_expired(
+                    &mut ctx.accounts.vault,
+                    &escrow,
+                    from,
+                    expired_refund,
+                    now,
+                    ctx.accounts.initializer.key(),
+                );
+                return Ok((0, 0));
+            }
+            Err(e) => return Err(escrow_error(e)),
         };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout`
@@ -12059,7 +12209,16 @@ pub mod escrow_vault {
         // oracle account fails closed in `read_oracle_quote`
         // before any settlement. Ungated escrows take the plain
         // verified path exactly as before.
-        let (payout, fee) = if escrow.twap_gate().is_some() {
+        // AV-645: read the tranche's unclaimed remainder before the
+        // call — on expiry it is the refund leg of the
+        // MilestoneClaimExpired event (the pure logic moves exactly
+        // this amount to skipped; after the call the remainder
+        // read would still show it, but the pre-call read is the
+        // amount the expiry reroutes by construction).
+        let expired_refund = escrow
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let payout_result = if escrow.twap_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let history = read_oracle_history(ctx.remaining_accounts)?;
             let feed = TwapFeed { quote, history };
@@ -12075,7 +12234,6 @@ pub mod escrow_vault {
                     &attestation,
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
@@ -12090,7 +12248,6 @@ pub mod escrow_vault {
                     &attestation,
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else {
             escrow
                 .release_milestone_verified(
@@ -12102,7 +12259,30 @@ pub mod escrow_vault {
                     vault_key.to_bytes(),
                     &attestation,
                 )
-                .map_err(|e| escrow_error(e))?
+        };
+        // AV-645: a claim past the AV-225 deadline is not a plain
+        // error on chain — the pure logic already rerouted the
+        // unclaimed remainder to skipped before returning
+        // MilestoneClaimExpired, and an Anchor abort would roll
+        // that mutation back, wedging the walk on the expired
+        // tranche forever. Persist it, emit MilestoneClaimExpired,
+        // and return zeros so the transaction lands; every other
+        // error (gate failures included) still propagates and
+        // writes nothing.
+        let (payout, fee) = match payout_result {
+            Ok(payout_fee) => payout_fee,
+            Err(escrow_state::EscrowError::MilestoneClaimExpired) => {
+                persist_milestone_claim_expired(
+                    &mut ctx.accounts.vault,
+                    &escrow,
+                    from,
+                    expired_refund,
+                    now,
+                    ctx.accounts.initializer.key(),
+                );
+                return Ok((0, 0));
+            }
+            Err(e) => return Err(escrow_error(e)),
         };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout`
@@ -12168,9 +12348,13 @@ pub mod escrow_vault {
     /// `MilestoneVerifierRequired` — there is no verified partial
     /// path; the attested settled legs are the verifier-bound
     /// slice routes. A slice past the AV-225 claim deadline
-    /// returns `MilestoneClaimExpired` and writes no state (the
-    /// settlement legs' shape: the error maps straight back, no
-    /// write-on-error). Emits `MilestonePartiallyClaimed` (no new
+    /// persists the expiry instead of erroring (AV-645: the
+    /// unclaimed remainder lands in skipped, a
+    /// `MilestoneClaimExpired` event emits with that remainder as
+    /// refund, and the handler returns `(0, 0)` so the transaction
+    /// lands — the pre-AV-645 no-write-on-error shape rolled the
+    /// reroute back and wedged the walk). Emits
+    /// `MilestonePartiallyClaimed` (no new
     /// event kind — the partial family keeps its partial event,
     /// the AV-229 precedent; a slice is not a tranche release, so
     /// it never emits `MilestoneReleased`) with the funded-unit
@@ -12205,7 +12389,16 @@ pub mod escrow_vault {
         // configured, so the TWAP gate takes precedence in routing.
         // Ungated escrows take the plain path and need no remaining
         // account.
-        let (payout, fee) = if escrow.twap_gate().is_some() {
+        // AV-645: read the tranche's unclaimed remainder before the
+        // call — on expiry it is the refund leg of the
+        // MilestoneClaimExpired event (the pure logic moves exactly
+        // this amount to skipped; after the call the remainder
+        // read would still show it, but the pre-call read is the
+        // amount the expiry reroutes by construction).
+        let expired_refund = escrow
+            .milestone_partial_remaining_at(index as usize)
+            .unwrap_or(0);
+        let payout_result = if escrow.twap_gate().is_some() {
             let history = read_oracle_history(ctx.remaining_accounts)?;
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = TwapFeed { quote, history };
@@ -12220,7 +12413,6 @@ pub mod escrow_vault {
                     ctx.accounts.payout_to.key().to_bytes(),
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else if escrow.price_gate().is_some() {
             let quote = read_oracle_quote(ctx.remaining_accounts)?;
             let feed = QuoteFeed(quote);
@@ -12234,7 +12426,6 @@ pub mod escrow_vault {
                     ctx.accounts.payout_to.key().to_bytes(),
                     &feed,
                 )
-                .map_err(|e| escrow_error(e))?
         } else {
             escrow
                 .release_milestone_partial(
@@ -12245,7 +12436,30 @@ pub mod escrow_vault {
                     vault_token_mint(&ctx.accounts.vault_token_account),
                     ctx.accounts.payout_to.key().to_bytes(),
                 )
-                .map_err(|e| escrow_error(e))?
+        };
+        // AV-645: a claim past the AV-225 deadline is not a plain
+        // error on chain — the pure logic already rerouted the
+        // unclaimed remainder to skipped before returning
+        // MilestoneClaimExpired, and an Anchor abort would roll
+        // that mutation back, wedging the walk on the expired
+        // tranche forever. Persist it, emit MilestoneClaimExpired,
+        // and return zeros so the transaction lands; every other
+        // error (gate failures included) still propagates and
+        // writes nothing.
+        let (payout, fee) = match payout_result {
+            Ok(payout_fee) => payout_fee,
+            Err(escrow_state::EscrowError::MilestoneClaimExpired) => {
+                persist_milestone_claim_expired(
+                    &mut ctx.accounts.vault,
+                    &escrow,
+                    from,
+                    expired_refund,
+                    now,
+                    ctx.accounts.initializer.key(),
+                );
+                return Ok((0, 0));
+            }
+            Err(e) => return Err(escrow_error(e)),
         };
         write_escrow(&mut ctx.accounts.vault, &escrow);
         // AV-31: settle via `cpi_settle_payout`
@@ -30740,6 +30954,52 @@ fn write_escrow(_vault: &mut Account<Vault>, _escrow: &escrow_state::Escrow) {
 /// audit on a `Released` event whose payout flowed through a
 /// third-party program (`None` on every other kind), mirroring
 /// `escrow_state::EscrowEvent::cpi`.
+/// AV-645: persist a milestone claim-deadline expiry on chain.
+///
+/// The pure logic's expiry path is mutation-plus-error: it marks
+/// the tranche skipped and reroutes the unclaimed remainder to
+/// the refundable balance, then returns
+/// `EscrowError::MilestoneClaimExpired`. A handler that maps that
+/// error straight back aborts the Anchor transaction, rolling the
+/// reroute back — the tranche never lands in skipped, the
+/// in-order walk stays wedged on it, and no indexer ever sees the
+/// expiry. Every milestone release handler therefore catches
+/// that one error, calls this helper, and returns zeros: the
+/// skipped mutation is written, `MilestoneClaimExpired` emits
+/// with payout/fee zero and the pre-call unclaimed remainder as
+/// refund (mirroring `IndexedEscrow`, whose event additionally
+/// carries the tranche index — the skeleton `EscrowVaultEvent`
+/// has no index field, so indexers locate the tranche from the
+/// refund amount and the vault plan), caller is the initializer
+/// who attempted the claim, and from == to (expiry moves no
+/// lifecycle state). Gate failures and every other error never
+/// reach this helper: they propagate and write nothing.
+fn persist_milestone_claim_expired(
+    vault: &mut Account<Vault>,
+    escrow: &escrow_state::Escrow,
+    from_state: u8,
+    refund: u64,
+    at: u64,
+    caller: Pubkey,
+) {
+    write_escrow(vault, escrow);
+    emit_transition(
+        vault,
+        escrow_state::EscrowEventKind::MilestoneClaimExpired,
+        from_state,
+        escrow.state() as u8,
+        0,
+        0,
+        refund,
+        at,
+        None,
+        None,
+        None,
+        None,
+        Some(caller),
+    );
+}
+
 fn emit_transition(
     vault: &Account<Vault>,
     kind: escrow_state::EscrowEventKind,
