@@ -22260,6 +22260,59 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Link an upstream escrow to a downstream escrow as a funding
+    /// chain (AV-643; mirrors `escrow_state::link_chain`, the AV-223
+    /// pure logic). One-way: only vault A is written — its 33-byte
+    /// `chain_link` region records the downstream escrow id, and B
+    /// carries no back-link, so B is not even an account here. A
+    /// must be `Uninitialized` (`InvalidStateTransition` otherwise);
+    /// party-only — the caller must be one of A's two parties, an
+    /// AV-104 operator is `Unauthorized` (the delegation slot is
+    /// never consulted). A second link is `ChainLinkActive` (code
+    /// 353; there is no unlink — only A's terminal cancel / expiry /
+    /// dispute paths break the chain), a live swap-linked A is
+    /// refused (`SwapLinkActive`), and a zero or self-referential id
+    /// is `InvalidChainLink` (code 354). B's partial-funding opt-in
+    /// and state are not judged at link time — `release_chain`
+    /// enforces them when A's settlement diverts. Emits
+    /// `ChainLinked` on vault A (from == to == Uninitialized, zero
+    /// amounts, actor = caller), mirroring
+    /// `IndexedEscrow::link_chain_pair`.
+    pub fn link_chain(
+        ctx: Context<LinkChain>,
+        escrow_id_a: [u8; 32],
+        escrow_id_b: [u8; 32],
+    ) -> Result<()> {
+        let mut escrow_a = read_escrow(&ctx.accounts.vault_a);
+        let state = escrow_a.state() as u8;
+        escrow_state::link_chain(
+            &mut escrow_a,
+            ctx.accounts.caller.key().to_bytes(),
+            escrow_id_a,
+            escrow_id_b,
+        )
+        .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault_a, &escrow_a);
+        // Writes `vault.chain_link` in place in the real build
+        // (33 bytes, always reserved, zeroed when `None`).
+        emit_transition(
+            &ctx.accounts.vault_a,
+            escrow_state::EscrowEventKind::ChainLinked,
+            state,
+            state,
+            0,
+            0,
+            0,
+            Clock::get()?.unix_timestamp as u64,
+            None,
+            None,
+            None,
+            None,
+            Some(ctx.accounts.caller.key()),
+        );
+        Ok(())
+    }
+
     /// Release both legs of a linked swap pair atomically (AV-105;
     /// mirrors `escrow_state::release_swap`). Either leg failing
     /// rolls the whole release back (the two-phase run emits nothing
@@ -25582,6 +25635,20 @@ pub struct LinkSwap<'info> {
     /// requires both parties as signers (the pure-logic layer models
     /// this dual-party authorization).
     pub counterparty: Signer<'info>,
+}
+
+/// AV-643: link an upstream escrow to a downstream escrow as a
+/// funding chain (mirrors `escrow_state::link_chain`). One-way:
+/// only vault A is written, so the downstream vault B is not an
+/// account — its id rides as the `escrow_id_b` instruction param
+/// and B carries no back-link.
+#[derive(Accounts)]
+pub struct LinkChain<'info> {
+    #[account(mut)]
+    pub vault_a: Account<'info, Vault>,
+    /// One of A's two parties; the state machine enforces the
+    /// party-only rule (an AV-104 operator is `Unauthorized`).
+    pub caller: Signer<'info>,
 }
 
 /// AV-105: release both legs of a linked swap pair atomically

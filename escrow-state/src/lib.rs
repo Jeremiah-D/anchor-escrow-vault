@@ -53221,6 +53221,28 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "escrow_id_a / escrow_id_b / amount_a / amount_b <- params; caller <- accounts.caller (signer) — party-only: must be one of the two parties, an AV-104 operator is Unauthorized (the delegation slot is never consulted); vault_a / vault_b <- accounts.vault_a / accounts.vault_b (mut); both vaults paused-first (Paused); both Uninitialized (InvalidStateTransition otherwise); both unlinked (SwapLinkActive, code 163, otherwise — there is no unlink); zero or duplicate ids, or non-mirrored parties (leg A's initializer must be leg B's taker and vice versa), are InvalidSwapParties (code 161); the 33-byte swap_link region is written in place on each vault; emits the SwapLinked indexer event on each leg (from == to == Uninitialized, actor = the linking party)",
         },
         InstructionSpec {
+            // AV-643: link an upstream escrow to a downstream
+            // escrow as a funding chain (the pre-fund setup step —
+            // A must be Uninitialized; one-way, only A is written).
+            // IDL: sha256("global:link_chain")[..8] — the Anchor
+            // instruction discriminator for the link_chain handler.
+            name: "link_chain",
+            params: &[
+                (
+                    "escrow_id_a",
+                    "[u8; 32]",
+                    "instruction param; the caller-supplied id of upstream leg A (the escrow has no id field) — validated non-zero and distinct from escrow_id_b, never persisted",
+                ),
+                (
+                    "escrow_id_b",
+                    "[u8; 32]",
+                    "instruction param; the caller-supplied id of downstream leg B — persisted into leg A's 33-byte chain_link region (B carries no back-link and is not an account)",
+                ),
+            ],
+            method: "crate::link_chain",
+            input_mapping: "escrow_id_a / escrow_id_b <- params; caller <- accounts.caller (signer) — party-only: must be one of A's two parties, an AV-104 operator is Unauthorized (the delegation slot is never consulted); vault_a <- accounts.vault_a (mut) — the downstream vault B is not an account, the link is one-way and writes only A; A paused-first (Paused, before the party check); A Uninitialized (InvalidStateTransition otherwise); A not already chain-linked (ChainLinkActive, code 353, otherwise — there is no unlink, only A's terminal cancel / expiry / dispute paths break the chain); a live swap-linked A is refused (SwapLinkActive, code 163 — one escrow, one settlement linkage); zero or duplicate ids are InvalidChainLink (code 354); B's partial-funding opt-in and state are not judged at link time (release_chain enforces them when A's settlement diverts); the 33-byte chain_link region is written in place on vault A; emits the ChainLinked indexer event on vault A (from == to == Uninitialized, zero amounts, actor = the linking party)",
+        },
+        InstructionSpec {
             // AV-105: release both legs of a linked swap pair
             // atomically — either leg failing rolls the whole release
             // back. IDL: sha256("global:release_swap")[..8] — the
@@ -56405,6 +56427,9 @@ pub(crate) mod anchor_idl_tests {
             // pre-fund, then release / cancel / expire-cancel both
             // legs as one atomic settlement.
             "crate::link_swap",
+            // AV-643: the one-way funding-chain link (the AV-223
+            // pure logic wired to the chain).
+            "crate::link_chain",
             "crate::release_swap",
             "crate::cancel_swap",
             "crate::cancel_swap_expired",
@@ -56991,7 +57016,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-634 adds `initialize_milestone_claim_deadline`;
         // AV-635 adds `initialize_milestone_late_penalty_bps`;
         // AV-637 adds `initialize_token_weighted_voting`;
-        // AV-640 adds `initialize_event_capacity`.)
+        // AV-640 adds `initialize_event_capacity`;
+        // AV-643 adds `link_chain`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57324,6 +57350,10 @@ pub(crate) mod anchor_idl_tests {
                 // amounts; the settlement legs are consumed at call
                 // time).
                 &"link_swap",
+                // AV-643: the funding-chain link carries the two
+                // leg ids (A validated, B persisted into A's
+                // chain_link region; B is not an account).
+                &"link_chain",
                 &"release_swap",
                 &"cancel_swap",
                 &"cancel_swap_expired",
@@ -65125,7 +65155,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 307, "AV-643 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65203,7 +65233,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 307, "AV-643 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65282,7 +65312,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 307, "AV-643 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65342,7 +65372,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 307, "AV-643 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65397,7 +65427,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 307, "AV-643 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65467,7 +65497,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 306, "AV-640 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 307, "AV-643 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -103119,7 +103149,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 306, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 307, "no new IDL instruction");
     }
 
     #[test]
@@ -111727,6 +111757,11 @@ pub(crate) mod anchor_idl_tests {
         // `ExpiredCancelled` events.
         ("link_swap", "amount_a"),
         ("link_swap", "amount_b"),
+        // AV-643: the upstream id is validated (non-zero, distinct
+        // from the downstream id) and never persisted — only
+        // escrow_id_b lands, in A's chain_link region (see
+        // PARAM_FIELD_MAP).
+        ("link_chain", "escrow_id_a"),
         ("release_swap", "escrow_id_a"),
         ("release_swap", "escrow_id_b"),
         ("release_swap", "amount_a"),
@@ -112690,6 +112725,13 @@ pub(crate) mod anchor_idl_tests {
         // `released` above).
         ("link_swap", "escrow_id_b", "swap_link"),
         ("link_swap", "escrow_id_a", "swap_link"),
+        // AV-643: `link_chain` writes the downstream id into A's
+        // chain_link region — one-way, B carries no back-link, so
+        // escrow_id_b is the field's only param source (escrow_id_a
+        // is transient, see TRANSIENT_PARAMS). The field was a
+        // FIELD_SOURCES entry until this instruction param-sourced
+        // it, like `rent_payer` under AV-484.
+        ("link_chain", "escrow_id_b", "chain_link"),
         // AV-106: the pool-payout amount accumulates into
         // `pool_payout_paid` — the accumulator pattern, like
         // `release`'s `amount` into `released`. The beneficiary is
@@ -114626,20 +114668,15 @@ pub(crate) mod anchor_idl_tests {
         // param-sourced (see PARAM_FIELD_MAP), like
         // `settlement_mint`, so it is not listed here: every
         // field gets exactly one source kind.
-        // AV-223: the funding-chain downstream link — `None` by
-        // `initialize` (unchained); set by `link_chain`
-        // (Uninitialized only, non-zero downstream id); read by
-        // `release_chain` as the diversion target and cleared by
-        // the terminal cancel / expiry / dispute paths when the
-        // chain breaks. Same field-source rationale as above.
-        (
-            "chain_link",
-            "None by initialize; set by link_chain \
-             (Uninitialized only, non-zero downstream id); read by \
-             release_chain as the diversion target; cleared by \
-             cancel, expire_cancel_locked and resolve when the \
-             chain breaks",
-        ),
+        // AV-223 / AV-643: the funding-chain downstream link was a
+        // field source (`None` by `initialize`; set by `link_chain`,
+        // Uninitialized only, non-zero downstream id; read by
+        // `release_chain` as the diversion target; cleared by
+        // cancel, expire_cancel_locked and resolve when the chain
+        // breaks) until AV-643 added the `link_chain` instruction
+        // param that writes it — the field is now param-sourced
+        // (see PARAM_FIELD_MAP), like `rent_payer`, so it is not
+        // listed here: every field gets exactly one source kind.
         // AV-451: no field source for `milestone_claim_deadlines` —
         // the field is param-sourced (see PARAM_FIELD_MAP): the
         // AV-451 revision maps both its params here, and the AV-225
@@ -148866,8 +148903,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            306,
-            "AV-640 adds one instruction"
+            307,
+            "AV-643 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

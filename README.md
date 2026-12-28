@@ -188,6 +188,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `amend_delegation_scopes(caller, new_scopes)` (AV-296) | `Uninitialized`/`Funded` | — (no state change; rewrites `scopes` in place) | **either** party may revise (the same party power as granting, renewing and revising the cap — a stranger or the operator themselves is `Unauthorized`); a paused escrow fails fast (`Paused`); no live grant is `InvalidDelegation` (code 160); the new bitmap must pass `validate_delegation_scopes` (non-empty, within `DELEGATION_SCOPE_MASK` — an empty bitmap or unknown bits are `InvalidDelegation` fail-closed, leaving the original bitmap untouched); revising to the current bitmap is a no-op (succeeds, writes nothing, emits no event, paralleling `rotate_arbiter`); only `scopes` changes — the operator, spend cap, `spent` and expiry window are untouched, so the new bitmap governs from the next operator call (`require_scoped_authority` reads the live bitmap on every `fund` / `release` / `cancel` call, so narrowing revokes a power at once while widening grants it at once, and a call already settled is never re-judged); orthogonal to `amend_delegation_spend_cap` (that is the volume bound, this item is the scope bitmap) and to AV-104 (that is the grant mechanism itself, this item is the scope revision); emits no event AV-492 adds the program-level `amend_delegation_scopes(new_scopes)` instruction (discriminator [88, 193, 103, 254, 0, 9, 19, 44]) — either-party governance (single signer), `Uninitialized`/`Funded`-only, no delay path (no `GovernanceAction` variant covers it), the new bitmap rides as a single `u32` param and no event is emitted; the scopes field is rewritten in place — no layout change. |
 | `rotate_delegation_delegate(caller, new_delegate)` (AV-301) | `Uninitialized`/`Funded` | — (no state change; rewrites `delegate` in place) | **either** party may rotate (the same party power as granting, renewing and revising the cap and scopes — a stranger or the operator themselves is `Unauthorized`); a paused escrow fails fast (`Paused`); no live grant is `InvalidDelegation` (code 160); the new delegate must be a non-zero key (a zero key is `InvalidDelegation` fail-closed, leaving the original delegate untouched); rotating to the current delegate is a no-op (succeeds, writes nothing, emits no event, paralleling the capped re-grant no-op); only `delegate` changes — the scopes, spend cap, `spent` and expiry window are untouched, and `spent` is never cleared (the rotation is an identity change, not a re-authorization — reusing the `delegate_authority` re-grant path would reset `spent` to `0` and launder the settled volume out of the cap, so the cap keeps binding the grant's cumulative volume under the new operator); the new operator is effective from the next operator call and the old operator loses power at once (`require_scoped_authority` reads the live delegate on every `fund` / `release` / `cancel` call, and a call already settled is never re-judged); orthogonal to `renew_delegation` (that is the expiry window, this item is the operator identity), to `amend_delegation_spend_cap` (that is the volume bound, this item is the identity), to `amend_delegation_scopes` (that is the scope bitmap, this item is the identity) and to AV-104 (that is the grant mechanism itself, this item is the identity rotation); emits no event |
 | `link_swap(caller, escrow_id_a, escrow_id_b, amount_a, amount_b)` (AV-105) | `Uninitialized` (both legs) | — (no state change; writes each vault's counterparty id) | **one of the two parties** (an AV-104 operator is `Unauthorized`); mirrored parties required (`InvalidSwapParties` code 161 — zero/duplicate counterparty id is the same code); leg amounts must equal the locked amounts (`InvalidSwapAmounts` code 162); already-linked is `SwapLinkActive` (code 163); on-chain requires *both* parties as signers; emits `SwapLinked` on each vault |
+| `link_chain(caller, escrow_id_a, escrow_id_b)` (AV-643) | `Uninitialized` (leg A) | — (no state change; writes the downstream id into A's `chain_link`) | **one of A's two parties** (an AV-104 operator is `Unauthorized` — the delegation slot is never consulted); one-way: only vault A is written and B is not an account (no back-link); already chain-linked is `ChainLinkActive` (code 353 — there is no unlink, only A's terminal cancel / expiry / dispute paths break the chain); a live swap-linked A is `SwapLinkActive` (code 163); zero or self-referential ids are `InvalidChainLink` (code 354); B's partial-funding opt-in and state are not judged at link time (`release_chain` enforces them when A's settlement diverts); a paused A fails fast (`Paused`, before the party check); AV-643 adds the program-level `link_chain(escrow_id_a, escrow_id_b)` instruction (discriminator [178, 131, 234, 187, 245, 235, 140, 101]) — vault A mut + caller signer, the 33-byte `chain_link` region written in place, no layout change; emits `ChainLinked` (discriminant 87) on vault A, from == to == `Uninitialized`, zero amounts, actor = caller |
 | `release_swap(caller, escrow_id_a, escrow_id_b, amount_a, amount_b)` (AV-105) | `Funded` (both legs, cross-link matched) | `Funded` (partial) / `Released` (cumulative full), per leg | **party-only** — an AV-104 operator is `Unauthorized`; each leg runs under *its own* initializer (on-chain requires both parties as signers); two-phase atomic — either leg failing returns the single-side error with both escrows untouched and zero events; emits `Released` A→B |
 | `cancel_swap(caller, escrow_id_a, escrow_id_b)` (AV-105) | `Funded` (both legs, cross-link matched) | `Cancelled` (both legs) | caller must be the initializer of at least one leg (party-only — a stranger or AV-104 operator is `Unauthorized`; on-chain requires both parties as signers); two-phase atomic like `release_swap`; emits `Cancelled` A→B |
 | `cancel_swap_expired(caller, escrow_id_a, escrow_id_b)` (AV-105) | `Funded` (both legs, cross-link matched, *both* expiry-eligible) | `Cancelled` (both legs) | either party (an AV-104 operator is `Unauthorized`); *both* legs must be expiry-eligible or the whole call refuses with `NotExpired` (no partial expiry); per-leg authority is the caller (AV-24 penalty keys per leg); emits `ExpiredCancelled` A→B |
@@ -4709,6 +4710,25 @@ flips it to Funded at that moment; whatever A releases
 beyond B's remaining need follows A's normal release
 path to the taker.
 
+- **On-chain link (AV-643)**: `link_chain(escrow_id_a,
+  escrow_id_b)` (discriminator [178, 131, 234, 187, 245, 235,
+  140, 101]) is the Anchor entry point for the AV-223 link —
+  vault A mut + caller signer, and B is not an account: the
+  link is one-way, only A's 33-byte `chain_link` region is
+  written in place (no layout change, no back-link). A must
+  be `Uninitialized`; party-only (an AV-104 operator is
+  `Unauthorized`); a second link is `ChainLinkActive` (code
+  353), a live swap-linked A is `SwapLinkActive` (code 163),
+  zero or self-referential ids are `InvalidChainLink` (code
+  354), and a paused A fails fast before the party check.
+  B's partial-funding opt-in and state are not judged at
+  link time — `release_chain` enforces them when A's
+  settlement diverts. Emits `ChainLinked` (discriminant 87)
+  on vault A, from == to == `Uninitialized`, zero amounts,
+  actor = caller. There is still no `release_chain`
+  instruction (a separate item) and no unlink instruction —
+  the chain breaks only on A's terminal cancel / expiry /
+  dispute paths.
 - The diversion reuses the `fund` check order (pause,
   reentrancy, amount) and B's partial-funding gate: a
   downstream that does not accept installments refuses
@@ -4758,8 +4778,8 @@ path to the taker.
   takes zero; non-partial-funding B refuses atomically),
   and the refund direction stays ungated (cancel /
   expiry / dispute break the chain with no price
-  condition). The chain ops are state-machine entry
-  points today — there is no Anchor `release_chain`
+  condition). The chain release is a state-machine entry
+  point today — there is no Anchor `release_chain`
   instruction or IDL entry yet — so the gate is enforced
   at this entry point, which any future handler must
   route through when A is gated (oracle account via the

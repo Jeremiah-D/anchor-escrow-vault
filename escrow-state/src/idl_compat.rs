@@ -1611,12 +1611,13 @@ mod idl_compat_tests {
         // AV-637 adds `initialize_token_weighted_voting`;
         // AV-638 adds `mutual_cancel`;
         // AV-640 adds `initialize_event_capacity`;
+        // AV-643 adds `link_chain`;
         // the checked-in file diffed against itself has no changes
         // (exercises the parser on the production artifact).
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         let spec = parse_idl(&idl).expect("parse checked-in IDL");
-        assert_eq!(spec.instructions.len(), 306);
+        assert_eq!(spec.instructions.len(), 307);
         // AV-179 adds 4 upgrade-authority errors; AV-180 adds 4
         // freeze-authority errors; AV-184 adds UnsafeMint; AV-186 adds
         // 5 HTLC errors; AV-187 adds 2 NFT-escrow errors; AV-188 adds
