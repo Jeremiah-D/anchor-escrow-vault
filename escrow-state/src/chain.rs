@@ -528,13 +528,11 @@ pub fn release_chain_price_gated(
 /// refund direction is deliberately ungated: A's cancel /
 /// expiry / dispute paths break the chain with no slot
 /// condition, so a party can always unwind — the gate guards
-/// settlement, never the exit. There is no Anchor
-/// `release_chain` instruction yet, so the gate is enforced
-/// at this entry point, which any future handler must route
-/// through (evaluating the slot check at the clock sysvar
-/// slot, never an instruction param, before any TWAP/price
-/// routing so the slot lock composes with either market
-/// gate).
+/// settlement, never the exit. The Anchor `release_chain`
+/// handler (AV-644) enforces the same check at the clock
+/// sysvar slot — never an instruction param — before any
+/// TWAP/price routing, so the slot lock composes with either
+/// market gate.
 #[allow(clippy::too_many_arguments)]
 pub fn release_chain_slot_gated(
     a: &mut Escrow,

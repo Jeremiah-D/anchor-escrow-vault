@@ -1322,6 +1322,16 @@
       ]
     },
     {
+      "name": "release_chain",
+      "discriminator": [116, 171, 210, 166, 186, 48, 48, 196],
+      "accounts": [],
+      "args": [
+        {"name": "escrow_id_a", "type": {"array": ["u8", 32]}},
+        {"name": "escrow_id_b", "type": {"array": ["u8", 32]}},
+        {"name": "amount", "type": "u64"}
+      ]
+    },
+    {
       "name": "release_swap",
       "discriminator": [61, 205, 84, 196, 165, 106, 157, 210],
       "accounts": [],

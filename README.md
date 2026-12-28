@@ -189,6 +189,7 @@ Anchor.toml                 # Anchor project config (devnet placeholder)
 | `rotate_delegation_delegate(caller, new_delegate)` (AV-301) | `Uninitialized`/`Funded` | — (no state change; rewrites `delegate` in place) | **either** party may rotate (the same party power as granting, renewing and revising the cap and scopes — a stranger or the operator themselves is `Unauthorized`); a paused escrow fails fast (`Paused`); no live grant is `InvalidDelegation` (code 160); the new delegate must be a non-zero key (a zero key is `InvalidDelegation` fail-closed, leaving the original delegate untouched); rotating to the current delegate is a no-op (succeeds, writes nothing, emits no event, paralleling the capped re-grant no-op); only `delegate` changes — the scopes, spend cap, `spent` and expiry window are untouched, and `spent` is never cleared (the rotation is an identity change, not a re-authorization — reusing the `delegate_authority` re-grant path would reset `spent` to `0` and launder the settled volume out of the cap, so the cap keeps binding the grant's cumulative volume under the new operator); the new operator is effective from the next operator call and the old operator loses power at once (`require_scoped_authority` reads the live delegate on every `fund` / `release` / `cancel` call, and a call already settled is never re-judged); orthogonal to `renew_delegation` (that is the expiry window, this item is the operator identity), to `amend_delegation_spend_cap` (that is the volume bound, this item is the identity), to `amend_delegation_scopes` (that is the scope bitmap, this item is the identity) and to AV-104 (that is the grant mechanism itself, this item is the identity rotation); emits no event |
 | `link_swap(caller, escrow_id_a, escrow_id_b, amount_a, amount_b)` (AV-105) | `Uninitialized` (both legs) | — (no state change; writes each vault's counterparty id) | **one of the two parties** (an AV-104 operator is `Unauthorized`); mirrored parties required (`InvalidSwapParties` code 161 — zero/duplicate counterparty id is the same code); leg amounts must equal the locked amounts (`InvalidSwapAmounts` code 162); already-linked is `SwapLinkActive` (code 163); on-chain requires *both* parties as signers; emits `SwapLinked` on each vault |
 | `link_chain(caller, escrow_id_a, escrow_id_b)` (AV-643) | `Uninitialized` (leg A) | — (no state change; writes the downstream id into A's `chain_link`) | **one of A's two parties** (an AV-104 operator is `Unauthorized` — the delegation slot is never consulted); one-way: only vault A is written and B is not an account (no back-link); already chain-linked is `ChainLinkActive` (code 353 — there is no unlink, only A's terminal cancel / expiry / dispute paths break the chain); a live swap-linked A is `SwapLinkActive` (code 163); zero or self-referential ids are `InvalidChainLink` (code 354); B's partial-funding opt-in and state are not judged at link time (`release_chain` enforces them when A's settlement diverts); a paused A fails fast (`Paused`, before the party check); AV-643 adds the program-level `link_chain(escrow_id_a, escrow_id_b)` instruction (discriminator [178, 131, 234, 187, 245, 235, 140, 101]) — vault A mut + caller signer, the 33-byte `chain_link` region written in place, no layout change; emits `ChainLinked` (discriminant 87) on vault A, from == to == `Uninitialized`, zero amounts, actor = caller |
+| `release_chain(caller, escrow_id_a, escrow_id_b, amount)` (AV-644) | `Funded` (leg A, chain link matched) | A: `Funded` (partial) / `Released` (cumulative full); B: `Uninitialized` while under-funded / `Funded` at the declared amount | **one of A's two parties** (an AV-104 operator is `Unauthorized` — the delegation slot is never consulted); the release runs under A's initializer and B's parties do not sign (the funding leg is pre-authorized by the link); A's `chain_link` must name exactly `escrow_id_b` (`InvalidChainLink` code 354 otherwise); two-phase atomic — a fundable B that never opted into partial funding refuses the whole call (`InvalidPartialFunding`, A releases nothing), a full or terminal B takes zero diversion and the whole payout goes to A's taker; routing mirrors `release_swap`: A's slot timelock first (`TimelockNotReached` code 118, before any oracle read), then TWAP gate (AV-602, `TwapGateNotSatisfied` code 186) > price gate (AV-603, `PriceGateNotSatisfied` code 175) > plain, oracle via the first remaining account, evaluation slot from the clock sysvar; only A is gated (B receives funding, it does not release); AV-644 adds the program-level `release_chain(escrow_id_a, escrow_id_b, amount)` instruction (discriminator [116, 171, 210, 166, 186, 48, 48, 196]) — vault A + vault B mut, caller signer, payout destination, clock sysvar, leg A token account; returns `(taker_payout, downstream_funding, downstream_funded_total)`; emits `Released` on A (payout = taker remainder) and, on a non-zero diversion, `Funded` on B (from B's pre-call state to its post-call state, mirroring `fund_partial`); no new event kind or error code, no layout change |
 | `release_swap(caller, escrow_id_a, escrow_id_b, amount_a, amount_b)` (AV-105) | `Funded` (both legs, cross-link matched) | `Funded` (partial) / `Released` (cumulative full), per leg | **party-only** — an AV-104 operator is `Unauthorized`; each leg runs under *its own* initializer (on-chain requires both parties as signers); two-phase atomic — either leg failing returns the single-side error with both escrows untouched and zero events; emits `Released` A→B |
 | `cancel_swap(caller, escrow_id_a, escrow_id_b)` (AV-105) | `Funded` (both legs, cross-link matched) | `Cancelled` (both legs) | caller must be the initializer of at least one leg (party-only — a stranger or AV-104 operator is `Unauthorized`; on-chain requires both parties as signers); two-phase atomic like `release_swap`; emits `Cancelled` A→B |
 | `cancel_swap_expired(caller, escrow_id_a, escrow_id_b)` (AV-105) | `Funded` (both legs, cross-link matched, *both* expiry-eligible) | `Cancelled` (both legs) | either party (an AV-104 operator is `Unauthorized`); *both* legs must be expiry-eligible or the whole call refuses with `NotExpired` (no partial expiry); per-leg authority is the caller (AV-24 penalty keys per leg); emits `ExpiredCancelled` A→B |
@@ -4725,10 +4726,38 @@ path to the taker.
   link time — `release_chain` enforces them when A's
   settlement diverts. Emits `ChainLinked` (discriminant 87)
   on vault A, from == to == `Uninitialized`, zero amounts,
-  actor = caller. There is still no `release_chain`
-  instruction (a separate item) and no unlink instruction —
-  the chain breaks only on A's terminal cancel / expiry /
+  actor = caller. There is no unlink instruction — the
+  chain breaks only on A's terminal cancel / expiry /
   dispute paths.
+- **On-chain release (AV-644)**: `release_chain(escrow_id_a,
+  escrow_id_b, amount)` (discriminator [116, 171, 210, 166,
+  186, 48, 48, 196]) is the Anchor settlement exit for the
+  AV-643 link — vault A + vault B mut, caller signer (one of
+  A's two parties; B's parties do not sign, the funding leg
+  is pre-authorized by the link), payout destination, clock
+  sysvar, and leg A's token account for the mint binding.
+  A's `chain_link` must name exactly `escrow_id_b`
+  (`InvalidChainLink`, code 354, otherwise); the two-phase
+  dry run makes the call atomic — a fundable B that never
+  opted into partial funding refuses the whole call with
+  `InvalidPartialFunding` and A releases nothing, while a
+  full or terminal B takes zero diversion and the whole
+  payout follows A's normal release path. Routing mirrors
+  `release_swap`: A's AV-116 slot timelock first
+  (`TimelockNotReached`, code 118, before any oracle account
+  is read), then the AV-602 TWAP gate
+  (`TwapGateNotSatisfied`, code 186) over the AV-603 price
+  gate (`PriceGateNotSatisfied`, code 175) over plain —
+  oracle via the first remaining account, `now` and the
+  evaluation slot from the clock sysvar, never instruction
+  params. Only A is gated: B receives funding, it does not
+  release. Returns `(taker_payout, downstream_funding,
+  downstream_funded_total)` for the Anchor layer's split
+  transfers; emits `Released` on A (payout = the taker
+  remainder) and, on a non-zero diversion, `Funded` on B
+  (from B's pre-call state to its post-call state, mirroring
+  `fund_partial`). No new event kind, error code, or layout
+  change.
 - The diversion reuses the `fund` check order (pause,
   reentrancy, amount) and B's partial-funding gate: a
   downstream that does not accept installments refuses
@@ -4778,13 +4807,11 @@ path to the taker.
   takes zero; non-partial-funding B refuses atomically),
   and the refund direction stays ungated (cancel /
   expiry / dispute break the chain with no price
-  condition). The chain release is a state-machine entry
-  point today — there is no Anchor `release_chain`
-  instruction or IDL entry yet — so the gate is enforced
-  at this entry point, which any future handler must
-  route through when A is gated (oracle account via the
-  remaining accounts, evaluation slot from the clock
-  sysvar, per the AV-601 convention). No new event kind.
+  condition). The AV-644 `release_chain` handler routes a
+  TWAP-gated A through this entry point (oracle account via
+  the first remaining account, evaluation slot from the
+  clock sysvar, per the AV-601 convention). No new event
+  kind.
 - **Price gate (AV-603)**: when the upstream vault A
   carries only an AV-113 spot price gate, the chain
   release routes through `release_chain_price_gated(a, b,
@@ -4810,12 +4837,10 @@ path to the taker.
   diversion and partial-funding refusal semantics are
   unchanged (full or terminal B takes zero;
   non-partial-funding B refuses atomically), and the
-  refund direction stays ungated. As with AV-602 there
-  is no Anchor `release_chain` instruction yet, so the
-  gate is enforced at this entry point, which any future
-  handler must route through when A is price-gated
-  (oracle account via the remaining accounts). No new
-  event kind.
+  refund direction stays ungated. The AV-644
+  `release_chain` handler routes a price-only A through
+  this entry point (oracle account via the first remaining
+  account). No new event kind.
 - **Slot timelock (AV-607)**: when the upstream vault A
   carries an AV-116 slot lock, the chain release routes
   through `release_chain_slot_gated(a, b, caller,
@@ -4840,11 +4865,10 @@ path to the taker.
   terminal B takes zero; non-partial-funding B refuses
   atomically), and the refund direction stays ungated
   (cancel / expiry / dispute break the chain with no slot
-  condition). As with AV-602/603 there is no Anchor
-  `release_chain` instruction yet, so the gate is enforced
-  at this entry point, which any future handler must route
-  through (slot check at the clock sysvar slot, before any
-  TWAP/price routing). No new event kind.
+  condition). The AV-644 `release_chain` handler enforces
+  the same check first (slot check at the clock sysvar
+  slot, before any TWAP/price routing). No new event
+  kind.
 
 Vault tail +33 bytes (BODY 8155 → 8188, SPACE 8163 →
 8196, no-quorum 7673 → 7706); IDL regenerated,

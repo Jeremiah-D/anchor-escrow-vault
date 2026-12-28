@@ -22313,6 +22313,202 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Release upstream leg A of a funding chain and divert the
+    /// taker payout into downstream leg B up to B's remaining
+    /// funding need (AV-644; mirrors `escrow_state::release_chain`,
+    /// the AV-223 pure logic — the settlement exit for the AV-643
+    /// on-chain link, since a plain `release` on a live-linked A
+    /// is refused with `ChainLinkActive`, code 353). Party-only —
+    /// the caller must be one of A's two parties, an AV-104
+    /// operator is `Unauthorized` (the delegation slot is never
+    /// consulted); the release itself runs under A's initializer
+    /// and B's parties do not sign — the funding leg is
+    /// pre-authorized by the link. A's `chain_link` must name
+    /// exactly `escrow_id_b` (a missing or mismatched link, or a
+    /// zero / self-referential id, is `InvalidChainLink`, code
+    /// 354). Two-phase atomicity: a dry run on copies first, so
+    /// any failure returns with both vaults untouched and zero
+    /// events — in particular a fundable B that never opted into
+    /// partial funding refuses the whole call with
+    /// `InvalidPartialFunding` and A releases nothing, while a
+    /// full or terminal B takes zero diversion and the whole
+    /// payout follows A's normal release path to `payout_to`.
+    /// `now` and the evaluation slot come from the clock sysvar
+    /// (never instruction params); the mint binding follows the
+    /// `release` convention (leg A's vault token account).
+    /// Routing mirrors `release_swap`: A's AV-116 slot timelock
+    /// is checked first via `is_slot_unlock_eligible` at the
+    /// clock sysvar slot (a still-locked A is
+    /// `TimelockNotReached`, code 118, before any oracle account
+    /// is read), then — when A has an AV-128 TWAP gate
+    /// configured — the handler routes through
+    /// `escrow_state::release_chain_twap_gated` (AV-602), the
+    /// oracle account travelling as the first remaining account
+    /// feeding `read_oracle_history` + `read_oracle_quote`
+    /// (history read before the quote, so a missing or short
+    /// gate oracle fails closed with `TwapGateNotSatisfied`,
+    /// code 186); when A carries only an AV-113 price gate it
+    /// routes through `escrow_state::release_chain_price_gated`
+    /// (AV-603) with the quote via `read_oracle_quote` (a
+    /// missing or short gate oracle is `PriceGateNotSatisfied`,
+    /// code 175) — routing priority slot → TWAP > price >
+    /// plain, and an A carrying both market gates has its price
+    /// gate not separately evaluated. Only A is gated: B
+    /// receives funding, it does not release, so no gate of B's
+    /// is evaluated on the funding leg. The pair-level gates run
+    /// after pause / party-only / chain link and before the
+    /// two-phase dry run, so a gate failure moves nothing, emits
+    /// nothing, and leaves the link intact for retry. Emits
+    /// `Released` on vault A (payout = the taker remainder) and,
+    /// when the diversion is non-zero, `Funded` on vault B
+    /// (from B's pre-call state to its post-call state — an
+    /// installment short of the total carries from == to, the
+    /// completing one to == Funded — mirroring `fund_partial`).
+    /// Returns `(taker_payout, downstream_funding,
+    /// downstream_funded_total)` — the `ChainRelease` split — so
+    /// the real build can transfer the remainder to `payout_to`
+    /// and the diversion into B's vault. No new event kind or
+    /// error code.
+    pub fn release_chain(
+        ctx: Context<ReleaseChain>,
+        escrow_id_a: [u8; 32],
+        escrow_id_b: [u8; 32],
+        amount: u64,
+    ) -> Result<(u64, u64, u64)> {
+        let mut escrow_a = read_escrow(&ctx.accounts.vault_a);
+        let mut escrow_b = read_escrow(&ctx.accounts.vault_b);
+        let from_a = escrow_a.state() as u8;
+        let from_b = escrow_b.state() as u8;
+        // AV-27: the timelock gate reads the Solana clock sysvar —
+        // never an instruction param.
+        let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        // AV-607: A's AV-116 slot timelock gates the payout on
+        // the clock sysvar's slot — never an instruction param,
+        // same rule as `release` / `release_swap`. Evaluated
+        // first, before the TWAP/price routing (and before any
+        // oracle account is read from the remaining accounts),
+        // so the gates compose and a slot-locked upstream cannot
+        // fund the downstream before its unlock slot; a no-op
+        // when no slot lock is configured. B is deliberately not
+        // slot-checked: funding is not a release.
+        let slot = Clock::get()?.slot;
+        if !escrow_a.is_slot_unlock_eligible(slot) {
+            return Err(escrow_error(escrow_state::EscrowError::TimelockNotReached));
+        }
+        // AV-602: when A has a TWAP gate configured, route
+        // through the pair-level TWAP gate first (slot → TWAP >
+        // price > plain) — the oracle account is the first
+        // remaining account, read with the same
+        // `read_oracle_history` / `read_oracle_quote` convention
+        // as `release_swap` (history read before the quote, so a
+        // missing or short gate oracle is
+        // `TwapGateNotSatisfied`, code 186), and the evaluation
+        // slot is the clock sysvar slot, so A cannot settle
+        // around its window-average condition by diverting its
+        // payout down the chain. AV-603: when A carries only a
+        // price gate, route through the pair-level spot gate
+        // instead, the quote read via `read_oracle_quote` (a
+        // missing or short gate oracle is
+        // `PriceGateNotSatisfied`, code 175). An ungated A keeps
+        // the plain wiring — no oracle account is expected or
+        // read. B is never gated on this path.
+        let outcome = if escrow_a.twap_gate().is_some() {
+            let history = read_oracle_history(ctx.remaining_accounts)?;
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = TwapFeed { quote, history };
+            escrow_state::release_chain_twap_gated(
+                &mut escrow_a,
+                &mut escrow_b,
+                ctx.accounts.caller.key().to_bytes(),
+                escrow_id_a,
+                escrow_id_b,
+                now,
+                slot,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account_a),
+                ctx.accounts.payout_to.key().to_bytes(),
+                &feed,
+            )
+        } else if escrow_a.price_gate().is_some() {
+            let quote = read_oracle_quote(ctx.remaining_accounts)?;
+            let feed = QuoteFeed(quote);
+            escrow_state::release_chain_price_gated(
+                &mut escrow_a,
+                &mut escrow_b,
+                ctx.accounts.caller.key().to_bytes(),
+                escrow_id_a,
+                escrow_id_b,
+                now,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account_a),
+                ctx.accounts.payout_to.key().to_bytes(),
+                &feed,
+            )
+        } else {
+            escrow_state::release_chain(
+                &mut escrow_a,
+                &mut escrow_b,
+                ctx.accounts.caller.key().to_bytes(),
+                escrow_id_a,
+                escrow_id_b,
+                now,
+                amount,
+                vault_token_mint(&ctx.accounts.vault_token_account_a),
+                ctx.accounts.payout_to.key().to_bytes(),
+            )
+        }
+        .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault_a, &escrow_a);
+        write_escrow(&mut ctx.accounts.vault_b, &escrow_b);
+        // AV-18: one indexer event per moved leg — `Released` on
+        // A carries the taker remainder as its payout leg (the
+        // diversion is B's inflow, not A's payout), and a
+        // non-zero diversion emits `Funded` on B with no amount
+        // leg, mirroring `fund_partial`: an installment short of
+        // the total carries from == to (the pre-funding state),
+        // the completing diversion carries to == Funded, so the
+        // fold seeds B's lockup exactly like `Funded` itself. A
+        // zero diversion (full or terminal B) emits nothing on B.
+        let at = Clock::get()?.unix_timestamp as u64;
+        emit_transition(
+            &ctx.accounts.vault_a,
+            escrow_state::EscrowEventKind::Released,
+            from_a,
+            escrow_a.state() as u8,
+            outcome.taker_payout,
+            0,
+            0,
+            at,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        if outcome.downstream_funding > 0 {
+            emit_transition(
+                &ctx.accounts.vault_b,
+                escrow_state::EscrowEventKind::Funded,
+                from_b,
+                escrow_b.state() as u8,
+                0,
+                0,
+                0,
+                at,
+                None,
+                None,
+                None,
+                None,
+                Some(ctx.accounts.caller.key()),
+            );
+        }
+        Ok((
+            outcome.taker_payout,
+            outcome.downstream_funding,
+            outcome.downstream_funded_total,
+        ))
+    }
+
     /// Release both legs of a linked swap pair atomically (AV-105;
     /// mirrors `escrow_state::release_swap`). Either leg failing
     /// rolls the whole release back (the two-phase run emits nothing
@@ -25649,6 +25845,32 @@ pub struct LinkChain<'info> {
     /// One of A's two parties; the state machine enforces the
     /// party-only rule (an AV-104 operator is `Unauthorized`).
     pub caller: Signer<'info>,
+}
+
+/// AV-644: release the upstream leg of a funding chain and
+/// divert the taker payout into the downstream leg (mirrors
+/// `escrow_state::release_chain`). Both vaults are written — A
+/// settles, B accumulates the diversion — but only A's party
+/// signs: the funding leg is pre-authorized by the AV-643 link,
+/// so B's parties are not signers here.
+#[derive(Accounts)]
+pub struct ReleaseChain<'info> {
+    #[account(mut)]
+    pub vault_a: Account<'info, Vault>,
+    #[account(mut)]
+    pub vault_b: Account<'info, Vault>,
+    /// One of A's two parties (party-only — an AV-104 operator is
+    /// `Unauthorized`); the release itself runs under A's
+    /// initializer.
+    pub caller: Signer<'info>,
+    /// CHECK: explicit payout destination for A's taker remainder
+    /// (AV-49 — pinned against leg A's payout policy).
+    pub payout_to: AccountInfo<'info>,
+    /// CHECK: Solana clock sysvar, read for the AV-27 timelock
+    /// gate (never an instruction param).
+    pub clock: AccountInfo<'info>,
+    /// CHECK: leg A's vault SPL token account (see `Release`).
+    pub vault_token_account_a: AccountInfo<'info>,
 }
 
 /// AV-105: release both legs of a linked swap pair atomically
