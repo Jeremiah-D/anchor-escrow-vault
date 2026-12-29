@@ -4786,10 +4786,26 @@ path to the taker.
   new `ChainLinkActive` (code 353, appended, never
   renumbered), so the chain can never be bypassed by
   releasing A outside it.
-- A terminal upstream breaks the chain instead of
-  funding it: cancel, expiry, deadman claim, and
-  dispute-final settlement all clear the link and audit
-  `chain_broken`, so a cancelled A never funds B.
+- **On-chain chain break (AV-646)**: a terminal upstream
+  breaks the chain instead of funding it — cancel,
+  mutual cancel, expiry (party or permissionless crank),
+  deadman claim (plain and both settlement-rate legs),
+  and dispute-final settlement (`resolve`, the panel's
+  settling vote, default judgment) all clear the link,
+  and when A was linked before the call the handler
+  additionally emits `ChainBroken` (discriminant 88)
+  after its terminal event: from == to == the terminal
+  state, zero amounts, the handler's clock read as `at`,
+  and the terminal actor as caller — so B's expected
+  funder learns on chain that the diversion will never
+  arrive, instead of waiting on a silently dead chain.
+  An unlinked escrow emits nothing extra, a failed
+  terminal call emits nothing, and a successful
+  `release_chain` never emits it (the chain is consumed,
+  not broken). There is still no unlink instruction —
+  the break only rides the terminal paths — and no new
+  instruction, event kind, error code, or layout change,
+  so a cancelled A never funds B.
   Orthogonal to AV-105 (bilateral atomic swap vs.
   one-way sequential funding) and to AV-220 (B's
   installment accounting — the chain only deposits

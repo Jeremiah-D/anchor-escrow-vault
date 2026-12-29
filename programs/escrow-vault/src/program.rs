@@ -3463,11 +3463,16 @@ pub mod escrow_vault {
     pub fn cancel(ctx: Context<Cancel>) -> Result<()> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
+        // AV-646: capture the chain link before the terminal call
+        // clears it, so the break can be emitted after `Cancelled`.
+        let was_linked = escrow.chain_link().is_some();
+        let now = Clock::get()?.unix_timestamp as u64;
         escrow
             .cancel(
                 ctx.accounts.initializer.key().to_bytes(),
                 vault_token_mint(&ctx.accounts.vault_token_account),
                 ctx.accounts.refund_to.key().to_bytes(),
+                now,
             )
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
@@ -3485,12 +3490,19 @@ pub mod escrow_vault {
             0,
             0,
             escrow.remaining_amount(),
-            Clock::get()?.unix_timestamp as u64,
+            now,
             None,
             None,
             None,
             None,
             None,
+        );
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.initializer.key(),
         );
         Ok(())
     }
@@ -3533,6 +3545,8 @@ pub mod escrow_vault {
     pub fn mutual_cancel(ctx: Context<MutualCancel>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         let now = Clock::get()?.unix_timestamp as u64;
         let (initializer_refund, taker_refund) = escrow
             .mutual_cancel(
@@ -3566,6 +3580,15 @@ pub mod escrow_vault {
             None,
             None,
         );
+        // AV-646: actor = the initializer signer, mirroring
+        // `IndexedEscrow::mutual_cancel`'s `Cancelled` caller.
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.initializer.key(),
+        );
         Ok((initializer_refund, taker_refund))
     }
 
@@ -3591,6 +3614,8 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         let (refund, _penalty) = escrow
             .cancel_expired(
                 ctx.accounts.authority.key().to_bytes(),
@@ -3626,6 +3651,13 @@ pub mod escrow_vault {
             None,
             None,
             None,
+        );
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.authority.key(),
         );
         Ok(())
     }
@@ -3776,6 +3808,8 @@ pub mod escrow_vault {
             ErrorCode::RefundAddressMismatch
         );
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         let (refund, _penalty, bounty) = escrow
             .crank_expired(
                 ctx.accounts.cranker.key().to_bytes(),
@@ -3834,6 +3868,15 @@ pub mod escrow_vault {
                 Some(ctx.accounts.cranker.key()),
             );
         }
+        // AV-646: after `ExpiredCranked` (and any bounty event) —
+        // the cranker is the terminal actor, party or keeper.
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.cranker.key(),
+        );
         Ok(())
     }
     /// (`Uninitialized` only; mirrors `Escrow::with_quorum`). After
@@ -7307,6 +7350,8 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         // AV-610: the AV-116 slot timelock gates the reclaim on
         // the clock sysvar's slot — never an instruction param,
         // same rule as `claim`. Evaluated first, before the
@@ -7382,6 +7427,13 @@ pub mod escrow_vault {
             None,
             None,
             Some(ctx.accounts.heir.key()),
+        );
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.heir.key(),
         );
         Ok(heir_payout)
     }
@@ -7483,6 +7535,8 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         // AV-610: the AV-116 slot timelock gates the reclaim on
         // the clock sysvar's slot — never an instruction param,
         // same rule as `claim`. Evaluated first, before the
@@ -7594,6 +7648,13 @@ pub mod escrow_vault {
             None,
             Some(ctx.accounts.heir.key()),
         );
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.heir.key(),
+        );
         Ok((settled.payout, settled.fee, settled.penalty))
     }
 
@@ -7700,6 +7761,8 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         // AV-610: the AV-116 slot timelock gates the reclaim on
         // the clock sysvar's slot — never an instruction param,
         // same rule as `claim`. Evaluated first, before the
@@ -7817,6 +7880,13 @@ pub mod escrow_vault {
             None,
             None,
             Some(ctx.accounts.heir.key()),
+        );
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.heir.key(),
         );
         Ok((settled.payout, settled.fee, settled.penalty))
     }
@@ -11421,6 +11491,8 @@ pub mod escrow_vault {
     ) -> Result<(u64, u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         // AV-119: the settlement time doubles as the dispute window's
         // end — the clock sysvar, never an instruction param (the
         // `release_milestone` convention). Capture the pre-settlement
@@ -11477,6 +11549,13 @@ pub mod escrow_vault {
             None,
             None,
         );
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            resolved_at,
+            ctx.accounts.arbiter.key(),
+        );
         Ok((payout, fee, refund))
     }
 
@@ -11508,6 +11587,10 @@ pub mod escrow_vault {
     ) -> Result<Option<(u64, u64, u64)>> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
+        // AV-646: capture before the call; only the settling vote
+        // clears the link, so the break emits inside the settled
+        // branch below, never on a non-settling vote.
+        let was_linked = escrow.chain_link().is_some();
         // AV-18: `now` doubles as the event's `at`, mirroring
         // `IndexedEscrow::submit_panel_judgment`. AV-119: it also
         // doubles as the settling vote's settlement time — the dispute
@@ -11563,6 +11646,13 @@ pub mod escrow_vault {
                 None,
                 None,
                 Some(ctx.accounts.member.key()),
+            );
+            emit_chain_broken_if_linked(
+                &ctx.accounts.vault,
+                was_linked,
+                escrow.state() as u8,
+                now,
+                ctx.accounts.member.key(),
             );
         }
         Ok(settled)
@@ -11746,6 +11836,8 @@ pub mod escrow_vault {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let from = escrow.state() as u8;
+        // AV-646: capture before the terminal call clears the link.
+        let was_linked = escrow.chain_link().is_some();
         // AV-119: the inner settlement already ran the dispute-window
         // yield through the shared helper with `now` as `resolved_at`.
         // Capture the pre-settlement remainder and the pre-agreed taker
@@ -11787,6 +11879,13 @@ pub mod escrow_vault {
             None,
             None,
             None,
+        );
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.caller.key(),
         );
         Ok((payout, fee, refund))
     }
@@ -30998,6 +31097,46 @@ fn persist_milestone_claim_expired(
         None,
         Some(caller),
     );
+}
+
+/// AV-646: emit `ChainBroken` (discriminant 88) after a terminal
+/// handler's own event when the escrow was chain-linked before the
+/// call. The pure-logic terminal paths (cancel / mutual_cancel /
+/// expire / claim_deadman / resolve / panel settling vote /
+/// default judgment) clear `chain_link` as they terminate, so the
+/// handler captures `was_linked` before the call and this helper
+/// audits the break on chain — mirroring
+/// `IndexedEscrow::emit_chain_broken`: `from == to ==` the terminal
+/// state, zero amounts, `at` reusing the handler's clock read, and
+/// `caller` = the terminal actor's signer key. The downstream id
+/// is not carried; indexers read it from the vault's pre-break
+/// `chain_link` (the events.rs convention). An unlinked escrow
+/// emits nothing extra, and `release_chain` never calls this —
+/// a successful diversion consumes the chain, it does not break it.
+fn emit_chain_broken_if_linked(
+    vault: &Account<Vault>,
+    was_linked: bool,
+    terminal_state: u8,
+    at: u64,
+    caller: Pubkey,
+) {
+    if was_linked {
+        emit_transition(
+            vault,
+            escrow_state::EscrowEventKind::ChainBroken,
+            terminal_state,
+            terminal_state,
+            0,
+            0,
+            0,
+            at,
+            None,
+            None,
+            None,
+            None,
+            Some(caller),
+        );
+    }
 }
 
 fn emit_transition(
