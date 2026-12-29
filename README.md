@@ -4786,6 +4786,19 @@ path to the taker.
   new `ChainLinkActive` (code 353, appended, never
   renumbered), so the chain can never be bypassed by
   releasing A outside it.
+- **Single-side bypass guard (AV-647)**: the plain-`release`
+  refusal above now covers every non-terminal single-side
+  fund-moving path on a live chain-linked A — `claim`,
+  `claim_share` (which also gains the swap-link refusal),
+  `claim_interest`, `release_split`, `release_payout_split`,
+  milestone / period / basket releases, `cancel_partial`,
+  `partial_refund`, `slash`, and `split_escrow` all refuse
+  with `ChainLinkActive` (code 353) next to their existing
+  swap-link check, so no bypass can drain A around the
+  downstream diversion and leave B unfunded. Terminal paths
+  are untouched — they still break the chain (AV-646 below)
+  — and `release_chain` itself is unchanged. No new
+  instruction, event kind, error code, or layout change.
 - **On-chain chain break (AV-646)**: a terminal upstream
   breaks the chain instead of funding it — cancel,
   mutual cancel, expiry (party or permissionless crank),

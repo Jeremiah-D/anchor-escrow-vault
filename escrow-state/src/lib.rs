@@ -18439,6 +18439,7 @@ let fee = self.charge_protocol_fee(net_amount)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-16: the tokens being released must be the tokens this
         // escrow locks — like `release`.
         self.require_mint_match(mint)?;
@@ -19435,6 +19436,7 @@ let fee = self.charge_protocol_fee(amount)?;
         // path — refuse the single-side move (`SwapLinkActive`), like
         // `release`.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-16: the tokens being released must be the tokens this
         // escrow locks — like `release`.
         self.require_mint_match(mint)?;
@@ -20597,6 +20599,7 @@ let fee = self.charge_protocol_fee(amount)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-16: the refunded tokens must be the tokens this escrow
         // locks — same mint binding as `cancel`.
         self.require_mint_match(mint)?;
@@ -20695,6 +20698,7 @@ let fee = self.charge_protocol_fee(amount)?;
         // AV-105: a live-linked escrow settles only through the pair
         // path — refuse the single-side move (`SwapLinkActive`).
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-16: the refunded tokens must be the tokens this escrow
         // locks — same mint binding as `cancel`.
         self.require_mint_match(mint)?;
@@ -22230,6 +22234,7 @@ let fee = self.charge_protocol_fee(amount)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-111: the taker claims the full deal, not a partial
         // deposit — refuse while the funding plan is incomplete.
         self.require_funding_complete()?;
@@ -23297,6 +23302,7 @@ let fee = self.charge_protocol_fee(claimable)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-126: resolve the active penalty clause. The ladder
         // replaces the single-level terms — mutually exclusive at
         // construction, so at most one is `Some`, and a slash with
@@ -25285,6 +25291,7 @@ let fee = self.charge_protocol_fee(claimable)?;
         // `release` / `claim`. The link persists through terminal
         // states as the audit trail, so this is a no-op once settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         if self.interest_rate_bps == 0 {
             return Err(EscrowError::InterestNotEnabled);
         }
@@ -27419,6 +27426,11 @@ let fee = self.charge_protocol_fee(claimable)?;
             EscrowState::Funded => {}
             _ => return Err(EscrowError::InvalidStateTransition),
         }
+        // AV-647: a live-linked escrow settles only through its
+        // pair/chain path — the roster pull refuses both linkages
+        // (`SwapLinkActive` / `ChainLinkActive`), mirroring `claim`.
+        self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // Roster: the claimant must be on it. The bitmask index comes
         // from the roster position — a roster-less escrow has no legs.
         let roster = self.claimants.ok_or(EscrowError::ClaimantNotInRoster)?;
@@ -31359,11 +31371,19 @@ let fee = self.charge_protocol_fee(claimable)?;
     }
 
     /// AV-223: a live-linked escrow settles only through the chain
-    /// path — refuse the single-side move (`ChainLinkActive`). The
-    /// link persists through terminal states as the audit trail, so
-    /// this is a no-op once the escrow is settled — and it is never
-    /// consulted by the terminal cancel / expiry / dispute paths,
-    /// which *break* the chain instead (see `break_chain`).
+    /// path — refuse the single-side move (`ChainLinkActive`).
+    /// AV-647 extends the refusal beyond plain `release` to every
+    /// non-terminal single-side fund-moving path (`claim`,
+    /// `claim_share`, `claim_interest`, `release_split`,
+    /// `release_payout_split`, `release_milestone`,
+    /// `release_period`, `release_basket`, `release_basket_all`,
+    /// `cancel_partial`, `partial_refund`, `slash`, `split_escrow`),
+    /// so no bypass can drain A around the downstream diversion.
+    /// The link persists through terminal states as the audit
+    /// trail, so this is a no-op once the escrow is settled — and
+    /// it is never consulted by the terminal cancel / expiry /
+    /// dispute paths, which *break* the chain instead (see
+    /// `break_chain`).
     fn require_no_live_chain_link(&self) -> Result<(), EscrowError> {
         if self.chain_link.is_some() && !self.state.is_terminal() {
             return Err(EscrowError::ChainLinkActive);
@@ -40148,6 +40168,7 @@ let fee = self.charge_protocol_fee(taker_amount)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // Amount-table validation before any construction: the table
         // must name the whole remaining lockup — nothing more, nothing
         // less, nothing zero.
@@ -41879,6 +41900,7 @@ let fee = self.charge_protocol_fee(taker_amount)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-111: milestone tranches pay out of the full deal — refuse
         // while the funding plan is incomplete.
         self.require_funding_complete()?;
@@ -44867,6 +44889,7 @@ let fee = self.charge_protocol_fee(net_tranche)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         let schedule = self.subscription.ok_or(EscrowError::InvalidSubscription)?;
         // Strictly in-order: only the next period may release — this
         // is both the sequence gate and the replay guard.
@@ -48979,7 +49002,7 @@ pub(crate) mod anchor_idl_tests {
                 "instruction param; the claimant pulling their own leg — must equal the signer (a stranger, the initializer, or one claimant for another is Unauthorized)",
             )],
             method: "Escrow::claim_share",
-            input_mapping: "claimant <- param; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg; `now` <- clock sysvar (never an instruction param); full check sequence — pause (Paused) -> reentrancy (ReentrantCall) -> claimant authority (Unauthorized unless authority == claimant) -> state (Funded only; InvalidStateTransition otherwise — the roster path closes once the deal leaves Funded) -> roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured) -> bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull) -> config (a milestone plan refuses the pull — InvalidMilestones, the AV-13 claim precedent; the AV-111 funding plan must be complete — FundingIncomplete); the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount); the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule); returns (claimant_payout, fee) so the real build can size the claimant's transfer and the protocol fee; AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the gate runs before the roster/bitmask settlement so a gate failure flips no claimed bit and consumes nothing; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); AV-591: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_share_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the roster/bitmask settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and no claimed bit flips, so the claimant retries once the window average holds — a single-point spike cannot unlock the pull), the gate oracle account travels as remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated roster escrow cannot be pulled around the manipulation-resistant condition; with no TWAP gate the AV-588 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ShareClaimed event is unchanged); AV-608: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the roster/bitmask settlement (slot first, then twap > price > plain routing priority) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param, so the claimant cannot fast-forward the lock), mirroring Escrow::claim_share_slot_gated; a still-locked vault is TimelockNotReached (code 118), no claimed bit flips and nothing is consumed, so the claimant retries once the unlock slot (fund_slot + slot_timelock_slots) arrives — a roster member cannot pull a share before the unlock slot while the plain claim routing is slot-blocked; the slot check composes with either market gate, and with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ShareClaimed event is unchanged); touches the deadman clock; emits the ShareClaimed indexer event (discriminant 77; the fold books the gross like `Claimed`)",
+            input_mapping: "claimant <- param; authority <- accounts.claimant (signer) — the claimant only, pulling their own leg; `now` <- clock sysvar (never an instruction param); full check sequence — pause (Paused) -> reentrancy (ReentrantCall) -> claimant authority (Unauthorized unless authority == claimant) -> state (Funded only; InvalidStateTransition otherwise — the roster path closes once the deal leaves Funded) -> roster (ClaimantNotInRoster, code 209, when the claimant is not on the roster or no roster is configured) -> bitmask (ClaimantAlreadyClaimed, code 210, on a replayed pull) -> config (a milestone plan refuses the pull — InvalidMilestones, the AV-13 claim precedent; the AV-111 funding plan must be complete — FundingIncomplete); the leg's gross is its share of the current locked remainder — floor(remaining * share_bps / unclaimed_bps) in u128, the last unclaimed leg taking the whole remainder (dust-absorbing, so the Σ of gross pulls is exactly the locked amount); the AV-17 protocol fee slices the gross (`fees_paid` accumulates; `released` keeps the gross, so conservation is untouched); the last pull moves the escrow Funded -> Released (remaining == 0, the AV-82 terminal rule); returns (claimant_payout, fee) so the real build can size the claimant's transfer and the protocol fee; AV-588: when an AV-113 price gate is configured the handler routes through Escrow::claim_share_price_gated instead — the gate oracle account travels as remaining_accounts[0] (previously unused on this leg) feeding the quote via read_oracle_quote, a missing or short gate oracle account fails closed with PriceGateNotSatisfied (code 175), and the gate runs before the roster/bitmask settlement so a gate failure flips no claimed bit and consumes nothing; ungated escrows take the plain path with the account wiring byte-identical to before; no new instruction and no new event kind (ShareClaimed unchanged); AV-591: when an AV-128 TWAP gate is configured (including a TWAP-only escrow) the handler auto-routes through Escrow::claim_share_twap_gated first (twap > price > plain routing priority) — the TWAP gate runs first, then the AV-113 single-point price gate when also configured, both before the roster/bitmask settlement (a dark, stale, thin-history or unsatisfied feed is TwapGateNotSatisfied (code 186) and settles nothing: released and fees_paid stay untouched and no claimed bit flips, so the claimant retries once the window average holds — a single-point spike cannot unlock the pull), the gate oracle account travels as remaining_accounts[0] feeding read_oracle_history + read_oracle_quote (history read before the quote, so a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, not the price gate's error; the evaluation slot is read from the clock sysvar, never an instruction param), so a TWAP-gated roster escrow cannot be pulled around the manipulation-resistant condition; with no TWAP gate the AV-588 price routing applies, and ungated escrows keep the remaining-accounts wiring byte-identical to before — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ShareClaimed event is unchanged); AV-608: the AV-116 slot timelock is checked first, before the TWAP/price routing and before the roster/bitmask settlement (slot first, then twap > price > plain routing priority) — is_slot_unlock_eligible at the clock sysvar slot (never an instruction param, so the claimant cannot fast-forward the lock), mirroring Escrow::claim_share_slot_gated; a still-locked vault is TimelockNotReached (code 118), no claimed bit flips and nothing is consumed, so the claimant retries once the unlock slot (fund_slot + slot_timelock_slots) arrives — a roster member cannot pull a share before the unlock slot while the plain claim routing is slot-blocked; the slot check composes with either market gate, and with no slot lock configured the wiring is byte-identical — no new instruction, the IDL instruction count is unchanged, and no new event kind (the ShareClaimed event is unchanged); touches the deadman clock; emits the ShareClaimed indexer event (discriminant 77; the fold books the gross like `Claimed`); AV-647: a live swap-linked or chain-linked escrow refuses the roster pull (SwapLinkActive code 163 / ChainLinkActive code 353, after the Funded state check, before the roster lookup) — linked escrows settle only through their pair/chain path; no new instruction, the IDL instruction count is unchanged",
         },
         InstructionSpec {
             // AV-532: one claimant pulls their own roster leg in
@@ -53240,7 +53263,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "crate::link_chain",
-            input_mapping: "escrow_id_a / escrow_id_b <- params; caller <- accounts.caller (signer) — party-only: must be one of A's two parties, an AV-104 operator is Unauthorized (the delegation slot is never consulted); vault_a <- accounts.vault_a (mut) — the downstream vault B is not an account, the link is one-way and writes only A; A paused-first (Paused, before the party check); A Uninitialized (InvalidStateTransition otherwise); A not already chain-linked (ChainLinkActive, code 353, otherwise — there is no unlink, only A's terminal cancel / expiry / dispute paths break the chain); a live swap-linked A is refused (SwapLinkActive, code 163 — one escrow, one settlement linkage); zero or duplicate ids are InvalidChainLink (code 354); B's partial-funding opt-in and state are not judged at link time (release_chain enforces them when A's settlement diverts); the 33-byte chain_link region is written in place on vault A; emits the ChainLinked indexer event on vault A (from == to == Uninitialized, zero amounts, actor = the linking party)",
+            input_mapping: "escrow_id_a / escrow_id_b <- params; caller <- accounts.caller (signer) — party-only: must be one of A's two parties, an AV-104 operator is Unauthorized (the delegation slot is never consulted); vault_a <- accounts.vault_a (mut) — the downstream vault B is not an account, the link is one-way and writes only A; A paused-first (Paused, before the party check); A Uninitialized (InvalidStateTransition otherwise); A not already chain-linked (ChainLinkActive, code 353, otherwise — there is no unlink, only A's terminal cancel / expiry / dispute paths break the chain); a live swap-linked A is refused (SwapLinkActive, code 163 — one escrow, one settlement linkage); zero or duplicate ids are InvalidChainLink (code 354); B's partial-funding opt-in and state are not judged at link time (release_chain enforces them when A's settlement diverts); the 33-byte chain_link region is written in place on vault A; emits the ChainLinked indexer event on vault A (from == to == Uninitialized, zero amounts, actor = the linking party); AV-647: every non-terminal single-side bypass on a live chain-linked A (claim / claim_share / claim_interest, release_split / release_payout_split, milestone / period / basket releases, cancel_partial / partial_refund, slash, split_escrow) refuses ChainLinkActive (code 353) — A settles only through release_chain, while terminal paths still break the chain; no new instruction, the IDL instruction count is unchanged",
         },
         InstructionSpec {
             // AV-644: release the upstream leg of a funding chain
@@ -53269,7 +53292,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "crate::release_chain",
-            input_mapping: "escrow_id_a / escrow_id_b / amount <- params; caller <- accounts.caller (signer) — party-only: must be one of A's two parties, an AV-104 operator is Unauthorized (the delegation slot is never consulted), and the release itself runs under A's initializer; vault_a / vault_b <- accounts.vault_a / accounts.vault_b (both mut — A settles, B accumulates the diversion; B's parties do not sign, the funding leg is pre-authorized by the link); payout_to <- accounts.payout_to (A's taker destination for the remainder); now and the evaluation slot <- clock sysvar (NOT instruction params); mint <- leg A's vault token account (the release convention); both vaults paused-first (Paused); A's chain_link must name exactly escrow_id_b and the ids must be non-zero and distinct (InvalidChainLink, code 354, otherwise); two-phase atomicity: a dry run on copies first, any failure returns with both originals untouched and zero events — a fundable downstream that never opted into partial funding refuses the whole call with InvalidPartialFunding and A releases nothing, while a full or terminal downstream takes zero diversion and the whole payout follows A's normal release path; the diversion accumulates into B's funded_total via the AV-220 math (B stays Uninitialized while under-funded, flips to Funded exactly at the declared amount with fund_at anchored); returns (taker_payout, downstream_funding, downstream_funded_total) — the ChainRelease split for the Anchor layer's transfers; emits the Released indexer event on vault A (payout = taker_payout) and, when the diversion is non-zero, the Funded indexer event on vault B (from B's pre-call state to its post-call state, no amount leg, actor = caller, mirroring fund_partial); AV-644 routing mirrors release_swap: A's AV-116 slot timelock is checked first via is_slot_unlock_eligible at the clock sysvar slot (a still-locked A is TimelockNotReached, code 118, before any oracle account is read), then when A has an AV-128 TWAP gate configured the handler auto-routes through crate::release_chain_twap_gated (AV-602) — the oracle account travels as the first remaining account feeding read_oracle_history + read_oracle_quote (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, code 186) and the evaluation slot is read from the Clock sysvar, never an instruction param — and when A carries only an AV-113 price gate it auto-routes through crate::release_chain_price_gated (AV-603), the quote feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied, code 175); routing priority slot → TWAP > price > plain, and an A carrying both market gates has its price gate not separately evaluated on the chain path; only A is gated — B receives funding, it does not release, so no gate of B's is evaluated on the funding leg; the pair-level gates run after pause / party-only / chain link and before the two-phase dry run, so a gate failure on A moves nothing, emits nothing, and leaves the link intact for retry; an ungated A keeps the plain wiring — no oracle account is expected or read; no new event kind or error code",
+            input_mapping: "escrow_id_a / escrow_id_b / amount <- params; caller <- accounts.caller (signer) — party-only: must be one of A's two parties, an AV-104 operator is Unauthorized (the delegation slot is never consulted), and the release itself runs under A's initializer; vault_a / vault_b <- accounts.vault_a / accounts.vault_b (both mut — A settles, B accumulates the diversion; B's parties do not sign, the funding leg is pre-authorized by the link); payout_to <- accounts.payout_to (A's taker destination for the remainder); now and the evaluation slot <- clock sysvar (NOT instruction params); mint <- leg A's vault token account (the release convention); both vaults paused-first (Paused); A's chain_link must name exactly escrow_id_b and the ids must be non-zero and distinct (InvalidChainLink, code 354, otherwise); two-phase atomicity: a dry run on copies first, any failure returns with both originals untouched and zero events — a fundable downstream that never opted into partial funding refuses the whole call with InvalidPartialFunding and A releases nothing, while a full or terminal downstream takes zero diversion and the whole payout follows A's normal release path; the diversion accumulates into B's funded_total via the AV-220 math (B stays Uninitialized while under-funded, flips to Funded exactly at the declared amount with fund_at anchored); returns (taker_payout, downstream_funding, downstream_funded_total) — the ChainRelease split for the Anchor layer's transfers; emits the Released indexer event on vault A (payout = taker_payout) and, when the diversion is non-zero, the Funded indexer event on vault B (from B's pre-call state to its post-call state, no amount leg, actor = caller, mirroring fund_partial); AV-644 routing mirrors release_swap: A's AV-116 slot timelock is checked first via is_slot_unlock_eligible at the clock sysvar slot (a still-locked A is TimelockNotReached, code 118, before any oracle account is read), then when A has an AV-128 TWAP gate configured the handler auto-routes through crate::release_chain_twap_gated (AV-602) — the oracle account travels as the first remaining account feeding read_oracle_history + read_oracle_quote (history read before the quote; a missing or short gate oracle account, or history that does not cover the full window, fails closed with TwapGateNotSatisfied, code 186) and the evaluation slot is read from the Clock sysvar, never an instruction param — and when A carries only an AV-113 price gate it auto-routes through crate::release_chain_price_gated (AV-603), the quote feeding read_oracle_quote (a missing or short gate oracle account fails closed with PriceGateNotSatisfied, code 175); routing priority slot → TWAP > price > plain, and an A carrying both market gates has its price gate not separately evaluated on the chain path; only A is gated — B receives funding, it does not release, so no gate of B's is evaluated on the funding leg; the pair-level gates run after pause / party-only / chain link and before the two-phase dry run, so a gate failure on A moves nothing, emits nothing, and leaves the link intact for retry; an ungated A keeps the plain wiring — no oracle account is expected or read; no new event kind or error code; AV-647: the single-side bypasses around this diversion (claim / claim_share / claim_interest, release_split / release_payout_split, milestone / period / basket releases, cancel_partial / partial_refund, slash, split_escrow) all refuse ChainLinkActive (code 353) on a live chain-linked A; no new instruction, the IDL instruction count is unchanged",
         },
         InstructionSpec {
             // AV-105: release both legs of a linked swap pair
@@ -142020,6 +142043,7 @@ impl Escrow {
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         let leg_idx =
             Self::basket_leg_index(&basket, mint).ok_or(EscrowError::InvalidBasket)?;
         let leg = basket.legs[leg_idx];
@@ -142469,6 +142493,7 @@ let fee = self.charge_protocol_fee(gross)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        self.require_no_live_chain_link()?;
         // AV-49: the payout destination must satisfy the escrow's
         // payout policy — checked once for the single `payout_to`
         // every leg pays into (`PayoutNotAllowlisted` otherwise). One
