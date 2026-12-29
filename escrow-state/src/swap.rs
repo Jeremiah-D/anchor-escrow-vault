@@ -14,6 +14,13 @@
 //!   caller-supplied amounts must match each escrow's locked amount —
 //!   the caller asserts the swap terms up front instead of trusting
 //!   the vaults to be the right pair.
+//! - Linkage is mutually exclusive (AV-648): a chain-linked escrow
+//!   (AV-223) cannot join a swap pair and a swap-linked escrow
+//!   cannot take a chain link — one escrow, one settlement linkage.
+//!   A double-linked escrow would have no settlement exit:
+//!   `release_chain` strips only the chain link in its dry run and
+//!   trips the swap refusal, `release_swap` strips only the swap
+//!   link and trips the chain refusal.
 //! - Escrow has no id field, so partner identity is a caller-supplied
 //!   parameter (`escrow_id_a` / `escrow_id_b`): the on-chain layer
 //!   passes the vault PDAs, off-chain callers pass their indexer ids.
@@ -98,7 +105,11 @@ fn require_cross_link(
 /// [`EscrowError::Unauthorized`] (caller is neither party — AV-104
 /// operators included), [`EscrowError::InvalidStateTransition`]
 /// (either side not `Uninitialized`), [`EscrowError::SwapLinkActive`]
-/// (either side already linked), [`EscrowError::InvalidSwapParties`]
+/// (either side already swap-linked),
+/// [`EscrowError::ChainLinkActive`] (either side already
+/// chain-linked — AV-648: one escrow, one settlement linkage, the
+/// mirror of `link_chain` refusing a live swap-linked A),
+/// [`EscrowError::InvalidSwapParties`]
 /// (zero/duplicate ids, or the parties are not mirrored), and
 /// [`EscrowError::InvalidSwapAmounts`] (a caller-supplied amount
 /// disagrees with the escrow's locked amount).
@@ -129,6 +140,20 @@ pub fn link_swap(
     // the link persists as the audit trail once the pair settles.
     if a.swap_link().is_some() || b.swap_link().is_some() {
         return Err(EscrowError::SwapLinkActive);
+    }
+    // AV-648: chain/swap mutual exclusion — a chain-linked escrow
+    // settles only through `release_chain`, so it cannot also join a
+    // swap pair. `link_chain` already refuses a live swap-linked A
+    // (`require_no_live_swap_link`); without this mirror check a
+    // chain-linked leg could still `link_swap`, and the resulting
+    // double-linked escrow would have no settlement exit at all:
+    // `release_chain`'s dry run strips only the chain link and trips
+    // the swap refusal, `release_swap`'s strips only the swap link
+    // and trips the chain refusal — funded value locked behind two
+    // mutually blocking linkages. Links are judged before ids /
+    // parties / amounts, mirroring `link_chain`'s links-first order.
+    if a.chain_link().is_some() || b.chain_link().is_some() {
+        return Err(EscrowError::ChainLinkActive);
     }
     // Partner ids are caller-supplied (the escrow has no id field): a
     // zero id is a link to nowhere, a duplicate id is a self-link.
