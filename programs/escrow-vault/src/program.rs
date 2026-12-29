@@ -11055,6 +11055,24 @@ pub mod escrow_vault {
     /// TWAP > price > plain); with no leg slot-locked the
     /// wiring is byte-identical. No new instruction or event
     /// kind.
+    /// AV-649: on success the handler persists and announces
+    /// every settled leg — each leg's pre-call state is captured
+    /// before routing, then, once the batch settles, every leg
+    /// is written back into its vault account
+    /// (`write_escrow_info` over
+    /// `ctx.remaining_accounts[..legs.len()]` only, so a trailing
+    /// gate oracle account is never written) and announced with
+    /// one `Released` event per leg in leg order
+    /// (`emit_transition_info`: `from` = the captured state,
+    /// `to` = the leg's new state, `payout` = the leg's gross
+    /// amount from the per-leg detail, `fee` = the leg's
+    /// protocol fee, `refund` = 0, `at` = the clock read,
+    /// `caller` = the initializer), mirroring
+    /// `IndexedEscrow::release_many`. A failed batch writes and
+    /// emits nothing — the two-phase pure logic rejects before
+    /// any write-back runs — so a settled fleet can never be
+    /// settled twice and indexers see every leg's payout/fee.
+    /// No new instruction, event kind, or return value.
     pub fn release_many(
         ctx: Context<ReleaseMany>,
         legs: Vec<ReleaseLegArg>,
@@ -11082,6 +11100,11 @@ pub mod escrow_vault {
         for vault_info in ctx.remaining_accounts[..legs.len()].iter() {
             escrows.push(read_escrow_info(vault_info));
         }
+        // AV-649: capture every leg's pre-call state for its
+        // `Released` event's `from` — taken before the slot check
+        // and the TWAP/price/plain routing settle any leg, so the
+        // event stream reports the state each leg actually left.
+        let from_states: Vec<u8> = escrows.iter().map(|e| e.state() as u8).collect();
         let state_legs: Vec<escrow_state::ReleaseLeg> = legs
             .iter()
             .map(|l| escrow_state::ReleaseLeg {
@@ -11126,7 +11149,7 @@ pub mod escrow_vault {
         // riding along in a fleet batch. Ungated batches take the
         // plain path exactly as before, and a trailing extra
         // account on an ungated batch is a shape mismatch.
-        let _detail = if escrows.iter().any(|e| e.twap_gate().is_some()) {
+        let detail = if escrows.iter().any(|e| e.twap_gate().is_some()) {
             let history = read_oracle_history(&ctx.remaining_accounts[legs.len()..])?;
             let quote = read_oracle_quote(&ctx.remaining_accounts[legs.len()..])?;
             let feed = TwapFeed { quote, history };
@@ -11167,14 +11190,37 @@ pub mod escrow_vault {
             )
             .map_err(|e| escrow_error(e))?
         };
-        // The real build writes each settled escrow back into its vault
-        // account, emits one `Released` event per leg in leg order
-        // (`from == Funded`, `to == Funded`/`Released`; amounts follow
-        // the `Released` shape — the leg's gross amount and fee —
-        // mirroring `escrow_state::IndexedEscrow::release_many`), then
-        // settles via `cpi_settle_payout` (`PayoutKind::Release`) per
-        // leg: leg i's net payout to `legs[i].payout_to`, sized from
-        // the per-leg (taker_payout, fee) detail, plus the fee leg.
+        // AV-649: persist and announce every settled leg, in leg
+        // order. Only the first `legs.len()` remaining accounts
+        // are vaults — a trailing gate oracle account is read by
+        // the routing above and never written here. Amounts
+        // follow the `Released` shape (mirroring
+        // `escrow_state::IndexedEscrow::release_many`): `payout`
+        // is the leg's gross amount (`taker_payout + fee` from
+        // the per-leg detail), `fee` the leg's protocol fee,
+        // `refund` zero. This loop runs only after the batch
+        // settled — a failed batch returns above with zero
+        // writes and zero events — and an empty batch writes and
+        // emits nothing. Settlement transfers size from the same
+        // detail: leg i's net payout to `legs[i].payout_to` via
+        // `cpi_settle_payout` (`PayoutKind::Release`), plus the
+        // fee leg.
+        for (i, info) in ctx.remaining_accounts[..legs.len()].iter().enumerate() {
+            write_escrow_info(info, &escrows[i]);
+            let (payout, fee) = detail[i];
+            emit_transition_info(
+                info,
+                &escrows[i],
+                escrow_state::EscrowEventKind::Released,
+                from_states[i],
+                escrows[i].state() as u8,
+                payout + fee,
+                fee,
+                0,
+                now,
+                Some(ctx.accounts.initializer.key()),
+            );
+        }
         Ok(())
     }
 
@@ -30783,8 +30829,9 @@ fn read_escrow_info(_info: &AccountInfo) -> escrow_state::Escrow {
     unimplemented!("deserialize a remaining-accounts Vault into escrow_state::Escrow")
 }
 
-/// Skeleton helper for AV-503 `split_escrow`: write one of the N child
-/// vaults riding `ctx.remaining_accounts` (an `AccountInfo`, not a
+/// Skeleton helper for AV-503 `split_escrow` and AV-649
+/// `release_many`: write one of the N vaults riding
+/// `ctx.remaining_accounts` (an `AccountInfo`, not a
 /// statically typed `Account<Vault>` — N is caller-chosen). The real
 /// build wraps each remaining account in Anchor `Account<Vault>` and
 /// serializes it exactly like `write_escrow`.
@@ -31185,6 +31232,64 @@ fn emit_transition(
         // always agrees with the account.
         reference: read_escrow(vault).reference(),
     });
+}
+
+/// AV-649: `emit_transition` for a vault riding
+/// `ctx.remaining_accounts` (an `AccountInfo`, not a statically
+/// typed `Account<Vault>` — the `release_many` fleet). The
+/// settled escrow object supplies the fields `emit_transition`
+/// re-reads from the account: `reference` rides the event, and
+/// `evidence_defaulted` follows the same settlement-kind rule
+/// (always `false` for `Released`, the only kind this helper
+/// announces today). `seq` is the vault's persisted event
+/// counter, read through `read_event_seq_info` exactly like
+/// `emit_transition` reads `read_event_seq`; the evidence /
+/// rationale / CPI audit fields are `None`, as on every
+/// `Released` event.
+fn emit_transition_info(
+    info: &AccountInfo,
+    escrow: &escrow_state::Escrow,
+    kind: escrow_state::EscrowEventKind,
+    from_state: u8,
+    to_state: u8,
+    payout: u64,
+    fee: u64,
+    refund: u64,
+    at: u64,
+    caller: Option<Pubkey>,
+) {
+    let evidence_defaulted = matches!(
+        kind,
+        escrow_state::EscrowEventKind::Resolved
+            | escrow_state::EscrowEventKind::DefaultJudgment
+            | escrow_state::EscrowEventKind::PanelResolved
+    ) && escrow.evidence_defaulted(at);
+    emit!(EscrowVaultEvent {
+        kind: escrow_event_kind(kind),
+        vault: info.key(),
+        seq: read_event_seq_info(info),
+        from_state,
+        to_state,
+        payout,
+        fee,
+        refund,
+        at,
+        evidence_hash: None,
+        evidence_defaulted,
+        rationale_hash: None,
+        cpi_target: None,
+        cpi_accounts_hash: None,
+        caller,
+        reference: escrow.reference(),
+    });
+}
+
+/// AV-649: `read_event_seq` for a remaining-accounts vault — the
+/// persisted per-escrow event counter the `Released` event
+/// carries, so fleet legs sequence exactly like standalone
+/// releases on the same vault.
+fn read_event_seq_info(_info: &AccountInfo) -> u64 {
+    unimplemented!("read the remaining-accounts vault's persisted event_seq in the real build")
 }
 
 /// AV-158: the governance lifecycle event (proposed / executed /

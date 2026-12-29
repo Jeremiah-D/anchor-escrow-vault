@@ -9008,6 +9008,25 @@ composes with either market gate (slot first, then TWAP > price >
 plain); with no leg slot-locked the wiring is byte-identical. No new
 instruction or event kind — one `Released` per leg, unchanged.
 
+AV-649: the on-chain handler persists and announces what it
+settles. Each leg's pre-call state is captured before the
+TWAP/price/plain routing; once the batch settles, every leg is
+written back into its vault account (`write_escrow_info` over
+`remaining_accounts[..legs.len()]` only — a trailing gate oracle
+account is read by the routing and never written) and announced
+with one `Released` event per leg in leg order
+(`emit_transition_info`: `from` = the captured state, `to` = the
+leg's new state, `payout` = the leg's gross amount from the
+per-leg `(taker_payout, fee)` detail, `fee` = the leg's protocol
+fee, `refund` = 0, `at` = the clock read, `caller` = the
+initializer), mirroring `IndexedEscrow::release_many`. A failed
+batch writes and emits nothing (the two-phase pure logic rejects
+before any write-back runs) and an empty batch writes and emits
+nothing, so a settled fleet can never be settled twice and
+indexers see every leg's payout and fee. The handler still
+returns `()` — no new instruction, event kind, error code, or
+layout.
+
 Compute units grow linearly with the leg count — each leg runs one
 full `release` guard chain plus settlement writes — so the CU table
 is honest about it instead of pretending one row fits all N: the
