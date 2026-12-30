@@ -55029,6 +55029,27 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "rate_bps <- param; initializer <- accounts.initializer (signer) AND taker <- accounts.taker (signer) — both current parties must authorize (a stranger pair or one party alone is Unauthorized; the degenerate initializer == taker self-escrow authorizes with one key passed twice); a paused escrow fails fast (Paused, before the authority gate); Funded only (InvalidStateTransition otherwise — Uninitialized, Activated, terminal states and Disputed; the builder owns the initial set and the dispute window settles under the frozen rate); no delay path covers this method — GovernanceAction has no AmendInterestRate variant, so the direct call is the only entry point and stays open on a delay-opted-in escrow (the AV-471 AmendTwapGate precedent); a rate above 10_000 is InvalidInterestRate (code 165, the builder's gate — the rate can never exceed 100% APR) and leaves the escrow untouched; 0 is legal and pauses all future accrual (the builder's 0 semantics — settle_interest returns early at rate 0 without advancing interest_accrual_base, so a paused window is repriced at the resumed rate on the next settlement, never skipped); re-affirming the current rate is a no-op (succeeds, writes nothing, emits no event, paralleling amend_penalty_bps); only interest_rate_bps changes — interest_accrued, interest_paid, interest_compounded and interest_accrual_base are never restated, so a rate cut can never claw back yield already accrued and a rate hike never reprices it, and the next settle_interest prices the next slice at the live rate the moment the amendment lands, while a slice already settled keeps the rate it settled under (and in compound mode the yield already folded stays principal with the next accrual pricing the grown principal at the new rate); emits the InterestRateAmended indexer event only on an actual change (from == to == the current state); `now` <- clock sysvar on the Anchor layer (never an instruction param — here only for the event timestamp, since the pure logic takes no now); the 2-byte interest_rate_bps field is rewritten in place - no layout / rent change",
         },
         InstructionSpec {
+            // AV-652: the rent-payer initial binding — the
+            // program-level entry point for the AV-222 pure-logic
+            // builder (until now the payer could not be bound on
+            // chain before funding; the first binding had to wait
+            // for the post-funding dual-signed amendment). IDL:
+            // discriminator =
+            // sha256("global:initialize_rent_payer")[..8] =
+            // [225, 73, 166, 180, 25, 245, 183, 96] — the Anchor
+            // instruction discriminator for the
+            // initialize_rent_payer handler (pinned by the
+            // discriminator test below).
+            name: "initialize_rent_payer",
+            params: &[(
+                "payer",
+                "Pubkey",
+                "instruction param; the rent payer key — must be non-zero (InvalidRentPayer, code 352, otherwise)",
+            )],
+            method: "Escrow::with_rent_payer",
+            input_mapping: "payer <- param (Pubkey -> [u8; 32] conversion); authority <- accounts.initializer (signer) — the initializer owns the close-time rent destination; the payer itself does not sign; Uninitialized only (InvalidStateTransition once funded — the destination is fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation here, revising a bound payer after funding is amend_rent_payer's dual-signed job); re-binding while still Uninitialized is last-wins; the zero address is InvalidRentPayer (code 352); a paused escrow fails fast (Paused); the close authority is untouched (only the initializer may call close_vault) and with no payer bound the initializer reclaims the rent; writes the 33-byte Option<Pubkey> rent-payer region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once bound, close_vault pays the rent-exempt deposit to the payer (rent_recipient reads the live binding) and amend_rent_payer can revise it under dual-signature governance",
+        },
+        InstructionSpec {
             // AV-484: revise the bound rent payer after
             // funding — the program-level entry point for the
             // AV-255 pure-logic revision. IDL:
@@ -56803,6 +56824,9 @@ pub(crate) mod anchor_idl_tests {
             // revision (the AV-260 pure-logic
             // revision wired to the chain).
             "Escrow::amend_interest_rate",
+            // AV-652: the rent-payer initial binding
+            // (the AV-222 pure-logic builder wired to the chain).
+            "Escrow::with_rent_payer",
             // AV-484: the program-level rent-payer
             // revision (the AV-255 pure-logic
             // revision wired to the chain).
@@ -57076,7 +57100,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-637 adds `initialize_token_weighted_voting`;
         // AV-640 adds `initialize_event_capacity`;
         // AV-643 adds `link_chain`;
-        // AV-644 adds `release_chain`.)
+        // AV-644 adds `release_chain`;
+        // AV-652 adds `initialize_rent_payer`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57855,6 +57880,9 @@ pub(crate) mod anchor_idl_tests {
                 // without advancing the base; re-affirming the
                 // current rate is a no-op.
                 &"amend_interest_rate",
+                // AV-652: the rent payer key (Pubkey) — the
+                // initial close-time rent destination binding.
+                &"initialize_rent_payer",
                 // AV-484: the rent-payer revision carries the
                 // replacement payer (Pubkey) — the payer alone;
                 // the close reads the recipient live through the
@@ -65218,7 +65246,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 308, "AV-644 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65296,7 +65324,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 308, "AV-644 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65375,7 +65403,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 308, "AV-644 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65435,7 +65463,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 308, "AV-644 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65490,7 +65518,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 308, "AV-644 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65560,7 +65588,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 308, "AV-644 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -78013,6 +78041,67 @@ pub(crate) mod anchor_idl_tests {
         assert!(
             idl.contains(r#"{"name": "per_crank_lamports", "type": "u64"}"#),
             "checked-in IDL carries the per_crank_lamports arg"
+        );
+    }
+
+    #[test]
+    fn initialize_rent_payer_instruction_spec_pinned() {
+        // AV-652: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-222 pure-logic rent-payer
+        // builder — one Pubkey param, the initializer-signer
+        // mapping and the Uninitialized-only / zero-payer rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_rent_payer")
+            .expect("INSTRUCTIONS carries initialize_rent_payer");
+        assert_eq!(spec.method, "Escrow::with_rent_payer");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "payer");
+        assert_eq!(spec.params[0].1, "Pubkey");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidRentPayer",
+            "no indexer event",
+            "no post-funding installation",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_rent_payer",
+                "payer",
+                "rent_payer"
+            )),
+            "PARAM_FIELD_MAP carries the payer mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("initialize_rent_payer"),
+            [225, 73, 166, 180, 25, 245, 183, 96],
+            "sha256(\"global:initialize_rent_payer\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_rent_payer_checked_in_idl_carries_instruction() {
+        // AV-652: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the payer arg.
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_rent_payer\""),
+            "checked-in IDL carries initialize_rent_payer"
+        );
+        assert!(
+            idl.contains("[225, 73, 166, 180, 25, 245, 183, 96]"),
+            "checked-in IDL pins the AV-652 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "payer", "type": "publicKey"}"#),
+            "checked-in IDL carries the payer arg"
         );
     }
 
@@ -103212,7 +103301,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 308, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 309, "no new IDL instruction");
     }
 
     #[test]
@@ -113679,14 +113768,21 @@ pub(crate) mod anchor_idl_tests {
             "rate_bps",
             "interest_rate_bps",
         ),
+        // AV-652: the rent-payer opt-in writes the 33-byte
+        // `Option<Pubkey>` rent-payer region in place
+        // (Uninitialized only).
+        (
+            "initialize_rent_payer",
+            "payer",
+            "rent_payer",
+        ),
         // AV-484: the post-funding rent-payer revision
         // rewrites the 33-byte `Option<Pubkey>` rent-payer region
         // in place — a second param source for the field, like
         // `amend_settlement_mint`'s new_settle_mint. The field's
-        // *initial* value comes from the `with_rent_payer` builder
-        // (a state-machine method, not an instruction param, so it
-        // cannot appear in the param table); the param entry
-        // documents the revision source. Only the payer moves —
+        // *initial* value comes from the `initialize_rent_payer`
+        // payer param (Uninitialized only); this entry documents
+        // the revision source. Only the payer moves —
         // the close authority, any closed state, and the rent
         // itself are untouched, so the next `close_vault` pays
         // the live payer while a close already made keeps the
@@ -149039,8 +149135,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            308,
-            "AV-644 adds one instruction"
+            309,
+            "AV-652 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

@@ -17647,6 +17647,42 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt into a rent payer (AV-652; mirrors
+    /// `Escrow::with_rent_payer`, the AV-222 pure-logic
+    /// builder). The initializer binds who receives the
+    /// rent-exempt deposit on close while the escrow is
+    /// `Uninitialized` — the close-time destination is fixed
+    /// before any funds move, like the other `initialize_*`
+    /// opt-ins, so the taker funds knowing where the rent
+    /// goes. A zero `payer` key is `InvalidRentPayer`
+    /// (code 352); re-configuring a live escrow is
+    /// `InvalidStateTransition` (no post-funding installation
+    /// here — revising a bound payer after funding is
+    /// `amend_rent_payer`'s dual-signed job, AV-484); a paused
+    /// escrow fails fast (`Paused`). Re-binding while still
+    /// `Uninitialized` is last-wins, like the builder. The
+    /// close authority is untouched — only the initializer
+    /// may call `close_vault`; naming a payer only changes
+    /// who the close pays, and with no payer bound the
+    /// initializer reclaims the rent (the AV-34 default).
+    /// Until AV-652 the payer could not be bound on chain
+    /// before funding at all: the first binding had to wait
+    /// for the post-funding dual-signed amendment.
+    pub fn initialize_rent_payer(ctx: Context<InitializeRentPayer>, payer: Pubkey) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_rent_payer(payer.to_bytes())
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 33-byte
+        // Option<Pubkey> rent-payer region (zeroed when no
+        // payer is bound), so the payer key is written in
+        // place — no realloc needed in the real build. No
+        // indexer event: pre-fund configuration, like the
+        // other `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Revise the bound rent payer after funding (AV-484;
     /// mirrors `Escrow::amend_rent_payer`, the AV-255
     /// pure-logic revision). Unconditional dual-signature governance:
@@ -30093,6 +30129,19 @@ pub struct AmendInterestRate<'info> {
     /// is `Unauthorized`).
     pub initializer: Signer<'info>,
     pub taker: Signer<'info>,
+}
+
+/// AV-652: accounts for `initialize_rent_payer` — the
+/// initializer binds the rent payer key while the escrow is
+/// `Uninitialized`. The payer itself does not sign.
+#[derive(Accounts)]
+pub struct InitializeRentPayer<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer opts into the rent payer; the
+    /// state machine rejects re-configuration once the escrow
+    /// is funded.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-484: accounts for `amend_rent_payer` — the

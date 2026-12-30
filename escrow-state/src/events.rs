@@ -6521,6 +6521,15 @@ impl IndexedEscrow {
         Ok(self)
     }
 
+    /// Opt into a rent payer (mirrors
+    /// [`Escrow::with_rent_payer`], AV-222; program-wired as
+    /// `initialize_rent_payer` by AV-652). Configuration: emits
+    /// no event.
+    pub fn with_rent_payer(mut self, payer: [u8; 32]) -> Result<Self, EscrowError> {
+        self.inner = self.inner.with_rent_payer(payer)?;
+        Ok(self)
+    }
+
     /// Declare a release for checker approval (mirrors
     /// [`Escrow::initiate_release`], AV-130 — the *maker* half of the
     /// maker-checker protocol). Emits

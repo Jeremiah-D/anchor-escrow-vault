@@ -19,7 +19,7 @@
 //! `IndexedEscrow::release_many`. A failed batch writes and
 //! emits nothing; an empty batch writes and emits nothing. No
 //! new instruction, event kind, error code, or layout — the
-//! spec / IDL count pin (308) and the `release_many`
+//! spec / IDL count pin (309) and the `release_many`
 //! discriminator are unchanged, and the handler still returns
 //! `()`.
 //!
@@ -145,7 +145,7 @@ fn program_surface_handler_writes_back_and_emits_per_leg() {
     // bytes themselves).
     let lib = std::fs::read_to_string("src/lib.rs").expect("read lib.rs");
     assert!(lib.contains("AV-649: on success the handler writes every settled leg back"));
-    assert!(lib.contains("assert_eq!(INSTRUCTIONS.len(), 308"));
+    assert!(lib.contains("assert_eq!(INSTRUCTIONS.len(), 309"));
     assert!(lib.contains("[0xd9, 0xb6, 0x39, 0x63, 0x9f, 0xa0, 0x1a, 0xa8]"));
     let readme = std::fs::read_to_string("../README.md").expect("read README");
     assert!(readme.contains("AV-649: the on-chain handler persists and announces"));

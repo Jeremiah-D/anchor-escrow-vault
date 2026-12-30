@@ -2028,6 +2028,14 @@
       ]
     },
     {
+      "name": "initialize_rent_payer",
+      "discriminator": [225, 73, 166, 180, 25, 245, 183, 96],
+      "accounts": [],
+      "args": [
+        {"name": "payer", "type": "publicKey"}
+      ]
+    },
+    {
       "name": "amend_rent_payer",
       "discriminator": [83, 107, 65, 245, 28, 1, 91, 4],
       "accounts": [],

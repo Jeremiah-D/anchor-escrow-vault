@@ -28,7 +28,7 @@
 //! link), and a successful `release_chain` never emits it —
 //! the chain is consumed, not broken. No new instruction,
 //! event kind, error code, or layout; the spec / IDL count
-//! pin (308) is unchanged.
+//! pin (309) is unchanged.
 //!
 //! `program.rs` does not compile in this workspace, so the
 //! handler surface is pinned by source text (the AV-643/644
@@ -179,8 +179,8 @@ fn program_surface_handlers_capture_and_emit_after_terminal_event() {
     let lib = std::fs::read_to_string("src/lib.rs").expect("read lib.rs");
     assert_eq!(lib.matches("AV-646:").count(), 10, "ten spec notes");
     assert!(
-        lib.contains("assert_eq!(INSTRUCTIONS.len(), 308"),
-        "spec instruction count pin unchanged at 308"
+        lib.contains("assert_eq!(INSTRUCTIONS.len(), 309"),
+        "spec instruction count pin unchanged at 309"
     );
 }
 
