@@ -705,6 +705,9 @@ fn fee_kind(kind: EscrowEventKind) -> Option<FeeType> {
         | EscrowEventKind::VaultsBatchClosed
         | EscrowEventKind::EscrowSplit
         | EscrowEventKind::Slashed
+        // AV-653: a pool payout slices no protocol fee — pool money
+        // pays out gross, so there is no fee leg to book.
+        | EscrowEventKind::PoolPaidOut
         | EscrowEventKind::CpiAllowlistUpdated
         | EscrowEventKind::AppealFiled
         | EscrowEventKind::AppealResolved
@@ -1817,6 +1820,8 @@ mod fee_history_tests {
                 | EscrowEventKind::VaultsBatchClosed
                 | EscrowEventKind::EscrowSplit
                 | EscrowEventKind::Slashed
+                // AV-653: no fee is sliced from pool money.
+                | EscrowEventKind::PoolPaidOut
                 | EscrowEventKind::CpiAllowlistUpdated
                 | EscrowEventKind::AppealFiled
                 | EscrowEventKind::AppealResolved

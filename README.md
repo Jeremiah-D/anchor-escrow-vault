@@ -7794,6 +7794,21 @@ can never pay out: pair `with_insurance_pool` with `with_arbiter` or
 `pool_payout_paid` — it rides `released` like every other taker
 payout — so the keeper's outflow line is `pool_inflow - pool_paid`.
 
+Every successful payout emits `PoolPaidOut` (AV-653,
+discriminant 185, `from == to == Funded`, `payout` = the amount
+paid, fee/refund zero, caller = the authorizing arbiter or bound
+multisig PDA), mirroring `IndexedEscrow::pool_payout` and the
+program handler's emission after `write_escrow` — the pool
+outflow was the only fund exit with no event, so an indexer could
+not rebuild `pool_payout_paid` per payout or name who authorized
+a drain; now Σ `PoolPaidOut` payout over the log is exactly
+`pool_payout_paid`. The beneficiary stays a transient instruction
+param (read from the transaction, never the event), a refused
+payout emits nothing, and the fold books nothing for the kind —
+the slashed principal already left the releasable lockup when the
+slash landed, so booking the payout as `released` would
+double-count it. No new instruction, error code or layout.
+
 The keeper report carries the pool lines (`pool_balance`,
 `pool_inflow`, `pool_outflow`) and lists a `PoolPayout` action per
 authorized drainer (arbiter + bound multisig PDA) once eligible; the

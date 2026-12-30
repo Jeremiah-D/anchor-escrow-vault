@@ -53399,7 +53399,7 @@ pub(crate) mod anchor_idl_tests {
                 ),
             ],
             method: "crate::pool_payout",
-            input_mapping: "beneficiary / amount <- params; authority <- accounts.authority (signer) — must be the arbiter or the bound multisig PDA (InvalidPoolPayout otherwise); mint <- accounts (the escrow's bound mint must match, None on the native-SOL path — MintMismatch otherwise); vault <- accounts.vault (mut); vault_token_account <- accounts.vault_token_account; now <- clock sysvar (NOT an instruction param); the pool must be opted in and non-empty, the escrow Funded, and the pool unencumbered (no filed appeal, no appealable pooled slash — InvalidPoolPayout otherwise); returns the amount paid; emits no new event kind (pool payouts are counter/snapshot/keeper-observable)",
+            input_mapping: "beneficiary / amount <- params; authority <- accounts.authority (signer) — must be the arbiter or the bound multisig PDA (InvalidPoolPayout otherwise); mint <- accounts (the escrow's bound mint must match, None on the native-SOL path — MintMismatch otherwise); vault <- accounts.vault (mut); vault_token_account <- accounts.vault_token_account; now <- clock sysvar (NOT an instruction param); the pool must be opted in and non-empty, the escrow Funded, and the pool unencumbered (no filed appeal, no appealable pooled slash — InvalidPoolPayout otherwise); returns the amount paid; AV-653: a successful payout emits the PoolPaidOut indexer event (discriminant 185, appended after TieredQuorumDisabled so discriminants 0-184 stay stable; from == to == Funded, payout = the amount paid, fee/refund zero, caller = the authorizing arbiter / bound multisig PDA), mirroring IndexedEscrow::pool_payout and the handler's one emission after write_escrow — the pool outflow was the only fund exit with no event, so pool_payout_paid was not rebuildable from the event stream and a drain named no authorizer; the beneficiary stays a transient param, never an event field; a refused payout emits nothing; the fold books nothing for the kind (the slashed principal already left the releasable lockup at slash time, so booking the payout as released would double-count it; pool_payout_paid is the dedicated outflow counter); no new instruction (the IDL instruction count stays 309), error code or layout",
         },
         InstructionSpec {
             // AV-107: opt in to interest-bearing escrow at initialize
@@ -149357,7 +149357,7 @@ mod funding_tranche_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -156073,7 +156073,7 @@ mod disable_price_gate_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 
@@ -156527,7 +156527,7 @@ mod disable_twap_gate_tests {
         );
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 
@@ -157112,7 +157112,7 @@ mod disable_quorum_tests {
             Some(EscrowEventKind::TwapGateDisabled)
         );
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 
@@ -157719,7 +157719,7 @@ mod disable_tiered_quorum_tests {
             EscrowEventKind::from_discriminant(183),
             Some(EscrowEventKind::QuorumDisabled)
         );
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 
@@ -172280,7 +172280,7 @@ mod emergency_unlock_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 }
 
@@ -180961,7 +180961,7 @@ mod event_history_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
         assert_eq!(EscrowEventKind::from_discriminant(255), None);
     }
 
@@ -181224,9 +181224,10 @@ mod event_history_tests {
         // `PriceGateDisabled` (AV-422), 182 is
         // `TwapGateDisabled` (AV-423), 183 is
         // `QuorumDisabled` (AV-424), 184 is
-        // `TieredQuorumDisabled` (AV-427) and 185 is the
-        // first still-unknown byte.
-        for bad in [185u8, 255] {
+        // `TieredQuorumDisabled` (AV-427), 185 is
+        // `PoolPaidOut` (AV-653) and 186 is the first
+        // still-unknown byte.
+        for bad in [186u8, 255] {
             let mut full = account_bytes(&e);
             full[kind_off] = bad;
             assert_eq!(
@@ -184634,7 +184635,7 @@ mod release_via_intent_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 
     #[test]
@@ -194597,7 +194598,7 @@ mod disable_dual_control_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 }
 
@@ -194919,7 +194920,7 @@ mod disable_deadman_switch_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-418: 177 is SocialRecoveryDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-418: 177 is SocialRecoveryDisabled
     }
 }
 
@@ -195356,7 +195357,7 @@ mod disable_credential_gate_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 }
 
@@ -195704,7 +195705,7 @@ mod disable_milestone_verifier_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 }
 
@@ -196010,7 +196011,7 @@ mod disable_arbiter_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 }
 
@@ -198376,7 +198377,7 @@ mod disable_social_recovery_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 
@@ -200449,7 +200450,7 @@ mod disable_transfer_hook_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 
@@ -200862,7 +200863,7 @@ mod disable_dual_sig_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 
@@ -201240,7 +201241,7 @@ mod disable_pause_authority_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None);
+        assert_eq!(EscrowEventKind::from_discriminant(186), None);
     }
 }
 

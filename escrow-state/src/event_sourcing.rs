@@ -747,7 +747,15 @@ fn fund_delta(kind: EscrowEventKind, amounts: &EventAmounts) -> (u64, u64, u64) 
         // of the gross release (the AV-17 routing-slice rule); the
         // extraction is tracked by the state machine's dedicated
         // `fees_withdrawn` counter (the `penalty_paid` precedent).
-        | EscrowEventKind::FeeWithdrawn => (0, 0, 0),
+        | EscrowEventKind::FeeWithdrawn
+        // AV-653: an insurance-pool payout moves no *fold-tracked*
+        // funds — the slashed principal already left the releasable
+        // lockup at slash time and sits parked in `locked` (the
+        // `Slashed` rule above); paying it out of the pool is tracked
+        // by the dedicated `pool_payout_paid` counter (the
+        // `penalty_paid` / `fees_withdrawn` precedent), so booking the
+        // payout leg as `released` would double-count it.
+        | EscrowEventKind::PoolPaidOut => (0, 0, 0),
         // AV-124: a keeper-bounty payout — the bounty pool is
         // initializer-supplied funds the fold never booked (the pool
         // is additional inflow outside the principal, the AV-103
@@ -1856,6 +1864,10 @@ mod event_sourcing_tests {
                 // the payout books nothing — like Slashed's parked
                 // penalty outflow.
                 | EscrowEventKind::KeeperBountyPaid
+                // AV-653: pool money already left the lockup at
+                // slash time; `pool_payout_paid` is the dedicated
+                // counter, so the fold books nothing.
+                | EscrowEventKind::PoolPaidOut
                 | EscrowEventKind::Slashed => (0, 0, 0),
             };
             assert_eq!(got, want, "delta for {kind:?} (discriminant {d})");

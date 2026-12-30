@@ -23345,12 +23345,23 @@ pub mod escrow_vault {
     /// vault token account transfers `amount` to the beneficiary's
     /// token account and `vault.pool_payout_paid` accumulates the
     /// payout in place.
+    /// AV-653: a successful payout emits `PoolPaidOut`
+    /// (discriminant 185, `from == to == Funded`, `payout` = the
+    /// amount paid, fee/refund zero, caller = the authorizing
+    /// arbiter / multisig PDA), mirroring
+    /// `IndexedEscrow::pool_payout` — the pool outflow was the only
+    /// fund exit with no event, so `pool_payout_paid` was not
+    /// rebuildable from the event stream and a drain named no
+    /// authorizer. The beneficiary stays a transient param, never
+    /// an event field. A refused payout writes and emits nothing.
+    /// No new instruction, error code or layout.
     pub fn pool_payout(
         ctx: Context<PoolPayout>,
         beneficiary: [u8; 32],
         amount: u64,
     ) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
+        let from = escrow.state() as u8;
         let now = Clock::get()?.unix_timestamp as u64;
         let paid = escrow_state::pool_payout(
             &mut escrow,
@@ -23362,6 +23373,27 @@ pub mod escrow_vault {
         )
         .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-653: `paid` rides the payout leg fee-free
+        // (`from == to == Funded` — a payout never leaves
+        // `Funded`); `now` doubles as the event's `at`, mirroring
+        // `IndexedEscrow::pool_payout`. The caller is the
+        // authorizing authority, so the drain names who moved the
+        // neutral pool funds.
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::PoolPaidOut,
+            from,
+            escrow.state() as u8,
+            paid,
+            0,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(ctx.accounts.authority.key()),
+        );
         Ok(paid)
     }
 

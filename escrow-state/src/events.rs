@@ -529,6 +529,15 @@
 //!   propose/execute (`GovernanceAction::DisableTieredQuorum`,
 //!   kind 20), which emits the generic `GovernanceExecuted`
 //!   instead.
+//! - `pool_payout` emits [`EscrowEventKind::PoolPaidOut`] on every
+//!   successful insurance-pool payout (AV-653) — `from == to ==
+//!   Funded`, `amounts.payout` is the amount paid out of the pool
+//!   (fee/refund/penalty zero), and the authorizing arbiter or bound
+//!   multisig PDA rides `caller` (and the history-ring actor), so an
+//!   indexer rebuilds `pool_payout_paid` per payout and the pool's
+//!   outflow carries an audit trail naming who authorized it. The
+//!   beneficiary stays a transient instruction param (read from the
+//!   transaction, never the event). A refused payout emits nothing.
 //! - `amend_deadman_inactivity` emits
 //!   [`EscrowEventKind::DeadmanInactivityAmended`] on every
 //!   successful revision that actually changes the threshold
@@ -1261,6 +1270,7 @@
 //! | VaultsBatchClosed (AV-79) | 0 | 0 | 0 | 0 — the Σ rent-exempt deposits reclaimed across the batch, carried in `rent_reclaimed` |
 //! | EscrowSplit (AV-81) | Σ child amounts (the gross re-locked into the child escrows — the parent's pre-split remaining lockup) | 0 | 0 | 0 — the per-child `(child_id, amount)` roster rides the event's `split_children` field |
 //! | Slashed (AV-82) | 0 | 0 | 0 | the slashed amount, routed to the penalty account (the escrow stays `Funded`; from == to == `Funded`) — on a ladder escrow (AV-126) the consumed rung rides the event's `slash_ladder_index` |
+//! | PoolPaidOut (AV-653) | the amount paid out of the insurance pool to the authorized beneficiary (the escrow stays `Funded`; from == to == `Funded`) | 0 | 0 | 0 — the pool money already left the releasable lockup when the slash landed, so the fold books nothing (the `Slashed`/`FeeWithdrawn` precedent) and `pool_payout_paid` is the dedicated outflow counter; the authorizing arbiter / multisig PDA rides `caller`, the beneficiary is a transient param |
 //! | AppealFiled (AV-86) | 0 | 0 | 0 | 0 — the taker filed the appeal inside the window; no funds move (from == to == `Funded`) — with an AV-103 bond the taker locks the bond into `appeal_bond_paid` at filing (read from the vault, not the event) |
 //! | AppealResolved (AV-86) | the penalty refunded to the taker on overturn — a restitution, no fee — plus the refunded appeal bond (AV-103; the taker's full restitution) (0 on uphold; from == to == `Funded`) | 0 | 0 | the appeal bond forfeited to the initializer on uphold (AV-103; 0 when no bond was locked) |
 //! | AppealExpired (AV-103) | 0 | 0 | 0 | the appeal bond forfeited to the initializer when the window lapsed unresolved (0 when no bond was locked; from == to == `Funded`) |
@@ -3521,6 +3531,26 @@ pub enum EscrowEventKind {
     /// path emits the generic `GovernanceExecuted` instead: this
     /// kind belongs to the direct-path wrapper only.
     TieredQuorumDisabled,
+
+    /// The insurance pool paid out to an authorized beneficiary
+    /// (AV-653; [`Escrow::pool_payout`](super::Escrow::pool_payout)).
+    /// `from == to == Funded` — the escrow stays live, only the
+    /// pool balance moves. The paid amount rides
+    /// [`EventAmounts::payout`] (fee/refund/penalty zero — no fee is
+    /// sliced from pool money), so the Σ `PoolPaidOut` payout over
+    /// the log rebuilds `pool_payout_paid` exactly. The authorizing
+    /// arbiter or bound multisig PDA rides the event's `caller`
+    /// (and the history-ring actor): moving neutral pool funds must
+    /// leave an audit trail naming who authorized it, mirroring the
+    /// `Slashed` inflow side. The beneficiary is deliberately not an
+    /// event field — it is a transient instruction param an indexer
+    /// reads from the transaction. The fold books nothing: the
+    /// slashed principal already left the releasable lockup when the
+    /// slash landed (the `Slashed` precedent), so booking the payout
+    /// as `released` would double-count it. Always emitted on
+    /// success: a successful payout always moves funds (zero and
+    /// over-balance amounts are refused), so there is no no-op case.
+    PoolPaidOut,
 }
 
 impl EscrowEventKind {
@@ -4125,6 +4155,10 @@ impl EscrowEventKind {
             // discriminants 0–183 stay stable for already-serialized
             // histories.
             184 => Self::TieredQuorumDisabled,
+            // AV-653: appended after TieredQuorumDisabled so
+            // discriminants 0–184 stay stable for already-serialized
+            // histories.
+            185 => Self::PoolPaidOut,
             _ => return None,
         })
     }
@@ -4355,6 +4389,7 @@ impl EscrowEventKind {
             Self::TwapGateDisabled => "twap_gate_disabled",
             Self::QuorumDisabled => "quorum_disabled",
             Self::TieredQuorumDisabled => "tiered_quorum_disabled",
+            Self::PoolPaidOut => "pool_paid_out",
             Self::SlashDeadlineAmended => "slash_deadline_amended",
             Self::AmountBoundsAmended => "amount_bounds_amended",
             Self::MilestoneLatePenaltyBpsAmended => "milestone_late_penalty_bps_amended",
@@ -4619,6 +4654,7 @@ impl EscrowEventKind {
             "twap_gate_disabled" => Self::TwapGateDisabled,
             "quorum_disabled" => Self::QuorumDisabled,
             "tiered_quorum_disabled" => Self::TieredQuorumDisabled,
+            "pool_paid_out" => Self::PoolPaidOut,
             "slash_deadline_amended" => Self::SlashDeadlineAmended,
             "amount_bounds_amended" => Self::AmountBoundsAmended,
             "milestone_late_penalty_bps_amended" => Self::MilestoneLatePenaltyBpsAmended,
@@ -23992,6 +24028,64 @@ impl IndexedEscrow {
         Ok(slashed)
     }
 
+    /// Pay out from the insurance pool (AV-653; mirrors
+    /// [`Escrow::pool_payout`]): `Funded -> Funded` — the escrow
+    /// stays live, only the pool balance moves. Emits
+    /// [`EscrowEventKind::PoolPaidOut`] (from == to == `Funded`,
+    /// `amounts.payout` = the amount paid, fee/refund/penalty zero)
+    /// with the authorizing arbiter or bound multisig PDA as both
+    /// the event `caller` and the history-ring actor — the outflow
+    /// mirror of the `Slashed` inflow event, so Σ payout over the
+    /// log rebuilds `pool_payout_paid` and every drain names its
+    /// authorizer. The beneficiary stays a transient param, never
+    /// an event field. On executor failure the state machine rolls
+    /// back and nothing is emitted, like every other failed
+    /// transition. Returns the amount paid so the caller can size
+    /// the transfer to the beneficiary. `at` is both the event
+    /// timestamp and the state machine's `now`.
+    ///
+    /// [`Escrow::pool_payout`]: super::Escrow::pool_payout
+    pub fn pool_payout(
+        &mut self,
+        authority: [u8; 32],
+        beneficiary: [u8; 32],
+        amount: u64,
+        mint: Option<[u8; 32]>,
+        at: u64,
+    ) -> Result<u64, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(at);
+        let result = self
+            .inner
+            .pool_payout(authority, beneficiary, amount, mint, at);
+        let paid = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), at);
+            }
+        };
+        self.emit_auto_unpause(pause_state, at, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::PoolPaidOut,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(paid, 0),
+            at,
+            None,
+            None,
+            None,
+            Some(authority),
+            Some(authority),
+        );
+        Ok(paid)
+    }
+
     /// Opt in to the slash-appeal window (mirrors
     /// [`Escrow::with_appeal_window`], AV-86). Configuration: emits no
     /// event.
@@ -29406,7 +29500,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -29754,7 +29848,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30361,7 +30455,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30446,7 +30540,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30528,7 +30622,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30610,7 +30704,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30692,7 +30786,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30777,7 +30871,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30862,7 +30956,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -30944,7 +31038,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31026,7 +31120,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31108,7 +31202,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31190,7 +31284,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31272,7 +31366,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31354,7 +31448,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31440,7 +31534,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31525,7 +31619,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31610,7 +31704,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31695,7 +31789,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31780,7 +31874,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31866,7 +31960,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -31952,7 +32046,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32038,7 +32132,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32123,7 +32217,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32165,7 +32259,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32203,7 +32297,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32240,7 +32334,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32273,7 +32367,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32307,7 +32401,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
@@ -32340,7 +32434,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 
     #[test]
@@ -32372,7 +32466,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 
     #[test]
@@ -32403,7 +32497,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 
     #[test]
@@ -32433,7 +32527,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 
     #[test]
@@ -32466,7 +32560,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-417: 176 is DeadmanSwitchDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-417: 176 is DeadmanSwitchDisabled
     }
 
     #[test]
@@ -32568,7 +32662,7 @@ mod event_tests {
         assert_eq!(EscrowEventKind::from_discriminant(182), Some(EscrowEventKind::TwapGateDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(183), Some(EscrowEventKind::QuorumDisabled));
         assert_eq!(EscrowEventKind::from_discriminant(184), Some(EscrowEventKind::TieredQuorumDisabled));
-        assert_eq!(EscrowEventKind::from_discriminant(185), None); // AV-412: 175 is ArbiterDisabled
+        assert_eq!(EscrowEventKind::from_discriminant(186), None); // AV-412: 175 is ArbiterDisabled
     }
 
     #[test]
