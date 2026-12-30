@@ -8,7 +8,12 @@
 //! and emitting their terminal event they emit `ChainBroken`
 //! (discriminant 88) through the shared
 //! `emit_chain_broken_if_linked` helper when the escrow was
-//! linked. Until AV-646 a linked A that terminated on chain
+//! linked. AV-650 extends the same capture-and-emit shape to
+//! the three basket cancel handlers (`cancel_basket`,
+//! `cancel_expired_basket`, `cancel_basket_all`), whose
+//! successful linked cancels are terminal by construction
+//! (non-terminal legs refuse `ChainLinkActive` in the core).
+//! Until AV-646 a linked A that terminated on chain
 //! emitted only `Cancelled` / `Settled`-family events: the
 //! downstream B's expected funder never learned the chain had
 //! broken, and AV-644's diversion semantics covered only the
@@ -74,11 +79,13 @@ fn handler_body<'a>(program: &'a str, signature: &str) -> &'a str {
 }
 
 #[test]
-fn program_surface_ten_handlers_capture_and_emit_after_terminal_event() {
+fn program_surface_handlers_capture_and_emit_after_terminal_event() {
     // AV-646: each terminal handler captures was_linked before
     // the call, emits its terminal event, then calls the shared
     // helper exactly once with its terminal actor; the helper
     // is defined exactly once and release_chain never calls it.
+    // AV-650 adds the three basket cancel handlers (terminal leg
+    // / all-legs), taking the capture count from ten to thirteen.
     let program = std::fs::read_to_string("../programs/escrow-vault/src/program.rs")
         .expect("read program.rs");
     assert_eq!(
@@ -90,8 +97,8 @@ fn program_surface_ten_handlers_capture_and_emit_after_terminal_event() {
         program
             .matches("let was_linked = escrow.chain_link().is_some();")
             .count(),
-        10,
-        "ten handlers capture was_linked"
+        13,
+        "thirteen handlers capture was_linked (AV-646 ten + AV-650 basket three)"
     );
     // Helper body pins: gated on was_linked, ChainBroken kind,
     // from == to == terminal state, zero amounts, caller Some.
@@ -117,6 +124,12 @@ fn program_surface_ten_handlers_capture_and_emit_after_terminal_event() {
         ("pub fn resolve(\n        ctx: Context<Resolve>,", "EscrowEventKind::Resolved", "ctx.accounts.arbiter.key()"),
         ("pub fn submit_panel_judgment(", "EscrowEventKind::PanelResolved", "ctx.accounts.member.key()"),
         ("pub fn trigger_default_judgment(", "EscrowEventKind::DefaultJudgment", "ctx.accounts.caller.key()"),
+        // AV-650: basket cancel legs — a successful linked cancel
+        // is terminal (non-terminal legs refuse in the core), so
+        // the break emits after the basket event.
+        ("pub fn cancel_basket(ctx: Context<CancelBasket>)", "EscrowEventKind::BasketCancelled", "ctx.accounts.initializer.key()"),
+        ("pub fn cancel_expired_basket(ctx: Context<CancelExpiredBasket>)", "EscrowEventKind::BasketExpiredCancelled", "ctx.accounts.authority.key()"),
+        ("pub fn cancel_basket_all(ctx: Context<CancelBasketAll>)", "EscrowEventKind::BasketCancelled", "ctx.accounts.initializer.key()"),
     ];
     for (signature, kind, actor) in cases {
         let body = handler_body(&program, signature);

@@ -21980,6 +21980,12 @@ pub mod escrow_vault {
     pub fn cancel_basket(ctx: Context<CancelBasket>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
+        // AV-650: capture the chain link before the call — a
+        // non-terminal leg on a live chain-linked escrow refuses
+        // `ChainLinkActive` in the state machine, so a successful
+        // linked cancel is the terminal leg and breaks the chain.
+        let was_linked = escrow.chain_link().is_some();
+        let now = Clock::get()?.unix_timestamp as u64;
         let refunded = escrow
             .cancel_basket(
                 ctx.accounts.initializer.key().to_bytes(),
@@ -22000,12 +22006,21 @@ pub mod escrow_vault {
             0,
             0,
             refunded,
-            Clock::get()?.unix_timestamp as u64,
+            now,
             None,
             None,
             None,
             None,
             None,
+        );
+        // AV-650: `ChainBroken` after `BasketCancelled` when the
+        // terminal leg broke a live chain link.
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.initializer.key(),
         );
         Ok(refunded)
     }
@@ -22027,6 +22042,9 @@ pub mod escrow_vault {
     pub fn cancel_expired_basket(ctx: Context<CancelExpiredBasket>) -> Result<(u64, u64)> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
+        // AV-650: capture before the call (see `cancel_basket`) — a
+        // successful linked cancel is the terminal leg.
+        let was_linked = escrow.chain_link().is_some();
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
         let (refund, penalty) = escrow
             .cancel_expired_basket(
@@ -22062,6 +22080,15 @@ pub mod escrow_vault {
             None,
             None,
             None,
+        );
+        // AV-650: `ChainBroken` after `BasketExpiredCancelled` when
+        // the terminal leg broke a live chain link.
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.authority.key(),
         );
         Ok((refund, penalty))
     }
@@ -22254,6 +22281,11 @@ pub mod escrow_vault {
     pub fn cancel_basket_all(ctx: Context<CancelBasketAll>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let from = escrow.state() as u8;
+        // AV-650: capture the chain link before the terminal call
+        // clears it — the all-legs cancel always terminates, so a
+        // live link breaks instead of refusing.
+        let was_linked = escrow.chain_link().is_some();
+        let now = Clock::get()?.unix_timestamp as u64;
         let settlement = escrow
             .cancel_basket_all(ctx.accounts.initializer.key().to_bytes())
             .map_err(|e| escrow_error(e))?;
@@ -22271,12 +22303,21 @@ pub mod escrow_vault {
             0,
             0,
             settlement.total_net(),
-            Clock::get()?.unix_timestamp as u64,
+            now,
             None,
             None,
             None,
             None,
             None,
+        );
+        // AV-650: `ChainBroken` after `BasketCancelled` when the
+        // cancel broke a live chain link.
+        emit_chain_broken_if_linked(
+            &ctx.accounts.vault,
+            was_linked,
+            escrow.state() as u8,
+            now,
+            ctx.accounts.initializer.key(),
         );
         Ok(settlement.total_net())
     }

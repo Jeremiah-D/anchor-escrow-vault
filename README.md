@@ -4826,6 +4826,26 @@ path to the taker.
   one-way sequential funding) and to AV-220 (B's
   installment accounting — the chain only deposits
   into it, it does not change how B counts).
+- **Basket cancel legs (AV-650)**: the basket cancel
+  family was the last chain bypass — `release_basket` /
+  `release_basket_all` already refused a live chain link
+  (AV-647), but `cancel_basket`, `cancel_expired_basket`,
+  and `cancel_basket_all` checked only the swap link and
+  never cleared `chain_link`, so a chain-linked basket A
+  could refund every leg to the initializer, leave B
+  unfunded, and emit no `ChainBroken`. Now a
+  *non-terminal* per-leg cancel (more than one unsettled
+  leg) refuses `ChainLinkActive` (code 353) right after
+  the swap-link refusal — the `cancel_partial` ordering —
+  while cancelling the last unsettled leg and the atomic
+  `cancel_basket_all` are terminal exits: they clear
+  `chain_link` and emit `ChainBroken` (discriminant 88)
+  after `BasketCancelled` / `BasketExpiredCancelled`
+  (from == to == `Cancelled`, zero amounts, the terminal
+  actor as caller), exactly like plain `cancel`. An
+  unlinked basket cancels leg by leg as before and emits
+  nothing extra. No new instruction, event kind, error
+  code, or layout change.
 - **TWAP gate (AV-602)**: when the upstream vault A
   carries an AV-128 TWAP gate, the chain release routes
   through `release_chain_twap_gated(a, b, caller,

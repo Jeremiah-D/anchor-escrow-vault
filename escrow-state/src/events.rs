@@ -13043,6 +13043,14 @@ impl IndexedEscrow {
     /// leg's remainder. Returns the refunded remainder so the caller
     /// can size the token transfer. A failed leg cancel emits nothing.
     ///
+    /// AV-650: a non-terminal leg on a live chain-linked escrow
+    /// refuses `ChainLinkActive` in the inner call (nothing emits);
+    /// the terminal leg breaks the chain, so when the escrow was
+    /// linked before the call (`was_linked` captured before the
+    /// inner transition clears `chain_link`) `ChainBroken` follows
+    /// `BasketCancelled`. A successful linked cancel is terminal by
+    /// construction, so no extra state check gates the break event.
+    ///
     /// [`Escrow::cancel_basket`]: super::Escrow::cancel_basket
     pub fn cancel_basket(
         &mut self,
@@ -13051,6 +13059,10 @@ impl IndexedEscrow {
         at: u64,
     ) -> Result<u64, EscrowError> {
         let from = self.inner.state();
+        // AV-650: capture the chain link before the terminal leg
+        // clears it, so the break can be emitted after
+        // `BasketCancelled`.
+        let was_linked = self.inner.chain_link().is_some();
         // AV-36: see `fund` — a rejected reentrant entry emits
         // `ReentryRejected`.
         let result = self.inner.cancel_basket(authority, mint, at);
@@ -13068,6 +13080,9 @@ impl IndexedEscrow {
             None,
             Some(authority),
         );
+        if was_linked {
+            self.emit_chain_broken(authority, at);
+        }
         Ok(refund)
     }
 
@@ -13081,6 +13096,12 @@ impl IndexedEscrow {
     /// Returns the `(refund, penalty)` split. A failed call emits
     /// nothing.
     ///
+    /// AV-650: like [`IndexedEscrow::cancel_basket`] — a
+    /// non-terminal leg on a live chain-linked escrow refuses
+    /// `ChainLinkActive`; the terminal leg breaks the chain and
+    /// `ChainBroken` follows `BasketExpiredCancelled` when
+    /// `was_linked` was captured before the call.
+    ///
     /// [`Escrow::cancel_expired_basket`]: super::Escrow::cancel_expired_basket
     pub fn cancel_expired_basket(
         &mut self,
@@ -13089,6 +13110,8 @@ impl IndexedEscrow {
         mint: Option<[u8; 32]>,
     ) -> Result<(u64, u64), EscrowError> {
         let from = self.inner.state();
+        // AV-650: capture before the terminal leg clears the link.
+        let was_linked = self.inner.chain_link().is_some();
         // AV-36: see `fund` — a rejected reentrant entry emits
         // `ReentryRejected` (`now` doubles as the event's `at`).
         let result = self.inner.cancel_expired_basket(authority, now, mint);
@@ -13106,6 +13129,9 @@ impl IndexedEscrow {
             None,
             Some(authority),
         );
+        if was_linked {
+            self.emit_chain_broken(authority, now);
+        }
         Ok((refund, penalty))
     }
 
@@ -13300,6 +13326,11 @@ impl IndexedEscrow {
     /// [`BasketSettlement`] so the caller can size the per-mint
     /// refund transfers. A failed call emits nothing.
     ///
+    /// AV-650: the all-legs cancel is always terminal, so a live
+    /// chain link breaks instead of refusing — when `was_linked`
+    /// was captured before the call, `ChainBroken` follows
+    /// `BasketCancelled`.
+    ///
     /// [`Escrow::cancel_basket_all`]: super::Escrow::cancel_basket_all
     pub fn cancel_basket_all(
         &mut self,
@@ -13307,6 +13338,8 @@ impl IndexedEscrow {
         at: u64,
     ) -> Result<BasketSettlement, EscrowError> {
         let from = self.inner.state();
+        // AV-650: capture before the terminal cancel clears it.
+        let was_linked = self.inner.chain_link().is_some();
         // AV-36: see `fund` — a rejected reentrant entry emits
         // `ReentryRejected`.
         let result = self.inner.cancel_basket_all(authority, at);
@@ -13324,6 +13357,9 @@ impl IndexedEscrow {
             None,
             Some(authority),
         );
+        if was_linked {
+            self.emit_chain_broken(authority, at);
+        }
         Ok(settlement)
     }
 

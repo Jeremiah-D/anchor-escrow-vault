@@ -10,7 +10,8 @@
 //! swap link, and `claim_share` checked neither — any of them
 //! could drain A around the downstream diversion and leave B
 //! unfunded with no event. Terminal paths still break the
-//! chain (AV-646); basket cancel legs are out of scope.
+//! chain (AV-646); basket cancel legs joined in AV-650
+//! (non-terminal legs refuse, terminal legs break).
 
 use escrow_state::{
     link_chain, link_swap, release_chain, Escrow, EscrowError, EscrowState, SplitConfig,

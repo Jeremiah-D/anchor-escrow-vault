@@ -31379,11 +31379,14 @@ let fee = self.charge_protocol_fee(claimable)?;
     /// `release_period`, `release_basket`, `release_basket_all`,
     /// `cancel_partial`, `partial_refund`, `slash`, `split_escrow`),
     /// so no bypass can drain A around the downstream diversion.
-    /// The link persists through terminal states as the audit
-    /// trail, so this is a no-op once the escrow is settled — and
-    /// it is never consulted by the terminal cancel / expiry /
-    /// dispute paths, which *break* the chain instead (see
-    /// `break_chain`).
+    /// AV-650 extends it to the non-terminal basket cancel legs
+    /// (`cancel_basket` / `cancel_expired_basket` with more than one
+    /// unsettled leg). The link persists through terminal states as
+    /// the audit trail, so this is a no-op once the escrow is
+    /// settled — and it is never consulted by the terminal cancel /
+    /// expiry / dispute paths (including the terminal basket leg
+    /// and `cancel_basket_all`), which *break* the chain instead
+    /// (see `break_chain`).
     fn require_no_live_chain_link(&self) -> Result<(), EscrowError> {
         if self.chain_link.is_some() && !self.state.is_terminal() {
             return Err(EscrowError::ChainLinkActive);
@@ -52982,7 +52985,7 @@ pub(crate) mod anchor_idl_tests {
             name: "cancel_basket",
             params: &[],
             method: "Escrow::cancel_basket",
-            input_mapping: "authority <- accounts.initializer (signer); mint <- the leg's SPL token account mint (accounts.vault_token_account; InvalidBasket, code 152, on a mint outside the leg table); the check order mirrors `cancel`: authority -> basket presence (InvalidBasket, code 152, on a plain escrow) -> Funded -> leg lookup; the refund destination is the escrow's own AV-23 refund policy (the whitelisted address, or the initializer with no whitelist) — no caller-chosen destination, so the anti-phishing pin holds by construction; quorum / timelock do NOT gate this path (the initializer reclaims their own funds, like `cancel`); the leg's `released` counter accumulates the refunded remainder and the escrow-level `released` accumulates the Σ; the last settled leg moves Funded -> Cancelled; no fee, no penalty; returns the refunded leg remainder so the real build can size the token transfer; emits the BasketCancelled indexer event (from == Funded, to == Funded/Cancelled; amounts.refund = the leg's remainder)",
+            input_mapping: "authority <- accounts.initializer (signer); mint <- the leg's SPL token account mint (accounts.vault_token_account; InvalidBasket, code 152, on a mint outside the leg table); the check order mirrors `cancel`: authority -> basket presence (InvalidBasket, code 152, on a plain escrow) -> Funded -> leg lookup; the refund destination is the escrow's own AV-23 refund policy (the whitelisted address, or the initializer with no whitelist) — no caller-chosen destination, so the anti-phishing pin holds by construction; quorum / timelock do NOT gate this path (the initializer reclaims their own funds, like `cancel`); the leg's `released` counter accumulates the refunded remainder and the escrow-level `released` accumulates the Σ; the last settled leg moves Funded -> Cancelled; no fee, no penalty; returns the refunded leg remainder so the real build can size the token transfer; emits the BasketCancelled indexer event (from == Funded, to == Funded/Cancelled; amounts.refund = the leg's remainder); AV-650: a live swap link refuses first (SwapLinkActive, code 163), then a non-terminal leg (more than one unsettled leg) on a live chain-linked escrow refuses ChainLinkActive (code 353) before the leg lookup — the basket cannot be refunded leg by leg around the downstream diversion; cancelling the last unsettled leg is terminal, clears chain_link, and when the escrow was chain-linked before the call (was_linked captured before the terminal transition clears chain_link) the handler additionally emits ChainBroken (discriminant 88) after BasketCancelled — from == to == Cancelled, zero amounts, at == the handler clock read, caller = accounts.initializer; an unlinked escrow emits nothing extra; no new instruction, the IDL instruction count is unchanged",
         },
         InstructionSpec {
             // AV-95b: refund one basket leg after expiry — the basket
@@ -52991,7 +52994,7 @@ pub(crate) mod anchor_idl_tests {
             name: "cancel_expired_basket",
             params: &[],
             method: "Escrow::cancel_expired_basket",
-            input_mapping: "authority <- accounts.authority (signer: initializer OR taker); now <- clock sysvar (NOT an instruction param — see module docs); mint <- the leg's SPL token account mint (accounts.vault_token_account; InvalidBasket, code 152, on a mint outside the leg table); the check order mirrors `cancel_expired`: authority -> basket presence (InvalidBasket, code 152, on a plain escrow) -> Funded -> leg lookup -> expiry gate (now >= expires_at + grace_period — NotExpired otherwise); the refund goes to the escrow's AV-23 refund policy (like `cancel_basket`); the AV-24 anti-griefing penalty applies to the leg's remainder on a *taker-initiated* cancel (u128 math, no overflow; an initializer-initiated cancel pays no penalty); the leg's `released` counter accumulates the remainder and the escrow-level `released` accumulates the Σ; the last settled leg moves Funded -> Cancelled; returns (refund, penalty) — refund + penalty == the leg's remainder — so the real build can size both transfers (the penalty routes to the initializer); emits the BasketExpiredCancelled indexer event (from == Funded, to == Funded/Cancelled; amounts follow the ExpiredCancelled shape)",
+            input_mapping: "authority <- accounts.authority (signer: initializer OR taker); now <- clock sysvar (NOT an instruction param — see module docs); mint <- the leg's SPL token account mint (accounts.vault_token_account; InvalidBasket, code 152, on a mint outside the leg table); the check order mirrors `cancel_expired`: authority -> basket presence (InvalidBasket, code 152, on a plain escrow) -> Funded -> leg lookup -> expiry gate (now >= expires_at + grace_period — NotExpired otherwise); the refund goes to the escrow's AV-23 refund policy (like `cancel_basket`); the AV-24 anti-griefing penalty applies to the leg's remainder on a *taker-initiated* cancel (u128 math, no overflow; an initializer-initiated cancel pays no penalty); the leg's `released` counter accumulates the remainder and the escrow-level `released` accumulates the Σ; the last settled leg moves Funded -> Cancelled; returns (refund, penalty) — refund + penalty == the leg's remainder — so the real build can size both transfers (the penalty routes to the initializer); emits the BasketExpiredCancelled indexer event (from == Funded, to == Funded/Cancelled; amounts follow the ExpiredCancelled shape); AV-650: a live swap link refuses first (SwapLinkActive, code 163), then a non-terminal leg (more than one unsettled leg) on a live chain-linked escrow refuses ChainLinkActive (code 353) before the leg lookup and the expiry gate; cancelling the last unsettled leg is terminal, clears chain_link, and when the escrow was chain-linked before the call (was_linked captured before the terminal transition clears chain_link) the handler additionally emits ChainBroken (discriminant 88) after BasketExpiredCancelled — from == to == Cancelled, zero amounts, at == now, caller = accounts.authority; an unlinked escrow emits nothing extra; no new instruction, the IDL instruction count is unchanged",
         },
         InstructionSpec {
             // AV-95c: release every unsettled basket leg atomically to
@@ -53015,7 +53018,7 @@ pub(crate) mod anchor_idl_tests {
             name: "cancel_basket_all",
             params: &[],
             method: "Escrow::cancel_basket_all",
-            input_mapping: "authority <- accounts.initializer (signer); the check order mirrors `cancel_basket`: authority -> basket presence (InvalidBasket, code 152, on a plain escrow) -> Funded; the refund goes to the escrow's own AV-23 refund policy (the whitelisted address, or the initializer with no whitelist) — no caller-chosen destination, so the anti-phishing pin holds by construction; quorum / timelock do NOT gate this path (the initializer reclaims their own funds, like `cancel`); no fee, no penalty; atomic — every leg's remainder math runs before any mutation; legs with a zero remainder are skipped (AmountMismatch when none); each settled leg's `released` accumulates its remainder and the escrow-level `released` accumulates the Σ; Funded -> Cancelled; returns the BasketSettlement (per-leg (mint, refund_recipient, remainder) in leg-table order, fee == 0, penalty == 0) so the real build can size the per-mint refund transfers; emits one BasketCancelled indexer event with the Σ refund (from == Funded, to == Cancelled)",
+            input_mapping: "authority <- accounts.initializer (signer); the check order mirrors `cancel_basket`: authority -> basket presence (InvalidBasket, code 152, on a plain escrow) -> Funded; the refund goes to the escrow's own AV-23 refund policy (the whitelisted address, or the initializer with no whitelist) — no caller-chosen destination, so the anti-phishing pin holds by construction; quorum / timelock do NOT gate this path (the initializer reclaims their own funds, like `cancel`); no fee, no penalty; atomic — every leg's remainder math runs before any mutation; legs with a zero remainder are skipped (AmountMismatch when none); each settled leg's `released` accumulates its remainder and the escrow-level `released` accumulates the Σ; Funded -> Cancelled; returns the BasketSettlement (per-leg (mint, refund_recipient, remainder) in leg-table order, fee == 0, penalty == 0) so the real build can size the per-mint refund transfers; emits one BasketCancelled indexer event with the Σ refund (from == Funded, to == Cancelled); AV-650: a live swap link refuses (SwapLinkActive, code 163), but a live chain link does not — the all-legs cancel is always terminal, so it clears chain_link and, when the escrow was chain-linked before the call (was_linked captured before the terminal transition clears chain_link), the handler additionally emits ChainBroken (discriminant 88) after BasketCancelled — from == to == Cancelled, zero amounts, at == the handler clock read, caller = accounts.initializer; an unlinked escrow emits nothing extra; no new instruction, the IDL instruction count is unchanged",
         },
         InstructionSpec {
             // AV-95b: create a multi-mint basket escrow — the basket
@@ -142283,6 +142286,16 @@ let fee = self.charge_protocol_fee(gross)?;
     /// [`EscrowError::AmountMismatch`]. No fee and no penalty on an
     /// initializer-initiated cancel.
     ///
+    /// AV-650: on a live chain-linked escrow a *non-terminal* leg
+    /// cancel (more than one unsettled leg) refuses
+    /// [`EscrowError::ChainLinkActive`] right after the swap-link
+    /// refusal — the `cancel_partial` ordering — so the basket cannot
+    /// be refunded leg by leg around the downstream diversion while
+    /// the chain still expects funding. Cancelling the last unsettled
+    /// leg is a terminal exit like [`Escrow::cancel`]: it is allowed
+    /// and breaks the chain (`chain_link` cleared; the indexer layer
+    /// audits the break as `ChainBroken` after `BasketCancelled`).
+    ///
     /// Returns the refunded leg remainder so the caller (and the
     /// Anchor layer) can size the token transfer.
     pub fn cancel_basket(
@@ -142309,6 +142322,22 @@ let fee = self.charge_protocol_fee(gross)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        // AV-650: a non-terminal leg cancel on a live chain-linked
+        // escrow is the `cancel_partial` bypass in basket shape —
+        // refuse it (`ChainLinkActive`, swap -> chain ordering)
+        // before the leg lookup, so no leg refunds around the
+        // downstream diversion. With at most one unsettled leg the
+        // cancel is terminal (or already settled) and proceeds: the
+        // terminal leg breaks the chain below.
+        if basket
+            .as_slice()
+            .iter()
+            .filter(|l| l.released != l.amount)
+            .count()
+            > 1
+        {
+            self.require_no_live_chain_link()?;
+        }
         let leg_idx =
             Self::basket_leg_index(&basket, mint).ok_or(EscrowError::InvalidBasket)?;
         let leg = basket.legs[leg_idx];
@@ -142329,6 +142358,11 @@ let fee = self.charge_protocol_fee(gross)?;
         if basket.as_slice().iter().all(|l| l.released == l.amount) {
             self.state = EscrowState::Cancelled;
             self.stamp_terminal(now);
+            // AV-650: a terminal exit breaks the chain — the
+            // downstream is never funded by a cancelled upstream;
+            // the break is audited as `ChainBroken` by the indexer
+            // layer (after `BasketCancelled`).
+            self.chain_link = None;
         }
         Ok(remainder)
     }
@@ -142357,6 +142391,14 @@ let fee = self.charge_protocol_fee(gross)?;
     /// state, the leg lookup, then the expiry gate. A stranger never
     /// learns whether an escrow is expired from the error alone beyond
     /// `Unauthorized`.
+    ///
+    /// AV-650: like [`Escrow::cancel_basket`], a *non-terminal* leg
+    /// cancel (more than one unsettled leg) on a live chain-linked
+    /// escrow refuses [`EscrowError::ChainLinkActive`] right after
+    /// the swap-link refusal, before the leg lookup and the expiry
+    /// gate; cancelling the last unsettled leg is terminal, is
+    /// allowed, and breaks the chain (`chain_link` cleared, audited
+    /// as `ChainBroken` after `BasketExpiredCancelled`).
     ///
     /// Returns `(refund, penalty)` so the caller (and the Anchor
     /// layer) can size both transfers: `refund` goes to the refund
@@ -142389,6 +142431,18 @@ let fee = self.charge_protocol_fee(gross)?;
         // link persists through terminal states as the audit trail, so
         // this is a no-op once the escrow is settled.
         self.require_no_live_swap_link()?;
+        // AV-650: non-terminal leg cancels refuse a live chain link
+        // (see `cancel_basket`); the terminal leg proceeds and
+        // breaks the chain below.
+        if basket
+            .as_slice()
+            .iter()
+            .filter(|l| l.released != l.amount)
+            .count()
+            > 1
+        {
+            self.require_no_live_chain_link()?;
+        }
         let leg_idx =
             Self::basket_leg_index(&basket, mint).ok_or(EscrowError::InvalidBasket)?;
         let leg = basket.legs[leg_idx];
@@ -142422,6 +142476,9 @@ let fee = self.charge_protocol_fee(gross)?;
         if basket.as_slice().iter().all(|l| l.released == l.amount) {
             self.state = EscrowState::Cancelled;
             self.stamp_terminal(now);
+            // AV-650: terminal exit breaks the chain (see
+            // `cancel_basket`).
+            self.chain_link = None;
         }
         self.touch_deadman_clock(now);
         Ok((remainder - penalty, penalty))
@@ -142765,6 +142822,12 @@ let fee = self.charge_protocol_fee(gross)?;
     /// changes. Legs with a zero remainder are skipped; when no leg
     /// has a remainder the call is [`EscrowError::AmountMismatch`].
     ///
+    /// AV-650: this cancel is always terminal, so a live chain link
+    /// does not refuse it (unlike a non-terminal per-leg cancel) —
+    /// it breaks the chain instead (`chain_link` cleared; audited as
+    /// `ChainBroken` after `BasketCancelled`), exactly like
+    /// [`Escrow::cancel`].
+    ///
     /// Returns the [`BasketSettlement`] with each settled leg's
     /// refundable remainder (`fee == 0`, `penalty == 0`), in leg-table
     /// order, so the Anchor layer can size the per-mint refund
@@ -142841,6 +142904,9 @@ let fee = self.charge_protocol_fee(gross)?;
         self.released = new_released;
         self.state = EscrowState::Cancelled;
         self.stamp_terminal(now);
+        // AV-650: terminal exit breaks the chain (see
+        // `cancel_basket`).
+        self.chain_link = None;
         Ok(BasketSettlement {
             legs,
             len,
