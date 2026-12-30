@@ -5925,9 +5925,20 @@ pub mod escrow_vault {
     /// out the same window. Cooldown 0 (the default) and the
     /// first harvest are unaffected. No new instruction or
     /// event kind.
+    /// AV-651: a successful harvest emits `Claimed` (no new
+    /// event kind) with the funded-unit interest payout in
+    /// `payout` and a zero fee leg (`from == to == Funded`),
+    /// exactly like the settlement-rate legs — the plain
+    /// funded-unit harvest was the only interest path with no
+    /// event, so an indexer could not rebuild `interest_paid`
+    /// from the event stream. All three routes (twap / price /
+    /// plain) share the one emission after `write_escrow`; an
+    /// `Ok(0)` zero harvest still emits, mirroring the
+    /// settlement legs, and a refused harvest emits nothing.
     pub fn claim_interest(ctx: Context<ClaimInterest>) -> Result<u64> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
         let now = read_clock_unix_timestamp(&ctx.accounts.clock);
+        let from = escrow.state() as u8;
         // AV-609: the AV-116 slot timelock gates the harvest on
         // the clock sysvar's slot — never an instruction param,
         // same rule as `claim`. Evaluated first, before the
@@ -6003,6 +6014,26 @@ pub mod escrow_vault {
         // gate or settlement failure never anchors.
         escrow.record_claim_slot(slot);
         write_escrow(&mut ctx.accounts.vault, &escrow);
+        // AV-651: `paid` is the funded-unit interest payout
+        // (`from == to == Funded` — a harvest never leaves
+        // `Funded`); `now` doubles as the event's `at`,
+        // mirroring `IndexedEscrow::claim_interest`. The fee leg
+        // is always zero on this path (the yield rides fee-free).
+        emit_transition(
+            &ctx.accounts.vault,
+            escrow_state::EscrowEventKind::Claimed,
+            from,
+            escrow.state() as u8,
+            paid,
+            0,
+            0,
+            now,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         Ok(paid)
     }
 

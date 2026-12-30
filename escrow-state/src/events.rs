@@ -15674,6 +15674,203 @@ impl IndexedEscrow {
         Ok(settled)
     }
 
+    /// Harvest the accrued yield in funded units (mirrors
+    /// [`Escrow::claim_interest`], AV-107; AV-651 adds the event).
+    /// Emits `Claimed` with the funded-unit interest payout in
+    /// `amounts.payout` and a zero fee leg (`from == to == Funded`
+    /// — a harvest moves no principal and never leaves `Funded`),
+    /// exactly the shape the settlement-rate legs below already
+    /// emit, so an indexer can rebuild `interest_paid` from the
+    /// event stream on every denomination. The harvest charges no
+    /// protocol fee and prices no penalty leg, so both ride zero.
+    /// A configured-but-unearned escrow returns `Ok(0)` and still
+    /// emits (payout zero), mirroring the settlement legs — the
+    /// crank itself is the observable. `now` doubles as the event
+    /// timestamp. A refused harvest emits nothing.
+    ///
+    /// Fold note: the event-sourced fold books a `Claimed` payout
+    /// as `released` — the AV-529 settled-claim precedent. Here
+    /// the payout is yield, not principal, and the state machine's
+    /// `released` never moves; the fold's `released` therefore
+    /// over-books by the funded-unit yield on this path. The state
+    /// machine stays the audited identity (`interest_paid`); an
+    /// indexer reading this event must treat a `Funded -> Funded`
+    /// `Claimed` with a zero fee leg as a yield harvest, not a
+    /// principal pull.
+    pub fn claim_interest(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+    ) -> Result<u64, EscrowError> {
+        let from = self.inner.state();
+        // AV-36: see `fund` — a rejected reentrant entry emits
+        // `ReentryRejected`.
+        // AV-133: scheduled auto-recovery before the transition (the
+        // inner method repeats the check idempotently).
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(now);
+        let result = self.inner.claim_interest(authority, now);
+        let paid = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), now);
+            }
+        };
+        self.emit_auto_unpause(pause_state, now, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(paid, 0),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        // AV-182: the memo note pins the funded-unit interest
+        // payout, like the event above.
+        self.stamp_memo(MemoTransition::Claim, paid);
+        Ok(paid)
+    }
+
+    /// Harvest the accrued yield in funded units through the
+    /// AV-113 oracle price gate (mirrors
+    /// [`Escrow::claim_interest_price_gated`], AV-589; AV-651 adds
+    /// the event). Emits `Claimed` exactly like
+    /// [`IndexedEscrow::claim_interest`]; a gate failure emits
+    /// nothing and settles and takes no accrued interest. `now`
+    /// doubles as the event timestamp (price-gate staleness sees
+    /// the same clock).
+    ///
+    /// [`Escrow::claim_interest_price_gated`]: super::Escrow::claim_interest_price_gated
+    pub fn claim_interest_price_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<u64, EscrowError> {
+        let from = self.inner.state();
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(now);
+        let result = self.inner.claim_interest_price_gated(authority, now, feed);
+        let paid = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), now);
+            }
+        };
+        self.emit_auto_unpause(pause_state, now, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(paid, 0),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.stamp_memo(MemoTransition::Claim, paid);
+        Ok(paid)
+    }
+
+    /// Harvest the accrued yield in funded units through the
+    /// AV-128 TWAP price gate (mirrors
+    /// [`Escrow::claim_interest_twap_gated`], AV-592; AV-651 adds
+    /// the event). Emits `Claimed` exactly like
+    /// [`IndexedEscrow::claim_interest`]; a gate failure (TWAP
+    /// first, then the single-point price gate when configured)
+    /// emits nothing and settles and takes no accrued interest.
+    /// `now` doubles as the event timestamp; `now_slot` is the
+    /// TWAP window's evaluation slot.
+    ///
+    /// [`Escrow::claim_interest_twap_gated`]: super::Escrow::claim_interest_twap_gated
+    pub fn claim_interest_twap_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        now_slot: u64,
+        feed: &dyn PriceFeed,
+    ) -> Result<u64, EscrowError> {
+        let from = self.inner.state();
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(now);
+        let result = self
+            .inner
+            .claim_interest_twap_gated(authority, now, now_slot, feed);
+        let paid = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), now);
+            }
+        };
+        self.emit_auto_unpause(pause_state, now, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(paid, 0),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.stamp_memo(MemoTransition::Claim, paid);
+        Ok(paid)
+    }
+
+    /// Harvest the accrued yield in funded units through the
+    /// AV-116 slot timelock (mirrors
+    /// [`Escrow::claim_interest_slot_gated`], AV-609; AV-651 adds
+    /// the event). Emits `Claimed` exactly like
+    /// [`IndexedEscrow::claim_interest`]; a still-locked escrow
+    /// emits nothing and settles and takes no accrued interest.
+    /// `now` doubles as the event timestamp.
+    ///
+    /// [`Escrow::claim_interest_slot_gated`]: super::Escrow::claim_interest_slot_gated
+    pub fn claim_interest_slot_gated(
+        &mut self,
+        authority: [u8; 32],
+        now: u64,
+        clock: &dyn SlotClock,
+    ) -> Result<u64, EscrowError> {
+        let from = self.inner.state();
+        let pause_state = self.inner.state();
+        let (pause_was, pause_schedule, auto_unpaused) = self.begin_auto_unpause(now);
+        let result = self.inner.claim_interest_slot_gated(authority, now, clock);
+        let paid = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_auto_unpause_on_failure(pause_was, pause_schedule, auto_unpaused);
+                return self.map_reentrant(Err(e), now);
+            }
+        };
+        self.emit_auto_unpause(pause_state, now, auto_unpaused);
+        self.push_event(
+            EscrowEventKind::Claimed,
+            from,
+            self.inner.state(),
+            EventAmounts::payout(paid, 0),
+            now,
+            None,
+            None,
+            None,
+            None,
+            Some(authority),
+        );
+        self.stamp_memo(MemoTransition::Claim, paid);
+        Ok(paid)
+    }
+
     /// Claim the accrued yield in the settlement mint at a dual-signed
     /// rate (mirrors
     /// [`Escrow::claim_interest_with_settlement_rate`], AV-531 — the
