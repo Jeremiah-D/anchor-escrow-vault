@@ -21141,7 +21141,7 @@ pub mod escrow_vault {
             None,
             None,
             None,
-            None,
+            Some(ctx.accounts.initializer.key()),
         );
         Ok(())
     }
@@ -21306,7 +21306,7 @@ pub mod escrow_vault {
             None,
             None,
             None,
-            None,
+            Some(ctx.accounts.initializer.key()),
         );
         emit_transition(
             &ctx.accounts.vault,
@@ -21321,7 +21321,7 @@ pub mod escrow_vault {
             None,
             None,
             None,
-            None,
+            Some(ctx.accounts.initializer.key()),
         );
         Ok((payout, fee, rent))
     }
@@ -21573,7 +21573,7 @@ pub mod escrow_vault {
             None,
             None,
             None,
-            None,
+            Some(ctx.accounts.initializer.key()),
         );
         emit_transition(
             &ctx.accounts.vault,
@@ -21588,7 +21588,7 @@ pub mod escrow_vault {
             None,
             None,
             None,
-            None,
+            Some(ctx.accounts.initializer.key()),
         );
         Ok((settled.payout, settled.fee, settled.penalty, rent))
     }
@@ -21846,7 +21846,7 @@ pub mod escrow_vault {
             None,
             None,
             None,
-            None,
+            Some(ctx.accounts.initializer.key()),
         );
         emit_transition(
             &ctx.accounts.vault,
@@ -21861,7 +21861,7 @@ pub mod escrow_vault {
             None,
             None,
             None,
-            None,
+            Some(ctx.accounts.initializer.key()),
         );
         Ok((settled.payout, settled.fee, settled.penalty, rent))
     }
