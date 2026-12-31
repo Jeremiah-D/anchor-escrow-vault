@@ -701,6 +701,17 @@ pub struct EscrowSnapshot {
     /// `close_vault` pays), so the deposit's destination is
     /// visible before the close happens.
     pub rent_recipient: [u8; 32],
+    /// AV-658: the bound settlement mint (`None` when no
+    /// settlement mint was bound) — the payout denomination
+    /// `release_with_settlement_rate` prices against, so a
+    /// keeper/indexer sees the settlement currency without
+    /// replaying the binding or amendment transitions.
+    pub settlement_mint: Option<[u8; 32]>,
+    /// AV-658: the settlement-mint allowlist (`None` when no
+    /// allowlist was configured, i.e. no restriction) — the
+    /// live set of settlement currencies the release-time
+    /// gate admits, in configured order.
+    pub settlement_mint_allowlist: Option<Vec<[u8; 32]>>,
 }
 
 /// AV-82: point-in-time, read-only view of the opt-in slash terms —
@@ -1122,6 +1133,14 @@ impl Escrow {
             // where the rent-exempt deposit goes on close.
             rent_payer: self.rent_payer(),
             rent_recipient: self.rent_recipient(),
+            // AV-658: the settlement denomination rides the
+            // export — the bound mint plus the live allowlist
+            // the release-time gate reads — so a keeper/indexer
+            // sees the pricing inputs before a settled release.
+            settlement_mint: self.settlement_mint(),
+            settlement_mint_allowlist: self
+                .settlement_mint_allowlist()
+                .map(|list| list.as_slice().to_vec()),
         }
     }
 }
@@ -2105,7 +2124,31 @@ impl EscrowSnapshot {
         write_opt_hex(&mut s, self.rent_payer);
         s.push_str(",\"rent_recipient\":\"");
         s.push_str(&hex32(&self.rent_recipient));
-        s.push_str("\"}");
+        s.push('"');
+        // AV-658: settlement mint — `null` when unbound, else
+        // the bound mint as a 64-char lowercase hex string.
+        s.push_str(",\"settlement_mint\":");
+        write_opt_hex(&mut s, self.settlement_mint);
+        // AV-658: settlement-mint allowlist — `null` when no
+        // restriction is configured, else the admitted mints
+        // as hex strings in configured order.
+        s.push_str(",\"settlement_mint_allowlist\":");
+        match &self.settlement_mint_allowlist {
+            Some(mints) => {
+                s.push('[');
+                for (i, m) in mints.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push('"');
+                    s.push_str(&hex32(m));
+                    s.push('"');
+                }
+                s.push(']');
+            }
+            None => s.push_str("null"),
+        }
+        s.push('}');
         s
     }
 
@@ -2227,7 +2270,7 @@ mod snapshot_tests {
              \"deadman_inactivity_secs\":0,\"deadman_heir\":null,\"deadman_last_activity\":1700000000,\
              \"deadman_eligible\":false,\"rent_topped_up_total\":0,\"funded_total\":1000000,\"funding_total_amount\":0,\"funding_max_tranches\":0,\"funding_tranches_used\":0,\"funding_complete\":true,\
              \"release_cooling_secs\":0,\"release_intent_at\":null,\"release_cooling_eligible\":true,\
-             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\"\
+             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null\
              }}",
             init = hex_of(0xAA),
             taker = hex_of(0xBB),

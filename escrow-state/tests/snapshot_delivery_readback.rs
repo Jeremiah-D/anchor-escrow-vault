@@ -100,7 +100,8 @@ fn json_fields_follow_twap_gate_in_order() {
         "\"twap_gate\":null,\"delivery_deadline_at\":{DEADLINE},\
          \"late_delivery_penalty_bps\":{RATE_BPS},\
          \"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\
-         \"rent_recipient\":\"{}\"}}",
+         \"rent_recipient\":\"{}\",\"settlement_mint\":null,\
+         \"settlement_mint_allowlist\":null}}",
         "aa".repeat(32)
     );
     assert!(

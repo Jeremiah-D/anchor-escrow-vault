@@ -5841,7 +5841,12 @@ SLA deadline, the late-penalty pricing rate and the confirmed/late stamps
 from the snapshot alone. The rent-deposit destination follows at the very
 tail (AV-656): `rent_payer` (hex or `null`) and `rent_recipient` — the
 bound payer, or the initializer when none is bound — so who receives the
-rent-exempt deposit on close is visible before the close happens.
+rent-exempt deposit on close is visible before the close happens. The
+settlement denomination closes the export (AV-658): `settlement_mint`
+(hex or `null` when unbound) and `settlement_mint_allowlist` (hex array
+or `null` when unrestricted), so a keeper/indexer reads the payout
+currency and the admitted currency set the release-time gate enforces
+before a settled release.
 
 Raw fields: `initializer`, `taker`, `state` (`uninitialized` / `activated` /
 `funded` / `released` / `cancelled` / `disputed` / `settled`), `amount`,
