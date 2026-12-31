@@ -630,6 +630,14 @@
       ]
     },
     {
+      "name": "initialize_settlement_mint_allowlist",
+      "discriminator": [211, 210, 239, 251, 226, 145, 233, 72],
+      "accounts": [],
+      "args": [
+        {"name": "mints", "type": {"vec": "publicKey"}}
+      ]
+    },
+    {
       "name": "update_settlement_mint_allowlist",
       "discriminator": [139, 40, 129, 193, 156, 231, 131, 77],
       "accounts": [],

@@ -14785,6 +14785,44 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Install the settlement-mint allowlist before funding
+    /// (AV-657; mirrors `Escrow::with_settlement_mint_allowlist`,
+    /// the AV-218 pure-logic builder). Only the initializer
+    /// signs, and only while the escrow is `Uninitialized` — the
+    /// settlement-currency policy is fixed before any funds
+    /// move, like `initialize_payout_allowlist` /
+    /// `initialize_mint_allowlist`, so the taker funds knowing
+    /// which currencies the deal may settle in. An empty list
+    /// means allowlist off (`None`, the AV-157 convention);
+    /// more than 8 entries, a zero address, or a duplicate is
+    /// `InvalidSettlementMintAllowlist` (code 349); a paused
+    /// escrow fails fast (`Paused`); re-configuring a live
+    /// escrow is `InvalidStateTransition` (revising the list
+    /// after funding is `update_settlement_mint_allowlist`'s
+    /// dual-signed job, AV-396). The bound settlement mint is
+    /// not checked against the list — the release-time gate
+    /// (`require_settlement_mint_allowlisted`) is the single
+    /// enforcement point. Emits no event (pre-fund
+    /// configuration, like the other `initialize_*` opt-ins).
+    /// Until AV-657 the list could not be installed on chain
+    /// before funding at all: the first list had to wait for
+    /// the post-funding dual-signed update.
+    pub fn initialize_settlement_mint_allowlist(
+        ctx: Context<InitializeSettlementMintAllowlist>,
+        mints: Vec<Pubkey>,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let addrs: Vec<[u8; 32]> = mints.iter().map(|k| k.to_bytes()).collect();
+        let escrow = escrow
+            .with_settlement_mint_allowlist(&addrs)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // `vault.settlement_mint_allowlist` is always present
+        // (258 bytes, zeroed when None), so the list is written
+        // in place — no realloc needed in the real build.
+        Ok(())
+    }
+
     /// Update the settlement-mint allowlist (AV-396; mirrors
     /// `Escrow::update_settlement_mint_allowlist`). Dual-signature
     /// governance: on a dual-sig escrow both initializer and taker
@@ -29467,6 +29505,22 @@ pub struct UpdateMintAllowlist<'info> {
     /// state machine enforces this — a stranger is `Unauthorized`).
     pub initializer: Signer<'info>,
     pub taker: Signer<'info>,
+}
+
+/// AV-657: accounts for `initialize_settlement_mint_allowlist`
+/// — only the initializer installs the settlement-currency
+/// policy, and only while the escrow is `Uninitialized`; the
+/// state machine rejects re-configuration once the escrow is
+/// funded and rejects over-long / zero-address / duplicate
+/// input (`InvalidSettlementMintAllowlist`, code 349). An
+/// empty list installs `None` (allowlist off).
+#[derive(Accounts)]
+pub struct InitializeSettlementMintAllowlist<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer sets the funding-time
+    /// settlement-currency policy.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-396: accounts for `update_settlement_mint_allowlist` — the

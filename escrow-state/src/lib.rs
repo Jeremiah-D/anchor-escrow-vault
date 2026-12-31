@@ -51075,6 +51075,27 @@ pub(crate) mod anchor_idl_tests {
                             place - no layout / rent change",
         },
         InstructionSpec {
+            // AV-657: install the settlement-mint allowlist
+            // before funding — the program-level entry point for
+            // the AV-218 pure-logic builder (until now the list
+            // could not be installed on chain before funding; the
+            // first list had to wait for the post-funding
+            // dual-signed update). IDL: discriminator =
+            // sha256("global:initialize_settlement_mint_allowlist")[..8] =
+            // [211, 210, 239, 251, 226, 145, 233, 72] — the Anchor
+            // instruction discriminator for the
+            // initialize_settlement_mint_allowlist handler
+            // (pinned by the discriminator test below).
+            name: "initialize_settlement_mint_allowlist",
+            params: &[(
+                "mints",
+                "Vec<Pubkey>",
+                "instruction param; the allowlisted settlement mints (empty installs no allowlist)",
+            )],
+            method: "Escrow::with_settlement_mint_allowlist",
+            input_mapping: "mints <- param (Vec<Pubkey> -> Vec<[u8; 32]> conversion); authority <- accounts.initializer (signer), enforced by the Anchor account constraint, not the state machine — the initializer owns the settlement-currency policy; Uninitialized only (InvalidStateTransition once funded — the policy is fixed before any funds move, so the taker funds knowing which currencies the deal may settle in; builder-style like initialize_payout_allowlist / initialize_mint_allowlist; no post-funding installation here, revising the list after funding is update_settlement_mint_allowlist's dual-signed job); an empty list installs None (allowlist off, the AV-157 convention); more than 8 entries, a zero address, or a duplicate is InvalidSettlementMintAllowlist (code 349) and leaves the escrow untouched; a paused escrow fails fast (Paused); the bound settlement mint is not checked against the list (the release-time gate require_settlement_mint_allowlisted is the single enforcement point, so a list excluding the bound mint simply means no settled release can pass until the list is revised); plain release is unaffected; writes the 258-byte settlement_mint_allowlist region in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once installed, release_with_settlement_rate reads the live list before rate verification and conversion pricing, and update_settlement_mint_allowlist can revise it under dual-signature governance",
+        },
+        InstructionSpec {
             // AV-396: revise the settlement-mint allowlist after
             // funding — the program-level entry point for the AV-276
             // pure-logic revision. IDL: discriminator =
@@ -56326,6 +56347,10 @@ pub(crate) mod anchor_idl_tests {
             // AV-395: the program-level funded-mint allowlist revision
             // (the AV-390 pure-logic revision wired to the chain).
             "Escrow::update_mint_allowlist",
+            // AV-657: the settlement-mint allowlist initial
+            // installation (the AV-218 pure-logic builder wired
+            // to the chain).
+            "Escrow::with_settlement_mint_allowlist",
             // AV-396: the program-level settlement-mint allowlist
             // revision (the AV-276 pure-logic revision wired to the
             // chain).
@@ -57101,7 +57126,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-640 adds `initialize_event_capacity`;
         // AV-643 adds `link_chain`;
         // AV-644 adds `release_chain`;
-        // AV-652 adds `initialize_rent_payer`.)
+        // AV-652 adds `initialize_rent_payer`;
+        // AV-657 adds `initialize_settlement_mint_allowlist`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57318,6 +57344,10 @@ pub(crate) mod anchor_idl_tests {
                 // the instruction param (Vec<Pubkey>); authority <-
                 // accounts.initializer + accounts.taker (signers).
                 &"update_mint_allowlist",
+                // AV-657: the settlement-mint allowlist installation
+                // rides as the instruction param (Vec<Pubkey>);
+                // authority <- accounts.initializer (signer).
+                &"initialize_settlement_mint_allowlist",
                 // AV-396: the settlement-mint allowlist revision rides
                 // as the instruction param (Vec<Pubkey>); authority <-
                 // accounts.initializer + accounts.taker (signers).
@@ -65246,7 +65276,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65324,7 +65354,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65403,7 +65433,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65463,7 +65493,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65518,7 +65548,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65588,7 +65618,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 309, "AV-652 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -78041,6 +78071,71 @@ pub(crate) mod anchor_idl_tests {
         assert!(
             idl.contains(r#"{"name": "per_crank_lamports", "type": "u64"}"#),
             "checked-in IDL carries the per_crank_lamports arg"
+        );
+    }
+
+    #[test]
+    fn initialize_settlement_mint_allowlist_instruction_spec_pinned() {
+        // AV-657: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-218 pure-logic settlement-mint
+        // allowlist builder — one Vec<Pubkey> param, the
+        // initializer-signer mapping and the Uninitialized-only /
+        // empty-off / validation rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_settlement_mint_allowlist")
+            .expect("INSTRUCTIONS carries initialize_settlement_mint_allowlist");
+        assert_eq!(spec.method, "Escrow::with_settlement_mint_allowlist");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "mints");
+        assert_eq!(spec.params[0].1, "Vec<Pubkey>");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "InvalidSettlementMintAllowlist",
+            "empty list installs None",
+            "no indexer event",
+            "no post-funding installation",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_settlement_mint_allowlist",
+                "mints",
+                "settlement_mint_allowlist"
+            )),
+            "PARAM_FIELD_MAP carries the mints mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator(
+                "initialize_settlement_mint_allowlist"
+            ),
+            [211, 210, 239, 251, 226, 145, 233, 72],
+            "sha256(\"global:initialize_settlement_mint_allowlist\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_settlement_mint_allowlist_checked_in_idl_carries_instruction() {
+        // AV-657: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the mints arg.
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_settlement_mint_allowlist\""),
+            "checked-in IDL carries initialize_settlement_mint_allowlist"
+        );
+        assert!(
+            idl.contains("[211, 210, 239, 251, 226, 145, 233, 72]"),
+            "checked-in IDL pins the AV-657 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "mints", "type": {"vec": "publicKey"}}"#),
+            "checked-in IDL carries the mints arg"
         );
     }
 
@@ -103301,7 +103396,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 309, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 310, "no new IDL instruction");
     }
 
     #[test]
@@ -112545,6 +112640,15 @@ pub(crate) mod anchor_idl_tests {
         // AV-396: the update param rewrites the same field in place — a
         // second param source for `settlement_mint_allowlist`, like
         // `update_mint_allowlist`.
+        // AV-657: the install param populates
+        // `settlement_mint_allowlist`; the `Option` discriminant is
+        // implied (a configured allowlist is `Some`), mirroring
+        // `initialize_mint_allowlist`.
+        (
+            "initialize_settlement_mint_allowlist",
+            "mints",
+            "settlement_mint_allowlist",
+        ),
         (
             "update_settlement_mint_allowlist",
             "mints",
@@ -149135,8 +149239,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            309,
-            "AV-652 adds one instruction"
+            310,
+            "AV-657 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
