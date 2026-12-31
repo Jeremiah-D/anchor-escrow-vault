@@ -24467,6 +24467,126 @@ impl IndexedEscrow {
         Ok(())
     }
 
+    /// Revise the live operator grant's spend cap (AV-659; mirrors
+    /// [`Escrow::amend_delegation_spend_cap`]). Emits
+    /// [`EscrowEventKind::DelegationGranted`] (`from == to ==` the
+    /// current state, amounts zero, actor = the revising party) on
+    /// an actual cap change — raising the hot-wallet bound is a
+    /// governance action an indexer must see, like the grant and
+    /// renewal legs; revising to the current cap is an idempotent
+    /// no-op that emits nothing and keeps the live `spent`. On
+    /// failure the state machine rolls back and nothing is emitted,
+    /// like every other failed transition. `at` is the
+    /// caller-supplied event timestamp.
+    ///
+    /// [`Escrow::amend_delegation_spend_cap`]: super::Escrow::amend_delegation_spend_cap
+    pub fn amend_delegation_spend_cap(
+        &mut self,
+        caller: [u8; 32],
+        new_cap: u64,
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        let before = self.inner.delegation();
+        self.inner.amend_delegation_spend_cap(caller, new_cap)?;
+        if self.inner.delegation() != before {
+            let state = self.inner.state();
+            self.push_event(
+                EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                EventAmounts::none(),
+                at,
+                None,
+                None,
+                None,
+                None,
+                Some(caller),
+            );
+        }
+        Ok(())
+    }
+
+    /// Revise the live operator grant's scope bitmap (AV-659;
+    /// mirrors [`Escrow::amend_delegation_scopes`]). Emits
+    /// [`EscrowEventKind::DelegationGranted`] (`from == to ==` the
+    /// current state, amounts zero, actor = the revising party) on
+    /// an actual bitmap change — widening or narrowing the
+    /// operator's powers is a governance action an indexer must
+    /// see, like the grant and renewal legs; revising to the
+    /// current bitmap is an idempotent no-op that emits nothing
+    /// and keeps the live `spent`. On failure the state machine
+    /// rolls back and nothing is emitted, like every other failed
+    /// transition. `at` is the caller-supplied event timestamp.
+    ///
+    /// [`Escrow::amend_delegation_scopes`]: super::Escrow::amend_delegation_scopes
+    pub fn amend_delegation_scopes(
+        &mut self,
+        caller: [u8; 32],
+        new_scopes: u32,
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        let before = self.inner.delegation();
+        self.inner.amend_delegation_scopes(caller, new_scopes)?;
+        if self.inner.delegation() != before {
+            let state = self.inner.state();
+            self.push_event(
+                EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                EventAmounts::none(),
+                at,
+                None,
+                None,
+                None,
+                None,
+                Some(caller),
+            );
+        }
+        Ok(())
+    }
+
+    /// Rotate the live operator grant's delegate key (AV-659;
+    /// mirrors [`Escrow::rotate_delegation_delegate`]). Emits
+    /// [`EscrowEventKind::DelegationGranted`] (`from == to ==` the
+    /// current state, amounts zero, actor = the rotating party) on
+    /// an actual identity change — swapping who holds operator
+    /// power is the most sensitive delegation governance action,
+    /// and an indexer must see it like the grant and renewal legs;
+    /// rotating to the current delegate is an idempotent no-op
+    /// that emits nothing. The event never resets the settled
+    /// `spent` counter: rotation is an identity change, not a
+    /// re-authorization, so the cap keeps binding the grant's
+    /// cumulative volume. On failure the state machine rolls back
+    /// and nothing is emitted, like every other failed transition.
+    /// `at` is the caller-supplied event timestamp.
+    ///
+    /// [`Escrow::rotate_delegation_delegate`]: super::Escrow::rotate_delegation_delegate
+    pub fn rotate_delegation_delegate(
+        &mut self,
+        caller: [u8; 32],
+        new_delegate: [u8; 32],
+        at: u64,
+    ) -> Result<(), EscrowError> {
+        let before = self.inner.delegation();
+        self.inner.rotate_delegation_delegate(caller, new_delegate)?;
+        if self.inner.delegation() != before {
+            let state = self.inner.state();
+            self.push_event(
+                EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                EventAmounts::none(),
+                at,
+                None,
+                None,
+                None,
+                None,
+                Some(caller),
+            );
+        }
+        Ok(())
+    }
+
     /// Revoke the live operator grant (AV-104; mirrors
     /// [`Escrow::revoke_delegation`]). Emits
     /// [`EscrowEventKind::DelegationRevoked`] (`from == to ==` the

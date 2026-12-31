@@ -9669,16 +9669,21 @@ pub mod escrow_vault {
     /// operator paths read the live delegate on every call, so the
     /// new operator is effective from the next operator call and the
     /// old operator loses power at once. A paused escrow fails fast
-    /// (`Paused`). No event is emitted — the rotation is an in-place
-    /// identity rewrite of the same grant slot, like
-    /// `renew_delegation` — so the handler does no change-only
-    /// detection: there is nothing to emit. Rewrites the delegate
-    /// field in place — no layout change.
+    /// (`Paused`). Emits `DelegationGranted` (from == to == the
+    /// current state, actor = the rotating party) on an actual
+    /// identity change, mirroring
+    /// `IndexedEscrow::rotate_delegation_delegate` (AV-659); the
+    /// same-delegate no-op emits nothing (the handler compares the
+    /// grant before deciding to emit, mirroring
+    /// `renew_delegation`). Rewrites the delegate field in place —
+    /// no layout change.
     pub fn rotate_delegation_delegate(
         ctx: Context<RotateDelegationDelegate>,
         new_delegate: Pubkey,
     ) -> Result<()> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let before = escrow.delegation();
         escrow
             .rotate_delegation_delegate(
                 ctx.accounts.caller.key().to_bytes(),
@@ -9686,6 +9691,23 @@ pub mod escrow_vault {
             )
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
+        if escrow.delegation() != before {
+            emit_transition(
+                &ctx.accounts.vault,
+                escrow_state::EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                0,
+                0,
+                0,
+                Clock::get()?.unix_timestamp as u64,
+                None,
+                None,
+                None,
+                None,
+                Some(ctx.accounts.caller.key()),
+            );
+        }
         Ok(())
     }
 
@@ -18320,19 +18342,41 @@ pub mod escrow_vault {
     /// `GovernanceAction` has no `AmendDelegationScopes` variant, so
     /// the direct call is the only entry point and stays open on a
     /// delay-opted-in escrow (the AV-471 `amend_twap_gate` precedent).
-    /// No event is emitted — the revision is an in-place bitmap rewrite
-    /// of the same grant slot, like `renew_delegation` — so the handler
-    /// does no change-only detection: there is nothing to emit.
-    /// Rewrites the scopes field in place — no layout change.
+    /// Emits `DelegationGranted` (from == to == the current state,
+    /// actor = the revising party) on an actual bitmap change,
+    /// mirroring `IndexedEscrow::amend_delegation_scopes`
+    /// (AV-659); the same-bitmap no-op emits nothing (the handler
+    /// compares the grant before deciding to emit, mirroring
+    /// `renew_delegation`). Rewrites the scopes field in place —
+    /// no layout change.
     pub fn amend_delegation_scopes(
         ctx: Context<AmendDelegationScopes>,
         new_scopes: u32,
     ) -> Result<()> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let before = escrow.delegation();
         escrow
             .amend_delegation_scopes(ctx.accounts.caller.key().to_bytes(), new_scopes)
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
+        if escrow.delegation() != before {
+            emit_transition(
+                &ctx.accounts.vault,
+                escrow_state::EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                0,
+                0,
+                0,
+                Clock::get()?.unix_timestamp as u64,
+                None,
+                None,
+                None,
+                None,
+                Some(ctx.accounts.caller.key()),
+            );
+        }
         Ok(())
     }
 
@@ -18357,19 +18401,41 @@ pub mod escrow_vault {
     /// `GovernanceAction` has no `AmendDelegationSpendCap` variant, so
     /// the direct call is the only entry point and stays open on a
     /// delay-opted-in escrow (the AV-471 `amend_twap_gate` precedent).
-    /// No event is emitted — the revision is an in-place cap rewrite
-    /// of the same grant slot, like `renew_delegation` — so the handler
-    /// does no change-only detection: there is nothing to emit.
-    /// Rewrites the spend-cap field in place — no layout change.
+    /// Emits `DelegationGranted` (from == to == the current state,
+    /// actor = the revising party) on an actual cap change,
+    /// mirroring `IndexedEscrow::amend_delegation_spend_cap`
+    /// (AV-659); the same-cap no-op emits nothing (the handler
+    /// compares the grant before deciding to emit, mirroring
+    /// `renew_delegation`). Rewrites the spend-cap field in place
+    /// — no layout change.
     pub fn amend_delegation_spend_cap(
         ctx: Context<AmendDelegationSpendCap>,
         new_cap: u64,
     ) -> Result<()> {
         let mut escrow = read_escrow(&ctx.accounts.vault);
+        let state = escrow.state() as u8;
+        let before = escrow.delegation();
         escrow
             .amend_delegation_spend_cap(ctx.accounts.caller.key().to_bytes(), new_cap)
             .map_err(|e| escrow_error(e))?;
         write_escrow(&mut ctx.accounts.vault, &escrow);
+        if escrow.delegation() != before {
+            emit_transition(
+                &ctx.accounts.vault,
+                escrow_state::EscrowEventKind::DelegationGranted,
+                state,
+                state,
+                0,
+                0,
+                0,
+                Clock::get()?.unix_timestamp as u64,
+                None,
+                None,
+                None,
+                None,
+                Some(ctx.accounts.caller.key()),
+            );
+        }
         Ok(())
     }
 

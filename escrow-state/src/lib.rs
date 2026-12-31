@@ -12711,9 +12711,11 @@ impl Escrow {
     /// capped grant is never ambiguous with an AV-104 grant).
     /// Revising to the current cap is a no-op success.
     ///
-    /// No new event: like `renew_delegation`, the amendment emits
-    /// nothing — the [`IndexedEscrow`](crate::IndexedEscrow) wrapper
-    /// needs no new emission. Orthogonal to `renew_delegation` (that
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::DelegationGranted`](crate::EscrowEventKind::DelegationGranted)
+    /// on an actual change (`from == to ==` the current state,
+    /// actor = the revising party; AV-659) — no new event kind.
+    /// Orthogonal to `renew_delegation` (that
     /// is the expiry window, this item is the cap) and to AV-104
     /// (that is the grant mechanism itself, this item is the cap
     /// revision).
@@ -12773,9 +12775,11 @@ impl Escrow {
     /// [`DELEGATION_SCOPE_MASK`] — fail-closed, the original bitmap
     /// stays). Revising to the current bitmap is a no-op success.
     ///
-    /// No new event: like `renew_delegation` and the cap revision,
-    /// the amendment emits nothing — the [`IndexedEscrow`](crate::IndexedEscrow)
-    /// wrapper needs no new emission. Orthogonal to
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::DelegationGranted`](crate::EscrowEventKind::DelegationGranted)
+    /// on an actual change (`from == to ==` the current state,
+    /// actor = the revising party; AV-659) — no new event kind.
+    /// Orthogonal to
     /// `amend_delegation_spend_cap` (that is the volume bound, this
     /// item is the scope bitmap) and to AV-104 (that is the grant
     /// mechanism itself, this item is the scope revision).
@@ -12841,10 +12845,11 @@ impl Escrow {
     /// current delegate is a no-op success (the capped re-grant
     /// no-op precedent: the identical triple keeps the live `spent`).
     ///
-    /// No new event: like `renew_delegation` and the cap and scope
-    /// revisions, the rotation emits nothing — the
-    /// [`IndexedEscrow`](crate::IndexedEscrow) wrapper needs no new
-    /// emission — and no layout change: the delegate already lives in
+    /// The [`IndexedEscrow`](crate::IndexedEscrow) wrapper emits
+    /// [`EscrowEventKind::DelegationGranted`](crate::EscrowEventKind::DelegationGranted)
+    /// on an actual change (`from == to ==` the current state,
+    /// actor = the rotating party; AV-659) — no new event kind —
+    /// and no layout change: the delegate already lives in
     /// the AV-104 delegation region, so no field offset moves.
     /// Orthogonal to `renew_delegation` (that is the expiry window,
     /// this item is the operator identity), to
@@ -55253,7 +55258,7 @@ pub(crate) mod anchor_idl_tests {
                 "instruction param; the replacement scope bitmap — the operator's powers from the next operator call; an empty bitmap or bits outside DELEGATION_SCOPE_MASK is InvalidDelegation (code 160)",
             )],
             method: "Escrow::amend_delegation_scopes",
-            input_mapping: "caller <- accounts.caller (signer) — either the initializer or the taker alone may revise (the operator being revised does not sign, so a compromised operator cannot block its own powers being cut, the rotate_arbiter reasoning); new_scopes <- param (u32); Uninitialized / Funded only (InvalidStateTransition otherwise — terminal states and Disputed); only an escrow with a live grant may revise (InvalidDelegation, code 160, when there is no grant to revise); an empty bitmap or bits outside DELEGATION_SCOPE_MASK is InvalidDelegation (code 160, the fail-closed gate) leaving the original bitmap untouched; revising to the current bitmap is an idempotent no-op (succeeds, writes nothing, emits no event, paralleling rotate_arbiter); a paused escrow fails fast (Paused); no delay path covers this method — GovernanceAction has no AmendDelegationScopes variant, so the direct call is the only entry point and stays open on a delay-opted-in escrow (the AV-471 AmendTwapGate precedent); emits no event (the revision is an in-place bitmap rewrite of the same grant slot, like renew_delegation); only delegation.scopes changes — operator, spend_cap, spent and the expiry window are untouched, and spent is never cleared, so the cap keeps binding the grant's cumulative volume; the operator paths read the live bitmap on every call, so narrowing revokes a power at once while widening grants it at once, with no settled call ever re-judged; no clock/sysvar input to the method; the scopes field is rewritten in place — no layout / rent change",
+            input_mapping: "caller <- accounts.caller (signer) — either the initializer or the taker alone may revise (the operator being revised does not sign, so a compromised operator cannot block its own powers being cut, the rotate_arbiter reasoning); new_scopes <- param (u32); Uninitialized / Funded only (InvalidStateTransition otherwise — terminal states and Disputed); only an escrow with a live grant may revise (InvalidDelegation, code 160, when there is no grant to revise); an empty bitmap or bits outside DELEGATION_SCOPE_MASK is InvalidDelegation (code 160, the fail-closed gate) leaving the original bitmap untouched; revising to the current bitmap is an idempotent no-op (succeeds, writes nothing, emits no event, paralleling rotate_arbiter); a paused escrow fails fast (Paused); no delay path covers this method — GovernanceAction has no AmendDelegationScopes variant, so the direct call is the only entry point and stays open on a delay-opted-in escrow (the AV-471 AmendTwapGate precedent); emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the revising party; AV-659 — the handler compares the grant before deciding to emit, so the same-bitmap no-op emits nothing, mirroring renew_delegation); only delegation.scopes changes — operator, spend_cap, spent and the expiry window are untouched, and spent is never cleared, so the cap keeps binding the grant's cumulative volume; the operator paths read the live bitmap on every call, so narrowing revokes a power at once while widening grants it at once, with no settled call ever re-judged; `at` <- clock sysvar on the Anchor layer (the event timestamp only — no clock input to the method); the scopes field is rewritten in place — no layout / rent change",
         },
         InstructionSpec {
             // AV-493: revise the live operator grant's spend cap
@@ -55272,7 +55277,7 @@ pub(crate) mod anchor_idl_tests {
                 "instruction param; the replacement spend cap — the operator's cumulative release bound from the next operator release; 0 is uncapped, a cap below the live spent is InvalidDelegation (code 160)",
             )],
             method: "Escrow::amend_delegation_spend_cap",
-            input_mapping: "caller <- accounts.caller (signer) — either the initializer or the taker alone may revise (the operator being revised does not sign, so a compromised operator cannot block its own bound being tightened, the rotate_arbiter reasoning); new_cap <- param (u64); Uninitialized / Funded only (InvalidStateTransition otherwise — terminal states and Disputed); only an escrow with a live grant may revise (InvalidDelegation, code 160, when there is no grant to revise); the new cap must be 0 (uncapped, the AV-208 storage meaning) or at least the live spent — a cap below the volume already settled is InvalidDelegation (code 160, the fail-closed gate) leaving the original cap untouched, so a revision can never retroactively breach the grant; revising to the current cap is an idempotent no-op (succeeds, writes nothing, emits no event, paralleling rotate_arbiter); a paused escrow fails fast (Paused); no delay path covers this method — GovernanceAction has no AmendDelegationSpendCap variant, so the direct call is the only entry point and stays open on a delay-opted-in escrow (the AV-471 AmendTwapGate precedent); emits no event (the revision is an in-place cap rewrite of the same grant slot, like renew_delegation); only delegation.spend_cap changes — operator, scopes, spent and the expiry window are untouched, and spent is never cleared, so the cap keeps binding the grant's cumulative volume; the operator paths read the live cap on every release (record_operator_release checks new_spent > cap), so tightening binds the next release at once while loosening frees it at once, with no settled release ever re-judged; no clock/sysvar input to the method; the spend_cap field is rewritten in place — no layout / rent change",
+            input_mapping: "caller <- accounts.caller (signer) — either the initializer or the taker alone may revise (the operator being revised does not sign, so a compromised operator cannot block its own bound being tightened, the rotate_arbiter reasoning); new_cap <- param (u64); Uninitialized / Funded only (InvalidStateTransition otherwise — terminal states and Disputed); only an escrow with a live grant may revise (InvalidDelegation, code 160, when there is no grant to revise); the new cap must be 0 (uncapped, the AV-208 storage meaning) or at least the live spent — a cap below the volume already settled is InvalidDelegation (code 160, the fail-closed gate) leaving the original cap untouched, so a revision can never retroactively breach the grant; revising to the current cap is an idempotent no-op (succeeds, writes nothing, emits no event, paralleling rotate_arbiter); a paused escrow fails fast (Paused); no delay path covers this method — GovernanceAction has no AmendDelegationSpendCap variant, so the direct call is the only entry point and stays open on a delay-opted-in escrow (the AV-471 AmendTwapGate precedent); emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the revising party; AV-659 — the handler compares the grant before deciding to emit, so the same-cap no-op emits nothing, mirroring renew_delegation); only delegation.spend_cap changes — operator, scopes, spent and the expiry window are untouched, and spent is never cleared, so the cap keeps binding the grant's cumulative volume; the operator paths read the live cap on every release (record_operator_release checks new_spent > cap), so tightening binds the next release at once while loosening frees it at once, with no settled release ever re-judged; `at` <- clock sysvar on the Anchor layer (the event timestamp only — no clock input to the method); the spend_cap field is rewritten in place — no layout / rent change",
         },
         InstructionSpec {
             // AV-633: the milestone due-date table initial
@@ -55570,7 +55575,7 @@ pub(crate) mod anchor_idl_tests {
                 "instruction param; the replacement operator — the old operator stops being able to fund, release or cancel immediately; a zero address is InvalidDelegation (code 160)",
             )],
             method: "Escrow::rotate_delegation_delegate",
-            input_mapping: "caller <- accounts.caller (signer) — either the initializer or the taker alone may rotate (the operator being replaced does not sign, so a lost operator key never blocks its own replacement, the rotate_arbiter reasoning); new_delegate <- param (Pubkey -> [u8; 32] conversion); Uninitialized / Funded only (InvalidStateTransition otherwise — terminal states and Disputed); only an escrow with a live grant may rotate (InvalidDelegation, code 160, when there is no grant to rotate); a zero new_delegate is InvalidDelegation (code 160, the fail-closed gate) leaving the original delegate untouched; rotating to the current delegate is an idempotent no-op (succeeds, writes nothing, emits no event, paralleling rotate_arbiter); a paused escrow fails fast (Paused); emits no event (the rotation is an in-place identity rewrite of the same grant slot, like renew_delegation); only delegation.delegate changes — scopes, spend_cap, spent and the expiry window are untouched, and spent is never cleared, so the cap keeps binding the grant's cumulative volume, never one operator's personal volume; no clock/sysvar input to the method; the delegate field is rewritten in place — no layout / rent change",
+            input_mapping: "caller <- accounts.caller (signer) — either the initializer or the taker alone may rotate (the operator being replaced does not sign, so a lost operator key never blocks its own replacement, the rotate_arbiter reasoning); new_delegate <- param (Pubkey -> [u8; 32] conversion); Uninitialized / Funded only (InvalidStateTransition otherwise — terminal states and Disputed); only an escrow with a live grant may rotate (InvalidDelegation, code 160, when there is no grant to rotate); a zero new_delegate is InvalidDelegation (code 160, the fail-closed gate) leaving the original delegate untouched; rotating to the current delegate is an idempotent no-op (succeeds, writes nothing, emits no event, paralleling rotate_arbiter); a paused escrow fails fast (Paused); emits the DelegationGranted indexer event on an actual change (from == to == the current state, actor = the rotating party; AV-659 — the handler compares the grant before deciding to emit, so the same-delegate no-op emits nothing, mirroring renew_delegation); only delegation.delegate changes — scopes, spend_cap, spent and the expiry window are untouched, and spent is never cleared, so the cap keeps binding the grant's cumulative volume, never one operator's personal volume; `at` <- clock sysvar on the Anchor layer (the event timestamp only — no clock input to the method); the delegate field is rewritten in place — no layout / rent change",
         },
         InstructionSpec {
             // AV-110: the permissionless rent top-up. IDL:
@@ -100923,8 +100928,8 @@ pub(crate) mod anchor_idl_tests {
             "input_mapping documents the fail-closed gate"
         );
         assert!(
-            spec.input_mapping.contains("emits no event"),
-            "input_mapping documents the no-event design"
+            spec.input_mapping.contains("DelegationGranted indexer event"),
+            "input_mapping documents the AV-659 change-only emission"
         );
         // The checked-in IDL JSON carries the instruction with the
         // pinned discriminator and the single u32 arg.
@@ -101265,8 +101270,8 @@ pub(crate) mod anchor_idl_tests {
             "input_mapping documents the fail-closed gate"
         );
         assert!(
-            spec.input_mapping.contains("emits no event"),
-            "input_mapping documents the no-event design"
+            spec.input_mapping.contains("DelegationGranted indexer event"),
+            "input_mapping documents the AV-659 change-only emission"
         );
         // The checked-in IDL JSON carries the instruction with the
         // pinned discriminator and the single u64 arg.
