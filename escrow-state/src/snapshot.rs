@@ -690,6 +690,17 @@ pub struct EscrowSnapshot {
     /// AV-655: whether the first confirmation landed strictly
     /// after `delivery_deadline_at` and stamped the escrow late.
     pub delivery_late: bool,
+    /// AV-656: the bound rent payer (`None` when no payer was
+    /// configured) — who funded the rent-exempt deposit, so a
+    /// keeper/indexer sees the deposit's owner without replaying
+    /// the binding or amendment transitions.
+    pub rent_payer: Option<[u8; 32]>,
+    /// AV-656: who receives the rent-exempt deposit on close —
+    /// the bound rent payer, or the initializer when none is
+    /// bound ([`Escrow::rent_recipient`], the same live read
+    /// `close_vault` pays), so the deposit's destination is
+    /// visible before the close happens.
+    pub rent_recipient: [u8; 32],
 }
 
 /// AV-82: point-in-time, read-only view of the opt-in slash terms —
@@ -1105,6 +1116,12 @@ impl Escrow {
             late_delivery_penalty_bps: self.late_delivery_penalty_bps(),
             delivery_confirmed: self.delivery_confirmed(),
             delivery_late: self.delivery_late(),
+            // AV-656: the rent-deposit destination rides the
+            // export — the bound payer plus the live recipient
+            // `close_vault` will pay — so a keeper/indexer sees
+            // where the rent-exempt deposit goes on close.
+            rent_payer: self.rent_payer(),
+            rent_recipient: self.rent_recipient(),
         }
     }
 }
@@ -2084,7 +2101,11 @@ impl EscrowSnapshot {
         s.push_str(&self.delivery_confirmed.to_string());
         s.push_str(",\"delivery_late\":");
         s.push_str(&self.delivery_late.to_string());
-        s.push('}');
+        s.push_str(",\"rent_payer\":");
+        write_opt_hex(&mut s, self.rent_payer);
+        s.push_str(",\"rent_recipient\":\"");
+        s.push_str(&hex32(&self.rent_recipient));
+        s.push_str("\"}");
         s
     }
 
@@ -2206,7 +2227,7 @@ mod snapshot_tests {
              \"deadman_inactivity_secs\":0,\"deadman_heir\":null,\"deadman_last_activity\":1700000000,\
              \"deadman_eligible\":false,\"rent_topped_up_total\":0,\"funded_total\":1000000,\"funding_total_amount\":0,\"funding_max_tranches\":0,\"funding_tranches_used\":0,\"funding_complete\":true,\
              \"release_cooling_secs\":0,\"release_intent_at\":null,\"release_cooling_eligible\":true,\
-             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false\
+             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\"\
              }}",
             init = hex_of(0xAA),
             taker = hex_of(0xBB),

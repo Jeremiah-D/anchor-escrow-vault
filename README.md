@@ -5837,7 +5837,10 @@ The delivery terms ride the tail of the export (AV-655):
 `delivery_deadline_at` (Unix seconds or `null`), `late_delivery_penalty_bps`,
 `delivery_confirmed` and `delivery_late`, so a keeper/indexer reads the
 SLA deadline, the late-penalty pricing rate and the confirmed/late stamps
-from the snapshot alone.
+from the snapshot alone. The rent-deposit destination follows at the very
+tail (AV-656): `rent_payer` (hex or `null`) and `rent_recipient` — the
+bound payer, or the initializer when none is bound — so who receives the
+rent-exempt deposit on close is visible before the close happens.
 
 Raw fields: `initializer`, `taker`, `state` (`uninitialized` / `activated` /
 `funded` / `released` / `cancelled` / `disputed` / `settled`), `amount`,

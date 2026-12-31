@@ -43,7 +43,7 @@ fn unconfigured_snapshot_reads_null_zero_false_false() {
     assert!(!snap.delivery_late);
     assert!(snap.to_json().contains(
         "\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\
-         \"delivery_confirmed\":false,\"delivery_late\":false}"
+         \"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null"
     ));
 }
 
@@ -77,7 +77,7 @@ fn late_confirmation_stamps_late_and_keeps_rate() {
     assert_eq!(snap.late_delivery_penalty_bps, RATE_BPS);
     assert!(snap
         .to_json()
-        .contains("\"delivery_confirmed\":true,\"delivery_late\":true}"));
+        .contains("\"delivery_confirmed\":true,\"delivery_late\":true,\"rent_payer\":null"));
 }
 
 #[test]
@@ -99,7 +99,9 @@ fn json_fields_follow_twap_gate_in_order() {
     let tail = format!(
         "\"twap_gate\":null,\"delivery_deadline_at\":{DEADLINE},\
          \"late_delivery_penalty_bps\":{RATE_BPS},\
-         \"delivery_confirmed\":false,\"delivery_late\":false}}"
+         \"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\
+         \"rent_recipient\":\"{}\"}}",
+        "aa".repeat(32)
     );
     assert!(
         json.ends_with(&tail),
