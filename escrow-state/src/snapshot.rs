@@ -674,6 +674,22 @@ pub struct EscrowSnapshot {
     /// gate without replaying the setup. `direction`: 0 = AtOrAbove,
     /// 1 = AtOrBelow.
     pub twap_gate: Option<(u8, u64, u64, u64)>,
+    /// AV-655: the delivery-confirmation deadline (Unix seconds;
+    /// `None` when no deadline is attached) — the SLA instant a
+    /// keeper/indexer judges lateness against, without replaying
+    /// the setup or amendment transitions.
+    pub delivery_deadline_at: Option<u64>,
+    /// AV-655: the late-delivery penalty rate in basis points
+    /// (`0` when no late penalty is configured) — the pricing
+    /// input `release` / `release_milestone` apply once
+    /// `delivery_late` is stamped.
+    pub late_delivery_penalty_bps: u16,
+    /// AV-655: whether delivery has been confirmed (by the taker
+    /// or waived by both parties).
+    pub delivery_confirmed: bool,
+    /// AV-655: whether the first confirmation landed strictly
+    /// after `delivery_deadline_at` and stamped the escrow late.
+    pub delivery_late: bool,
 }
 
 /// AV-82: point-in-time, read-only view of the opt-in slash terms —
@@ -1081,6 +1097,14 @@ impl Escrow {
                     g.max_staleness_secs,
                 )
             }),
+            // AV-655: the delivery terms ride the export — deadline,
+            // late-penalty rate and the confirmed/late stamps — so a
+            // keeper/indexer sees the SLA pricing inputs the chain
+            // already enforces, without replaying events.
+            delivery_deadline_at: self.delivery_deadline_at(),
+            late_delivery_penalty_bps: self.late_delivery_penalty_bps(),
+            delivery_confirmed: self.delivery_confirmed(),
+            delivery_late: self.delivery_late(),
         }
     }
 }
@@ -2052,6 +2076,14 @@ impl EscrowSnapshot {
             }
             None => s.push_str("null"),
         }
+        s.push_str(",\"delivery_deadline_at\":");
+        write_opt_u64(&mut s, self.delivery_deadline_at);
+        s.push_str(",\"late_delivery_penalty_bps\":");
+        s.push_str(&self.late_delivery_penalty_bps.to_string());
+        s.push_str(",\"delivery_confirmed\":");
+        s.push_str(&self.delivery_confirmed.to_string());
+        s.push_str(",\"delivery_late\":");
+        s.push_str(&self.delivery_late.to_string());
         s.push('}');
         s
     }
@@ -2174,7 +2206,7 @@ mod snapshot_tests {
              \"deadman_inactivity_secs\":0,\"deadman_heir\":null,\"deadman_last_activity\":1700000000,\
              \"deadman_eligible\":false,\"rent_topped_up_total\":0,\"funded_total\":1000000,\"funding_total_amount\":0,\"funding_max_tranches\":0,\"funding_tranches_used\":0,\"funding_complete\":true,\
              \"release_cooling_secs\":0,\"release_intent_at\":null,\"release_cooling_eligible\":true,\
-             \"twap_gate\":null\
+             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false\
              }}",
             init = hex_of(0xAA),
             taker = hex_of(0xBB),

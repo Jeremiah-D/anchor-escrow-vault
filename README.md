@@ -5833,6 +5833,11 @@ derived quantities an operator reasons about — serialized by
 deterministic field order, 64-char lowercase hex keys). Two snapshots of
 equal state at equal `now` are byte-identical, so indexers can hash or diff
 them directly. The snapshot is a pure read: no state changes, no events.
+The delivery terms ride the tail of the export (AV-655):
+`delivery_deadline_at` (Unix seconds or `null`), `late_delivery_penalty_bps`,
+`delivery_confirmed` and `delivery_late`, so a keeper/indexer reads the
+SLA deadline, the late-penalty pricing rate and the confirmed/late stamps
+from the snapshot alone.
 
 Raw fields: `initializer`, `taker`, `state` (`uninitialized` / `activated` /
 `funded` / `released` / `cancelled` / `disputed` / `settled`), `amount`,
