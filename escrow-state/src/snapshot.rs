@@ -725,6 +725,13 @@ pub struct EscrowSnapshot {
     /// (`0` when never configured) — with the pool, the raw
     /// inputs a keeper prices a crank against.
     pub keeper_bounty_per_crank: u64,
+    /// AV-663: the spot price-gate terms — `None` when no gate
+    /// is configured, else the `(direction, target,
+    /// max_staleness_secs)` tuple, so keepers and indexers see
+    /// the gate `release_price_gated` enforces without
+    /// replaying the setup, beside the TWAP gate (AV-128).
+    /// `direction`: 0 = AtOrAbove, 1 = AtOrBelow.
+    pub price_gate: Option<(u8, u64, u64)>,
 }
 
 /// AV-82: point-in-time, read-only view of the opt-in slash terms —
@@ -1160,6 +1167,13 @@ impl Escrow {
             funding_start: self.funding_start(),
             keeper_bounty_pool: self.keeper_bounty_pool(),
             keeper_bounty_per_crank: self.keeper_bounty_per_crank(),
+            // AV-663: the spot price-gate terms ride the export
+            // tail — `None` when unconfigured, raw fields only,
+            // no derived "current price satisfies the gate" bit
+            // (`require_price_gate` stays the only evaluator).
+            price_gate: self
+                .price_gate()
+                .map(|g| (g.direction as u8, g.target, g.max_staleness_secs)),
         }
     }
 }
@@ -2175,6 +2189,18 @@ impl EscrowSnapshot {
         s.push_str(&self.keeper_bounty_pool.to_string());
         s.push_str(",\"keeper_bounty_per_crank\":");
         s.push_str(&self.keeper_bounty_per_crank.to_string());
+        // AV-663: spot price gate — `null` when unconfigured,
+        // else the direction/target/staleness object, mirroring
+        // the `twap_gate` JSON shape.
+        s.push_str(",\"price_gate\":");
+        match self.price_gate {
+            Some((direction, target, max_staleness_secs)) => {
+                s.push_str(&format!(
+                    "{{\"direction\":{direction},\"target\":{target},\"max_staleness_secs\":{max_staleness_secs}}}"
+                ));
+            }
+            None => s.push_str("null"),
+        }
         s.push('}');
         s
     }
@@ -2297,7 +2323,7 @@ mod snapshot_tests {
              \"deadman_inactivity_secs\":0,\"deadman_heir\":null,\"deadman_last_activity\":1700000000,\
              \"deadman_eligible\":false,\"rent_topped_up_total\":0,\"funded_total\":1000000,\"funding_total_amount\":0,\"funding_max_tranches\":0,\"funding_tranches_used\":0,\"funding_complete\":true,\
              \"release_cooling_secs\":0,\"release_intent_at\":null,\"release_cooling_eligible\":true,\
-             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0\
+             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null\
              }}",
             init = hex_of(0xAA),
             taker = hex_of(0xBB),

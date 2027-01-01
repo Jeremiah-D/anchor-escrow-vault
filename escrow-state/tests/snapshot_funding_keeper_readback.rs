@@ -101,7 +101,7 @@ fn json_fields_follow_settlement_allowlist_in_order() {
     let json = configured_funded().snapshot(T0).to_json();
     let tail = format!(
         "\"settlement_mint_allowlist\":null,\"funding_start\":{START},\
-         \"keeper_bounty_pool\":{POOL},\"keeper_bounty_per_crank\":{PER_CRANK}}}"
+         \"keeper_bounty_pool\":{POOL},\"keeper_bounty_per_crank\":{PER_CRANK},\"price_gate\":null}}"
     );
     assert!(
         json.ends_with(&tail),

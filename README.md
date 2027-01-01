@@ -5851,7 +5851,12 @@ before a settled release. The funding window and keeper bounty terms
 close the export (AV-661): `funding_start` (Unix seconds, `0` = no
 window), `keeper_bounty_pool` and `keeper_bounty_per_crank` (lamports,
 `0` when unconfigured), so a keeper reads when funding opens and what
-the next crank pays from the snapshot alone.
+the next crank pays from the snapshot alone. The spot price-gate terms
+close the export (AV-663): `price_gate` (`null` when unconfigured, else
+`direction` / `target` / `max_staleness_secs`, `direction` 0 = AtOrAbove,
+1 = AtOrBelow), so a keeper/indexer reads the pricing input
+`release_price_gated` enforces beside the TWAP gate before a gated
+release.
 
 Raw fields: `initializer`, `taker`, `state` (`uninitialized` / `activated` /
 `funded` / `released` / `cancelled` / `disputed` / `settled`), `amount`,
