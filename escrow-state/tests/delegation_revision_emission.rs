@@ -294,14 +294,14 @@ fn program_handlers_emit_on_change_only() {
         let emit_at = body.find("emit_transition(").unwrap();
         assert!(write_at < emit_at, "{handler} emits after write_escrow");
     }
-    // AV-659 deliberately does not touch the renew handler's
-    // caller attribution (a separate item): it still passes no
-    // actor.
+    // AV-660 (the separate item AV-659 deferred to) attributes
+    // the renew handler's emit to the caller, like the three
+    // revision legs above.
     let start = src.find("pub fn renew_delegation(").expect("renew present");
     let rest = &src[start..];
     let end = rest.find("\n    pub fn ").unwrap_or(rest.len());
     assert!(
-        !rest[..end].contains("Some(ctx.accounts.caller.key())"),
-        "renew handler attribution untouched by AV-659"
+        rest[..end].contains("Some(ctx.accounts.caller.key())"),
+        "renew handler names the renewing party as actor (AV-660)"
     );
 }
