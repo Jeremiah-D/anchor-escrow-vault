@@ -54998,6 +54998,28 @@ pub(crate) mod anchor_idl_tests {
             input_mapping: "new_start_at <- param; new_end_at <- param; initializer <- accounts.initializer (signer) AND taker <- accounts.taker (signer) — both current parties must authorize (a stranger pair or one party alone is Unauthorized; the degenerate initializer == taker self-escrow authorizes with one key passed twice); a paused escrow fails fast (Paused, before the authority gate); Funded only (InvalidStateTransition otherwise — Uninitialized, Activated, terminal states and Disputed; the builder owns the initial auction set); only an escrow already carrying an auction may revise — an auction-less escrow is InvalidAuctionParams (code 155, fail-closed: post-funding installation would add a pricing curve the taker never funded under); only before the window opens may the window move — both now < the current start_at and now < the new start_at must hold, else AuctionNotActive (code 156, a window that already opened would re-price claims already in flight and a new window that already opened would rewrite the escalate mutual exclusion mid-flight, so the whole window freezes once either side opens); the new window reuses the DutchAuction::new gate (new_start_at >= new_end_at is InvalidAuctionParams, code 155) and leaves the original window untouched, with the current reserve floor carried along for re-validation; on a delay-opted-in escrow the direct call is refused (GovernanceActionNotProposed, code 219 — the window moves only through the propose/execute protocol, GovernanceAction kind 9, with no new proposal variant); there is deliberately no clearing path (the window rides as two u64 scalars, never an Option, so a configured auction cannot be removed to None); re-affirming the current window is a no-op (succeeds, writes nothing, emits no event, paralleling amend_price_gate); only start_at/end_at change — reserve_bps is untouched, so the window and the floor stay orthogonal (the floor moves via AV-277), and the claim paths read the window live through DutchAuction::payout_cap, so a new window governs the next claim the moment the amendment lands — is_live and the linear decay both follow the new window, and the escalate mutual exclusion follows the new window the same way — while a claim already settled keeps the window it settled under; emits the DutchAuctionWindowAmended indexer event only on an actual change (from == to == the current state); `now` <- clock sysvar on the Anchor layer (never an instruction param); the 16-byte start_at/end_at window is rewritten in place - no layout / rent change",
         },
         InstructionSpec {
+            // AV-662: the funding-start window initial
+            // installation — the program-level entry point for
+            // the AV-228 pure-logic builder (until now the
+            // window could not be fixed on chain at creation
+            // time; the initializer had to wait for the taker
+            // to co-sign the dual-signed amendment). IDL:
+            // discriminator =
+            // sha256("global:initialize_funding_start")[..8] =
+            // [193, 72, 68, 84, 43, 140, 137, 9] — the Anchor
+            // instruction discriminator for the
+            // initialize_funding_start handler (pinned by the
+            // discriminator test below).
+            name: "initialize_funding_start",
+            params: &[(
+                "start_at",
+                "u64",
+                "instruction param; the funding window open — any u64 is accepted (the with_funding_start gate: none), 0 means no window",
+            )],
+            method: "Escrow::with_funding_start",
+            input_mapping: "start_at <- param; authority <- accounts.initializer (signer) — the initializer fixes the announced open at creation time; the taker does not sign; Uninitialized only (InvalidStateTransition once funded — the window is fixed before any funds move; builder-style like the other initialize_* opt-ins; no post-funding installation here, revising the window before funding is amend_funding_start's dual-signed job); re-installing while still Uninitialized is last-wins; any u64 is accepted (the with_funding_start gate: none — 0 stores 0 = no window, funding ungated, and no relation to expires_at is checked, so a window opening after the deadline simply never funds); a paused escrow fails fast (Paused); writes the 8-byte funding_start field in place (see PARAM_FIELD_MAP) — no layout / rent change; no indexer event (pre-fund configuration). Once installed, fund / fund_with_slot refuse with FundingNotStarted (code 356) while now < funding_start and funding exactly at funding_start is on time, and amend_funding_start can revise the window under dual-signature governance",
+        },
+        InstructionSpec {
             // AV-475: revise the funding start window before
             // funding — the program-level entry point for the
             // AV-321 pure-logic revision. IDL:
@@ -56842,6 +56864,10 @@ pub(crate) mod anchor_idl_tests {
             // window revision (the AV-288 pure-logic
             // revision wired to the chain).
             "Escrow::amend_dutch_auction_window",
+            // AV-662: the funding-start window initial
+            // installation (the AV-228 pure-logic builder wired
+            // to the chain).
+            "Escrow::with_funding_start",
             // AV-475: the program-level funding-start
             // window revision (the AV-321 pure-logic
             // revision wired to the chain).
@@ -57132,7 +57158,8 @@ pub(crate) mod anchor_idl_tests {
         // AV-643 adds `link_chain`;
         // AV-644 adds `release_chain`;
         // AV-652 adds `initialize_rent_payer`;
-        // AV-657 adds `initialize_settlement_mint_allowlist`.)
+        // AV-657 adds `initialize_settlement_mint_allowlist`;
+        // AV-662 adds `initialize_funding_start`.)
         let with_params: Vec<&&str> = INSTRUCTIONS
             .iter()
             .filter(|s| !s.params.is_empty())
@@ -57890,6 +57917,9 @@ pub(crate) mod anchor_idl_tests {
                 // the same way; re-affirming the current window is
                 // a no-op.
                 &"amend_dutch_auction_window",
+                // AV-662: the funding window open (u64) — the
+                // initial installation of the announced open.
+                &"initialize_funding_start",
                 // AV-475: the funding-start revision carries
                 // the replacement window open (u64) — the window
                 // alone; the next fund / fund_with_slot reads
@@ -65281,7 +65311,7 @@ pub(crate) mod anchor_idl_tests {
             [28, 6, 61, 160, 143, 150, 224, 84],
             "sha256(\"global:withdraw_appeal\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 311, "AV-662 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65359,7 +65389,7 @@ pub(crate) mod anchor_idl_tests {
             [83, 116, 239, 239, 225, 172, 175, 247],
             "sha256(\"global:append_milestone_tranche\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 311, "AV-662 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65438,7 +65468,7 @@ pub(crate) mod anchor_idl_tests {
             [142, 38, 9, 186, 162, 68, 127, 197],
             "sha256(\"global:reallocate_milestones\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 311, "AV-662 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65498,7 +65528,7 @@ pub(crate) mod anchor_idl_tests {
             [48, 116, 122, 142, 102, 157, 39, 53],
             "sha256(\"global:waive_delivery_confirmation\")[..8]"
         );
-        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 311, "AV-662 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65553,7 +65583,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("unskip_milestone", "index", "milestone_flags")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 311, "AV-662 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -65623,7 +65653,7 @@ pub(crate) mod anchor_idl_tests {
             PARAM_FIELD_MAP.contains(&("release_milestone_partial", "index", "released")),
             "PARAM_FIELD_MAP carries the index mapping"
         );
-        assert_eq!(INSTRUCTIONS.len(), 310, "AV-657 adds one instruction");
+        assert_eq!(INSTRUCTIONS.len(), 311, "AV-662 adds one instruction");
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");
         assert!(
@@ -78141,6 +78171,67 @@ pub(crate) mod anchor_idl_tests {
         assert!(
             idl.contains(r#"{"name": "mints", "type": {"vec": "publicKey"}}"#),
             "checked-in IDL carries the mints arg"
+        );
+    }
+
+    #[test]
+    fn initialize_funding_start_instruction_spec_pinned() {
+        // AV-662: the INSTRUCTIONS table carries the program-level
+        // entry point for the AV-228 pure-logic funding-start
+        // builder — one u64 param, the initializer-signer mapping
+        // and the Uninitialized-only / zero-window rules.
+        let spec = INSTRUCTIONS
+            .iter()
+            .find(|s| s.name == "initialize_funding_start")
+            .expect("INSTRUCTIONS carries initialize_funding_start");
+        assert_eq!(spec.method, "Escrow::with_funding_start");
+        assert_eq!(spec.params.len(), 1, "the opt-in takes one param");
+        assert_eq!(spec.params[0].0, "start_at");
+        assert_eq!(spec.params[0].1, "u64");
+        for phrase in [
+            "accounts.initializer (signer)",
+            "Uninitialized only",
+            "0 stores 0 = no window",
+            "no indexer event",
+            "no post-funding installation",
+        ] {
+            assert!(
+                spec.input_mapping.contains(phrase),
+                "input_mapping documents {phrase}"
+            );
+        }
+        assert!(
+            PARAM_FIELD_MAP.contains(&(
+                "initialize_funding_start",
+                "start_at",
+                "funding_start"
+            )),
+            "PARAM_FIELD_MAP carries the start_at mapping"
+        );
+        assert_eq!(
+            crate::discriminator::instruction_discriminator("initialize_funding_start"),
+            [193, 72, 68, 84, 43, 140, 137, 9],
+            "sha256(\"global:initialize_funding_start\")[..8]"
+        );
+    }
+
+    #[test]
+    fn initialize_funding_start_checked_in_idl_carries_instruction() {
+        // AV-662: the checked-in IDL JSON carries the instruction
+        // with the pinned discriminator and the start_at arg.
+        let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
+            .expect("read checked-in IDL");
+        assert!(
+            idl.contains("\"name\": \"initialize_funding_start\""),
+            "checked-in IDL carries initialize_funding_start"
+        );
+        assert!(
+            idl.contains("[193, 72, 68, 84, 43, 140, 137, 9]"),
+            "checked-in IDL pins the AV-662 discriminator"
+        );
+        assert!(
+            idl.contains(r#"{"name": "start_at", "type": "u64"}"#),
+            "checked-in IDL carries the start_at arg"
         );
     }
 
@@ -103401,7 +103492,7 @@ pub(crate) mod anchor_idl_tests {
         // (290 instructions); AV-623 adds `append_milestone_tranche`
         // (291 instructions); AV-624 adds `withdraw_appeal`
         // (292 instructions); split_escrow itself adds none.
-        assert_eq!(INSTRUCTIONS.len(), 310, "no new IDL instruction");
+        assert_eq!(INSTRUCTIONS.len(), 311, "no new IDL instruction");
     }
 
     #[test]
@@ -113829,13 +113920,19 @@ pub(crate) mod anchor_idl_tests {
             "new_end_at",
             "auction",
         ),
+        // AV-662: the funding-start opt-in writes the 8-byte
+        // `funding_start` field in place (Uninitialized only).
+        (
+            "initialize_funding_start",
+            "start_at",
+            "funding_start",
+        ),
         // AV-475: the pre-funding funding-start window
         // revision rewrites the 8-byte `funding_start` field in
         // place — the window alone, never the deadline, the
         // funded total or the amount. The field's *initial*
-        // value comes from the `with_funding_start` builder (a
-        // state-machine method, not an instruction param, so it
-        // cannot appear in the param table); the param entry
+        // value comes from the `initialize_funding_start`
+        // start_at param (Uninitialized only); this entry
         // documents the revision source. Only the window moves —
         // the next fund / fund_with_slot reads the live value,
         // so an early funding under the new window is refused
@@ -149244,8 +149341,8 @@ mod funding_tranche_tests {
         );
         assert_eq!(
             crate::anchor_idl_tests::INSTRUCTIONS.len(),
-            310,
-            "AV-657 adds one instruction"
+            311,
+            "AV-662 adds one instruction"
         );
         let idl = std::fs::read_to_string("../programs/escrow-vault/idl/escrow_vault.json")
             .expect("read checked-in IDL");

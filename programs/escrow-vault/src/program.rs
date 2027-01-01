@@ -17496,6 +17496,41 @@ pub mod escrow_vault {
         Ok(())
     }
 
+    /// Opt into a funding start window (AV-662; mirrors
+    /// `Escrow::with_funding_start`, the AV-228 pure-logic
+    /// builder). The initializer fixes the announced open
+    /// while the escrow is `Uninitialized` — the funding
+    /// calendar is set before any funds move, like the other
+    /// `initialize_*` opt-ins, so the taker funds knowing when
+    /// the window opens. Any `u64` is accepted (the builder's
+    /// gate: none); `0` stores `0` = no window (funding
+    /// ungated), and re-installing while still `Uninitialized`
+    /// is last-wins, like the builder. Re-configuring a live
+    /// escrow is `InvalidStateTransition` (no post-funding
+    /// installation here — revising the window before funding
+    /// is `amend_funding_start`'s dual-signed job, AV-475); a
+    /// paused escrow fails fast (`Paused`). Until AV-662 the
+    /// window could not be fixed on chain at creation time at
+    /// all: the initializer had to wait for the taker to
+    /// co-sign the dual-signed amendment.
+    pub fn initialize_funding_start(
+        ctx: Context<InitializeFundingStart>,
+        start_at: u64,
+    ) -> Result<()> {
+        let escrow = read_escrow(&ctx.accounts.vault);
+        let escrow = escrow
+            .with_funding_start(start_at)
+            .map_err(|e| escrow_error(e))?;
+        write_escrow(&mut ctx.accounts.vault, &escrow);
+        // The vault account already reserves the 8-byte
+        // funding_start field (zeroed when no window is
+        // configured), so the window open is written in place
+        // — no realloc needed in the real build. No indexer
+        // event: pre-fund configuration, like the other
+        // `initialize_*` opt-ins.
+        Ok(())
+    }
+
     /// Revise the funding start window before funding (AV-475;
     /// mirrors `Escrow::amend_funding_start`, the AV-321
     /// pure-logic revision). Unconditional dual-signature governance:
@@ -30233,6 +30268,19 @@ pub struct AmendDutchAuctionWindow<'info> {
     /// is `Unauthorized`).
     pub initializer: Signer<'info>,
     pub taker: Signer<'info>,
+}
+
+/// AV-662: accounts for `initialize_funding_start` — the
+/// initializer fixes the funding window open while the escrow
+/// is `Uninitialized`. The taker does not sign.
+#[derive(Accounts)]
+pub struct InitializeFundingStart<'info> {
+    #[account(mut)]
+    pub vault: Account<'info, Vault>,
+    /// Only the initializer opts into the funding start
+    /// window; the state machine rejects re-configuration
+    /// once the escrow is funded.
+    pub initializer: Signer<'info>,
 }
 
 /// AV-475: accounts for `amend_funding_start` — the

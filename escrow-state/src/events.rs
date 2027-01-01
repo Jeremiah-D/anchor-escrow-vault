@@ -6566,6 +6566,15 @@ impl IndexedEscrow {
         Ok(self)
     }
 
+    /// Opt into a funding start window (mirrors
+    /// [`Escrow::with_funding_start`], AV-228; program-wired as
+    /// `initialize_funding_start` by AV-662). Configuration:
+    /// emits no event.
+    pub fn with_funding_start(mut self, start_at: u64) -> Result<Self, EscrowError> {
+        self.inner = self.inner.with_funding_start(start_at)?;
+        Ok(self)
+    }
+
     /// Declare a release for checker approval (mirrors
     /// [`Escrow::initiate_release`], AV-130 — the *maker* half of the
     /// maker-checker protocol). Emits

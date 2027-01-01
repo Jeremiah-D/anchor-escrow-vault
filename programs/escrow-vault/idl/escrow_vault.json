@@ -2012,6 +2012,14 @@
       ]
     },
     {
+      "name": "initialize_funding_start",
+      "discriminator": [193, 72, 68, 84, 43, 140, 137, 9],
+      "accounts": [],
+      "args": [
+        {"name": "start_at", "type": "u64"}
+      ]
+    },
+    {
       "name": "amend_funding_start",
       "discriminator": [42, 29, 17, 243, 217, 250, 120, 14],
       "accounts": [],
