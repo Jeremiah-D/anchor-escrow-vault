@@ -712,6 +712,19 @@ pub struct EscrowSnapshot {
     /// live set of settlement currencies the release-time
     /// gate admits, in configured order.
     pub settlement_mint_allowlist: Option<Vec<[u8; 32]>>,
+    /// AV-661: the funding start window in Unix seconds (`0`
+    /// when no window is configured) — the instant funding
+    /// opens, so a keeper scheduling `fund` reads the gate
+    /// input from the snapshot alone.
+    pub funding_start: u64,
+    /// AV-661: the remaining keeper-bounty pool in lamports
+    /// (`0` when never configured or exhausted) — the balance
+    /// the next successful `crank_expired` draws from.
+    pub keeper_bounty_pool: u64,
+    /// AV-661: the fixed per-crank keeper bounty in lamports
+    /// (`0` when never configured) — with the pool, the raw
+    /// inputs a keeper prices a crank against.
+    pub keeper_bounty_per_crank: u64,
 }
 
 /// AV-82: point-in-time, read-only view of the opt-in slash terms —
@@ -1141,6 +1154,12 @@ impl Escrow {
             settlement_mint_allowlist: self
                 .settlement_mint_allowlist()
                 .map(|list| list.as_slice().to_vec()),
+            // AV-661: the funding-open instant and the keeper
+            // bounty terms ride the export — raw fields only,
+            // no derived payable/remaining-seconds quantities.
+            funding_start: self.funding_start(),
+            keeper_bounty_pool: self.keeper_bounty_pool(),
+            keeper_bounty_per_crank: self.keeper_bounty_per_crank(),
         }
     }
 }
@@ -2148,6 +2167,14 @@ impl EscrowSnapshot {
             }
             None => s.push_str("null"),
         }
+        // AV-661: funding window + keeper bounty terms — bare
+        // u64s, `0` when unconfigured.
+        s.push_str(",\"funding_start\":");
+        s.push_str(&self.funding_start.to_string());
+        s.push_str(",\"keeper_bounty_pool\":");
+        s.push_str(&self.keeper_bounty_pool.to_string());
+        s.push_str(",\"keeper_bounty_per_crank\":");
+        s.push_str(&self.keeper_bounty_per_crank.to_string());
         s.push('}');
         s
     }
@@ -2270,7 +2297,7 @@ mod snapshot_tests {
              \"deadman_inactivity_secs\":0,\"deadman_heir\":null,\"deadman_last_activity\":1700000000,\
              \"deadman_eligible\":false,\"rent_topped_up_total\":0,\"funded_total\":1000000,\"funding_total_amount\":0,\"funding_max_tranches\":0,\"funding_tranches_used\":0,\"funding_complete\":true,\
              \"release_cooling_secs\":0,\"release_intent_at\":null,\"release_cooling_eligible\":true,\
-             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null\
+             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0\
              }}",
             init = hex_of(0xAA),
             taker = hex_of(0xBB),

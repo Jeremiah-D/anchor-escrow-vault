@@ -39,7 +39,7 @@ fn unbound_snapshot_reads_null_payer_and_initializer_recipient() {
     assert_eq!(snap.rent_payer, None);
     assert_eq!(snap.rent_recipient, ALICE);
     assert!(snap.to_json().contains(
-        "\"rent_payer\":null,\"rent_recipient\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null}"
+        "\"rent_payer\":null,\"rent_recipient\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0}"
     ));
 }
 
@@ -72,7 +72,7 @@ fn first_binding_via_amendment_reads_back() {
 fn json_fields_follow_delivery_late_in_order() {
     let json = payer_funded().snapshot(T0).to_json();
     let tail = format!(
-        "\"delivery_late\":false,\"rent_payer\":\"{}\",\"rent_recipient\":\"{}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null}}",
+        "\"delivery_late\":false,\"rent_payer\":\"{}\",\"rent_recipient\":\"{}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0}}",
         "cc".repeat(32),
         "cc".repeat(32)
     );
