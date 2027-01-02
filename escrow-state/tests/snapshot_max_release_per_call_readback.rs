@@ -36,7 +36,7 @@ fn unconfigured_snapshot_reads_zero_and_json_zero() {
     assert_eq!(snap.max_release_per_call, 0);
     assert!(
         snap.to_json()
-            .ends_with("\"price_gate\":null,\"max_release_per_call\":0}"),
+            .ends_with("\"price_gate\":null,\"max_release_per_call\":0,\"credential_issuer\":null}"),
         "tail mismatch: ...{}",
         &snap.to_json()[snap.to_json().len().saturating_sub(120)..]
     );
@@ -48,7 +48,7 @@ fn configured_cap_reads_back_exactly() {
     assert_eq!(snap.max_release_per_call, CAP);
     assert!(
         snap.to_json()
-            .ends_with(&format!("\"max_release_per_call\":{CAP}}}")),
+            .ends_with(&format!("\"max_release_per_call\":{CAP},\"credential_issuer\":null}}")),
         "tail mismatch"
     );
 }
@@ -91,7 +91,7 @@ fn json_field_follows_price_gate_in_order() {
     let cap_pos = json.find("\"max_release_per_call\":").unwrap();
     assert!(cap_pos > price_pos);
     assert!(json.ends_with(&format!(
-        "\"price_gate\":null,\"max_release_per_call\":{CAP}}}"
+        "\"price_gate\":null,\"max_release_per_call\":{CAP},\"credential_issuer\":null}}"
     )));
 }
 

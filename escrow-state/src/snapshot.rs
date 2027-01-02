@@ -739,6 +739,12 @@ pub struct EscrowSnapshot {
     /// the snapshot instead of probing for
     /// `ReleaseExceedsCap` (code 316).
     pub max_release_per_call: u64,
+    /// AV-665: the bound credential-gate issuer (`None` when
+    /// no credential gate is bound) — whose credentials
+    /// qualify the taker for `release_with_credential`, so a
+    /// keeper/indexer sees whether release needs a credential
+    /// and from whom, beside `rent_payer` / `settlement_mint`.
+    pub credential_issuer: Option<[u8; 32]>,
 }
 
 /// AV-82: point-in-time, read-only view of the opt-in slash terms —
@@ -1185,6 +1191,16 @@ impl Escrow {
             // export tail — bare u64, `0` when unconfigured,
             // no derived split-count quantity.
             max_release_per_call: self.max_release_per_call(),
+            // AV-665: the credential-gate issuer rides the
+            // export tail — the zero-key unbound sentinel maps
+            // to `None`, mirroring `rent_payer`; no derived
+            // credential-validity quantity (the release gate
+            // stays the only evaluator).
+            credential_issuer: if self.credential_issuer() == [0u8; 32] {
+                None
+            } else {
+                Some(self.credential_issuer())
+            },
         }
     }
 }
@@ -2216,6 +2232,10 @@ impl EscrowSnapshot {
         // unconfigured (never null).
         s.push_str(",\"max_release_per_call\":");
         s.push_str(&self.max_release_per_call.to_string());
+        // AV-665: credential-gate issuer — 64-char lowercase
+        // hex when bound, `null` when no gate is bound.
+        s.push_str(",\"credential_issuer\":");
+        write_opt_hex(&mut s, self.credential_issuer);
         s.push('}');
         s
     }
@@ -2338,7 +2358,7 @@ mod snapshot_tests {
              \"deadman_inactivity_secs\":0,\"deadman_heir\":null,\"deadman_last_activity\":1700000000,\
              \"deadman_eligible\":false,\"rent_topped_up_total\":0,\"funded_total\":1000000,\"funding_total_amount\":0,\"funding_max_tranches\":0,\"funding_tranches_used\":0,\"funding_complete\":true,\
              \"release_cooling_secs\":0,\"release_intent_at\":null,\"release_cooling_eligible\":true,\
-             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0\
+             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0,\"credential_issuer\":null\
              }}",
             init = hex_of(0xAA),
             taker = hex_of(0xBB),

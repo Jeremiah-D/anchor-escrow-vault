@@ -45,7 +45,7 @@ fn unconfigured_snapshot_reads_none_and_json_null() {
     assert_eq!(snap.price_gate, None);
     assert!(
         snap.to_json()
-            .ends_with("\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0}"),
+            .ends_with("\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0,\"credential_issuer\":null}"),
         "tail mismatch: ...{}",
         &snap.to_json()[snap.to_json().len().saturating_sub(120)..]
     );
@@ -99,7 +99,7 @@ fn json_object_follows_keeper_bounty_per_crank() {
     let json = gated_funded().snapshot(T0).to_json();
     let tail = format!(
         "\"keeper_bounty_per_crank\":0,\"price_gate\":\
-         {{\"direction\":0,\"target\":{TARGET},\"max_staleness_secs\":{STALENESS}}},\"max_release_per_call\":0}}"
+         {{\"direction\":0,\"target\":{TARGET},\"max_staleness_secs\":{STALENESS}}},\"max_release_per_call\":0,\"credential_issuer\":null}}"
     );
     assert!(
         json.ends_with(&tail),

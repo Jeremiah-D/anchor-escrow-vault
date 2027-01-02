@@ -5856,11 +5856,15 @@ close the export (AV-663): `price_gate` (`null` when unconfigured, else
 `direction` / `target` / `max_staleness_secs`, `direction` 0 = AtOrAbove,
 1 = AtOrBelow), so a keeper/indexer reads the pricing input
 `release_price_gated` enforces beside the TWAP gate before a gated
-release. The per-call release cap closes the export (AV-664):
+release. The per-call release cap rides the export (AV-664):
 `max_release_per_call` (base units, `0` when unconfigured, i.e. no
 cap), so a keeper sizing split payouts reads the per-call maximum
 the cap gate enforces (`ReleaseExceedsCap`, code 316) from the
-snapshot alone.
+snapshot alone. The credential-gate issuer closes the export
+(AV-665): `credential_issuer` (64-char lowercase hex, `null` when
+no credential gate is bound), so a keeper/indexer sees whether
+release needs an issuer credential — and whose — before choosing
+the plain or credentialed release path.
 
 Raw fields: `initializer`, `taker`, `state` (`uninitialized` / `activated` /
 `funded` / `released` / `cancelled` / `disputed` / `settled`), `amount`,
