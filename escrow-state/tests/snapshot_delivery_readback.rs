@@ -101,7 +101,7 @@ fn json_fields_follow_twap_gate_in_order() {
          \"late_delivery_penalty_bps\":{RATE_BPS},\
          \"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\
          \"rent_recipient\":\"{}\",\"settlement_mint\":null,\
-         \"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null}}",
+         \"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0}}",
         "aa".repeat(32)
     );
     assert!(

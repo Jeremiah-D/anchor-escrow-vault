@@ -732,6 +732,13 @@ pub struct EscrowSnapshot {
     /// replaying the setup, beside the TWAP gate (AV-128).
     /// `direction`: 0 = AtOrAbove, 1 = AtOrBelow.
     pub price_gate: Option<(u8, u64, u64)>,
+    /// AV-664: the per-call release cap in base units (`0`
+    /// when never configured, i.e. no cap) — the raw bound
+    /// `require_release_within_cap` enforces, so a keeper
+    /// sizing split payouts reads the per-call maximum from
+    /// the snapshot instead of probing for
+    /// `ReleaseExceedsCap` (code 316).
+    pub max_release_per_call: u64,
 }
 
 /// AV-82: point-in-time, read-only view of the opt-in slash terms —
@@ -1174,6 +1181,10 @@ impl Escrow {
             price_gate: self
                 .price_gate()
                 .map(|g| (g.direction as u8, g.target, g.max_staleness_secs)),
+            // AV-664: the per-call release cap rides the
+            // export tail — bare u64, `0` when unconfigured,
+            // no derived split-count quantity.
+            max_release_per_call: self.max_release_per_call(),
         }
     }
 }
@@ -2201,6 +2212,10 @@ impl EscrowSnapshot {
             }
             None => s.push_str("null"),
         }
+        // AV-664: per-call release cap — bare u64, `0` when
+        // unconfigured (never null).
+        s.push_str(",\"max_release_per_call\":");
+        s.push_str(&self.max_release_per_call.to_string());
         s.push('}');
         s
     }
@@ -2323,7 +2338,7 @@ mod snapshot_tests {
              \"deadman_inactivity_secs\":0,\"deadman_heir\":null,\"deadman_last_activity\":1700000000,\
              \"deadman_eligible\":false,\"rent_topped_up_total\":0,\"funded_total\":1000000,\"funding_total_amount\":0,\"funding_max_tranches\":0,\"funding_tranches_used\":0,\"funding_complete\":true,\
              \"release_cooling_secs\":0,\"release_intent_at\":null,\"release_cooling_eligible\":true,\
-             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null\
+             \"twap_gate\":null,\"delivery_deadline_at\":null,\"late_delivery_penalty_bps\":0,\"delivery_confirmed\":false,\"delivery_late\":false,\"rent_payer\":null,\"rent_recipient\":\"{init}\",\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0\
              }}",
             init = hex_of(0xAA),
             taker = hex_of(0xBB),

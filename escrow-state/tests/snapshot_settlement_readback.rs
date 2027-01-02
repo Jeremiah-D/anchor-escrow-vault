@@ -46,7 +46,7 @@ fn unbound_snapshot_reads_both_null() {
     assert_eq!(snap.settlement_mint, None);
     assert_eq!(snap.settlement_mint_allowlist, None);
     assert!(snap.to_json().ends_with(
-        "\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null}"
+        "\"settlement_mint\":null,\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0}"
     ));
 }
 
@@ -107,7 +107,7 @@ fn updated_allowlist_reads_live_value_and_empty_clears_to_null() {
     assert_eq!(snap.settlement_mint_allowlist, None);
     assert!(snap
         .to_json()
-        .ends_with("\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null}"));
+        .ends_with("\"settlement_mint_allowlist\":null,\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0}"));
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn json_fields_follow_rent_recipient_with_lowercase_hex() {
     let json = bound_funded().snapshot(T0).to_json();
     let tail = format!(
         "\"rent_recipient\":\"{}\",\"settlement_mint\":\"{}\",\
-         \"settlement_mint_allowlist\":[\"{}\",\"{}\"],\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null}}",
+         \"settlement_mint_allowlist\":[\"{}\",\"{}\"],\"funding_start\":0,\"keeper_bounty_pool\":0,\"keeper_bounty_per_crank\":0,\"price_gate\":null,\"max_release_per_call\":0}}",
         "aa".repeat(32),
         "44".repeat(32),
         "44".repeat(32),
